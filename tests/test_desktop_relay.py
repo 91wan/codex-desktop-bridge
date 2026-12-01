@@ -288,6 +288,37 @@ class DesktopRelayTests(unittest.TestCase):
             ))
         return self.accepted(argv)
 
+    def test_launcher_task_forbids_preflight_and_extra_native_tool_references(self):
+        report = self.base / "report.md"
+        for action, target in (
+            ("create", {"root": str(self.workspace)}),
+            ("archive", {"thread_id": self.launcher}),
+        ):
+            with self.subTest(action=action):
+                claim = {"action": action, "request_id": uuid.uuid4().hex, "target": target}
+                task = bridge._desktop_relay_task(claim, report)
+                guidance, fence, program = task.partition("```javascript\n")
+                self.assertTrue(fence)
+                self.assertEqual(program, bridge._desktop_relay_program(claim) + "```\n")
+                self.assertIn(
+                    "Do not run preflight `exec` checks, including inspecting `ALL_TOOLS` or probing tool availability.",
+                    guidance,
+                )
+                self.assertIn(
+                    "Run only the exact fixed program below, including its trailing newline, in one `functions.exec` call.",
+                    guidance,
+                )
+                self.assertIn(
+                    "Do not reference `mcp__codex_app__create_thread` or `mcp__codex_app__set_thread_archived` in any "
+                    "other `exec` call during this turn because any extra `exec` script referencing either name "
+                    "invalidates the launcher proof.",
+                    guidance,
+                )
+                self.assertIn(
+                    "Write the single emitted JSON object from the runtime result verbatim to the report path.", guidance,
+                )
+                self.assertIn("If the runtime result is missing, leave the report absent.", guidance)
+
     def test_delegated_child_raw_proof_without_a_report(self):
         claim = {"request_id": uuid.uuid4().hex, "requested_at_ms": time.time_ns() // 1_000_000,
                  "launcher_thread_id": self.launcher, "target": {"root": str(self.workspace)}}

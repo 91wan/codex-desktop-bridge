@@ -126,7 +126,7 @@ class ReleaseLayoutTests(unittest.TestCase):
             manifest["description"],
             "Orchestrate and review tasks in live Codex Desktop chats from Antigravity via codex queue and macOS kqueue.",
         )
-        self.assertEqual(manifest["version"], "2.0.0")
+        self.assertEqual(manifest["version"], "2.0.1")
         self.assertEqual(manifest["author"], {"name": "91wan", "url": "https://github.com/91wan"})
         self.assertEqual(manifest["homepage"], PROJECT_URL)
         self.assertEqual(manifest["repository"], PROJECT_URL)
@@ -259,7 +259,9 @@ class ReleaseLayoutTests(unittest.TestCase):
 
     def test_standalone_packaging_resolves_the_exact_source_and_templates(self):
         config = _sections((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(json.loads(config["project"]["name"]), BRAND)
+        self.assertEqual(json.loads(config["project"]["version"]), manifest["version"])
         self.assertEqual(json.loads(config["project"]["requires-python"]), ">=3.10")
         self.assertEqual(json.loads(config["project"]["dependencies"]), [])
         self.assertEqual(json.loads(config["project.scripts"][BRAND]), PACKAGE + ".bridge:main")

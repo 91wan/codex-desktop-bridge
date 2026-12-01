@@ -607,7 +607,8 @@ class TestLiveSQLiteSnapshots(unittest.TestCase):
             self.assertFalse(db.with_name(db.name + "-shm").exists())
 
         def verify_command(*args: str) -> dict | list:
-            with mock.patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
+            with (mock.patch.dict(os.environ, {"CODEX_BIN": "/usr/bin/true"}),
+                  mock.patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect):
                 code, output, error = self.cli(*args)
             self.assertEqual(code, 0, error or output)
             targets = []
@@ -644,8 +645,7 @@ class TestLiveSQLiteSnapshots(unittest.TestCase):
                     return subprocess.CompletedProcess(argv, 1, "", "Queue rejected")
                 return run(argv, **kwargs)
 
-            with (mock.patch.object(bridge, "find_codex_binary", return_value="/usr/bin/true"),
-                  mock.patch.object(bridge.uuid, "uuid4", return_value=mock.Mock(hex=nonce)),
+            with (mock.patch.object(bridge.uuid, "uuid4", return_value=mock.Mock(hex=nonce)),
                   mock.patch.object(bridge.subprocess, "run", side_effect=reject_queue)):
                 result = verify_command("dispatch", "--project", "audit", "--round-id", "wal",
                                         "--raw-message", "fixture", "--no-wait")
@@ -655,7 +655,8 @@ class TestLiveSQLiteSnapshots(unittest.TestCase):
     def test_missing_or_unreadable_thread_catalog_retains_rollout_fallback(self) -> None:
         state = self.home / "state_5.sqlite"
         for condition in ("missing", "unreadable"):
-            with self.subTest(condition=condition):
+            with (self.subTest(condition=condition),
+                  mock.patch.dict(os.environ, {"CODEX_BIN": "/usr/bin/true"})):
                 if condition == "unreadable":
                     state.symlink_to(self.base / "missing.db")
                 self.assertEqual(self.cli("list", "--json"), (0, "[]\n", ""))

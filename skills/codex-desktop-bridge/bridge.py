@@ -3726,7 +3726,11 @@ def _desktop_relay_task(claim: dict[str, Any], report: Path) -> str:
     return (
         "# Desktop relay\n\n"
         "This task authorizes only the single Desktop operation in the fixed program below. "
-        "Call `functions.exec` with exactly this program, including its trailing newline, once. "
+        "Run only the exact fixed program below, including its trailing newline, in one `functions.exec` call. "
+        "Do not run preflight `exec` checks, including inspecting `ALL_TOOLS` or probing tool availability. "
+        "Do not reference `mcp__codex_app__create_thread` or `mcp__codex_app__set_thread_archived` in any "
+        "other `exec` call during this turn because any extra `exec` script referencing either name "
+        "invalidates the launcher proof. "
         "Do not replay it, call the native operation directly, or perform other Desktop mutations. "
         "Write the single emitted JSON object from the runtime result verbatim to the report path. "
         "If the runtime result is missing, leave the report absent. End the turn after recording the result.\n\n"

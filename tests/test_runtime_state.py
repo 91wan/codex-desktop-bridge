@@ -615,7 +615,10 @@ class RuntimeStateTests(unittest.TestCase):
             with self.subTest(entrant=fault):
                 runtime = self.base / fault / "parent" / "root"
                 command = [sys.executable, "-B", "-c", worker, str(self.codex_home), str(runtime), str(self.base)]
-                options = {"cwd": Path(__file__).parent, "text": True}
+                options = {
+                    "cwd": Path(__file__).parent, "text": True,
+                    "env": {**os.environ, "CODEX_BIN": "/usr/bin/true"},
+                }
                 creator = subprocess.Popen([*command, "creator", "ok"], stdin=subprocess.PIPE,
                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
                 try:
