@@ -8,6 +8,20 @@ Use the CLI next to the loaded skill. The external runtime root defaults to `~/.
 
 Select a Project by exact name with `--codex-project` or by ID with `--codex-project-id`. Use the ID when names repeat and specify `--root PATH` when the Project lists multiple roots. Use `--cwd PATH` to select an existing directory directly. Desktop may ask to register an unfamiliar directory.
 
+### Create or archive directly
+
+```text
+new-task (--codex-project NAME | --codex-project-id ID | --cwd PATH) --project PROJECT --direct
+  [--root PATH] [--model MODEL] [--thinking EFFORT] [--title TITLE] [--timeout SECONDS] [--json]
+archive --project PROJECT --direct [--timeout SECONDS] [--json]
+```
+
+Use the local Desktop Codex home and a CLI whose `app-server --help` exposes `--stdio`. Direct creation also requires a verified Desktop bundle. Use `doctor --json` to check `ready_for.direct_new_task`. Before sending a change, the bridge checks that the app server has opened the same default state database the bridge reads. The direct deadline defaults to 30 seconds. Select one creation route. `--direct` excludes the launcher, guided-open, wait, and attachment options.
+
+Direct creation starts a native thread without starting a model turn. The app server uses the local Codex configuration and can record project trust when its effective permissions already allow writing in the workspace. The bridge verifies explicit model and reasoning settings through the start response. Use a single-line `--title` with no surrounding whitespace so Codex can store it exactly. If you omit the title, a new unnamed thread that has yet to be written to disk can receive the default title `New chat`. The bridge verifies any applied title along with the new UUID, workspace, and rollout through local readback, saves the binding, and opens the same thread URL in Desktop with `open -g`. Exit 0 and `activation: active` mean the Desktop writer was confirmed. Exit 3 with `bound_pending_activation` retains the binding to the same UUID. See [recovery](recovery.md) for pending activation and uncertain creation.
+
+For direct archive, the bound thread must have settled rounds, a confirmed idle writer, and an empty readable queue. Switch away in Desktop if the target writer is active, then verify idle before archiving. The native archive call can also archive spawned descendants. Before sending that call, handle any separate descendant bindings in the same bridge runtime and Codex home. The bridge confirms the exact SQLite row stores integer `archived=1` before clearing the binding. If the target is already archived, readback is sufficient to clear only its local binding. Both paths preserve round history.
+
 ### Create or archive through a Desktop launcher
 
 ```text
@@ -18,7 +32,7 @@ new-task (--codex-project NAME | --codex-project-id ID) --project PROJECT --via 
 archive --project PROJECT --via LAUNCHER [--resume-relay] [--timeout SECONDS] [--json]
 ```
 
-Use `--via` with the default local Desktop Codex home and an existing launcher binding in the same bridge runtime. A new submission requires a verified active Desktop writer, a unique launcher binding, settled rounds, and a readable empty queue. The target for creation must be a saved single-root Project with unique ownership of the canonical root. The launcher resolves that same root in the local native catalog, using the native project ID there. For `--via`, omit `--cwd`, `--open`, and `--wait`. `--root` checks the selected Project's single root.
+Use `--via` as the alternative when the direct route is unavailable before submission. Choose a dedicated, lightweight launcher with an existing binding in the same bridge runtime and default local Desktop Codex home. A new submission requires a verified active Desktop writer, a unique launcher binding, settled rounds, and a readable empty queue. The target for creation must be a saved single-root Project with unique ownership of the canonical root. The launcher resolves that same root in the local native catalog, using the native project ID there. For `--via`, omit `--cwd`, `--open`, and `--wait`. `--root` checks the selected Project's single root.
 
 An optional model ID starts with a letter or digit and continues with letters, digits, dots, underscores, or hyphens. Thinking accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `ultra`. Use a nonempty, single-line title free of control characters. Desktop determines available combinations and normalizes titles. The bridge verifies explicit settings before binding. Omitted settings use Desktop defaults. A positive finite `--timeout` shares one deadline across submission, watching, and readback, with a 180-second default. A resume uses the saved request and can use a fresh observation budget.
 
@@ -26,11 +40,11 @@ The bridge reserves a dedicated launcher round and queues one task without `--re
 
 `archive` requires a settled bound target with an idle writer and a readable empty queue. Use a distinct launcher and target. An archive requests `archived=true` in Desktop. The bridge verifies that the exact target row stores the integer `1` for `archived`, then clears the active binding and preserves the round history. A settled target already verified as archived can clear its binding idempotently. For a timeout or an uncertain outcome, follow the [recovery instructions](recovery.md).
 
-The direct G1 canary exercised native create, the resulting SQLite and rollout records, one queue wake-up on the new chat, and integer archive readback. Live `--via` end-to-end verification is a separate check of the reserved launcher path and its tool records.
+Threads created directly are eligible existing bindings. The launcher and Desktop-link routes retain their own proofs for newly created threads.
 
 ### Create with the Desktop link
 
-Without `--via`, `new-task` returns a `codex://` link, a confirmation prompt, a `request_id` and `requested_at_ms`. Use the prompt as the first message in the new chat. `--open` launches the link in the verified local Desktop app using the default Desktop Codex home. `--wait` observes local changes with kqueue and waits up to 180 seconds by default. Set `--timeout SECONDS` with `--wait` to change the deadline. With JSON output, the wait prints the initial link guidance to stderr and the final result to stdout. Formal work starts with a Markdown handoff after binding.
+Without `--direct` or `--via`, `new-task` returns a `codex://` link, a confirmation prompt, a `request_id` and `requested_at_ms`. Use the prompt as the first message in the new chat. `--open` launches the link in the verified local Desktop app using the default Desktop Codex home. `--wait` observes local changes with kqueue and waits up to 180 seconds by default. Set `--timeout SECONDS` with `--wait` to change the deadline. With JSON output, the wait prints the initial link guidance to stderr and the final result to stdout. Formal work starts with a Markdown handoff after binding.
 
 Automatic binding checks the new chat's UUID, Desktop provenance, exact working directory, and matching first-message nonce in Codex state and the rollout log. With a Project selector, a recorded Project ID must match. A null ID allows binding when the selected root belongs to exactly one Project. For Projects that share a root and whose chats lack a recorded Project ID, verify the intended chat manually. An existing binding can be reused with the same thread, workspace and Codex home after its rounds settle.
 

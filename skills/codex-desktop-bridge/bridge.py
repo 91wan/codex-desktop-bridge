@@ -56,6 +56,7 @@ import os
 import re
 import secrets
 import select
+import selectors
 import shlex
 import shutil
 import signal
@@ -86,6 +87,10 @@ DESKTOP_CLI_LOCATIONS = (
     Path("Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
     Path("Contents/Resources/codex"),
 )
+DESKTOP_ORIGINATORS = frozenset({"Codex Desktop", "codex-desktop-bridge"})
+DIRECT_CLIENT_VERSION = "2.1.0"
+APP_SERVER_LINE_LIMIT = 1024 * 1024
+APP_SERVER_OUTPUT_LIMIT = 4 * APP_SERVER_LINE_LIMIT
 TEMPLATES_DIR = PACKAGE_DIR / "templates"
 
 QUEUED_ID_RE = re.compile(r"Queued message\s+([0-9a-fA-F-]+)\s+for thread\s+(\S+)")
@@ -3347,50 +3352,123 @@ class CodexCapabilities:
     version: Optional[CodexVersion]
     queue: bool
     app: bool
+    app_server: bool
+    process_cleanup: Optional[str] = None
 
 
-def _probe_cli_output(binary: Path, args: tuple[str, ...], scratch: str) -> Optional[str]:
-    """Capture only a small stdout prefix from one isolated diagnostic command."""
+class _UnverifiedProbeCleanup(RuntimeError):
+    def __init__(self, detail: str):
+        super().__init__(detail)
+        self.fields = {"process_cleanup": "unverified", "process_cleanup_detail": detail}
+
+
+def _signal_cli_process(child: subprocess.Popen, next_signal: int) -> None:
+    try:
+        os.killpg(child.pid, next_signal)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        child.send_signal(next_signal)
+
+
+def _force_reap_cli_process(child: subprocess.Popen) -> None:
+    # Allow a short teardown window even when the operation deadline expired.
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        if child.poll() is None:
+            _signal_cli_process(child, signal.SIGKILL)
+            child.wait(timeout=0.15)
+
+
+def _close_cli_pipes(child: subprocess.Popen) -> None:
+    for stream in (child.stdin, child.stdout, child.stderr):
+        if stream is not None:
+            with contextlib.suppress(OSError):
+                stream.close()
+
+
+def _cli_process_cleanup_detail(child: subprocess.Popen) -> Optional[str]:
+    try:
+        reaped = child.poll() is not None
+    except OSError:
+        reaped = False
+    if not reaped:
+        return "The CLI process could not be reaped within the cleanup wait."
+    # The reaped PID may be reused. Probe the original group without signaling it.
+    try:
+        os.killpg(child.pid, 0)
+    except ProcessLookupError:
+        return None
+    except OSError:
+        return "The CLI process group could not be checked after the cleanup attempt."
+    return "The CLI process group is still present after the cleanup attempt."
+
+
+def _bounded_probe_stdout(
+    argv: list[str], timeout: float, limit: int, *, cwd: Optional[str] = None, env: Optional[dict[str, str]] = None,
+) -> Optional[bytes]:
+    """Read a complete bounded diagnostic response and reap the probe."""
+    deadline = time.monotonic() + timeout
+    try:
+        child = subprocess.Popen(
+            argv, cwd=cwd, env=env, start_new_session=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return None
+    output = None
+    pending_error = None
+    try:
+        descriptor = child.stdout.fileno()
+        data = bytearray()
+        while len(data) <= limit:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([descriptor], [], [], remaining)[0]:
+                break
+            block = os.read(descriptor, min(4096, limit + 1 - len(data)))
+            if not block:
+                if child.wait(timeout=max(0, deadline - time.monotonic())) == 0:
+                    output = bytes(data)
+                break
+            data.extend(block)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    except BaseException as exc:
+        pending_error = exc
+        raise
+    finally:
+        _force_reap_cli_process(child)
+        _close_cli_pipes(child)
+        cleanup_detail = _cli_process_cleanup_detail(child)
+        cleanup_error = _UnverifiedProbeCleanup(cleanup_detail) if cleanup_detail is not None else None
+        if pending_error is not None and cleanup_error is not None:
+            pending_error.fields = {**getattr(pending_error, "fields", {}), **cleanup_error.fields}
+    if cleanup_error is not None:
+        raise cleanup_error
+    return output
+
+
+def _probe_cli_output(
+    binary: Path, args: tuple[str, ...], scratch: str, *, timeout: float = 2.0,
+) -> Optional[str]:
     env = {"HOME": scratch, "CODEX_HOME": scratch, "TMPDIR": scratch,
            "PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C"}
-    deadline = time.monotonic() + 2.0
-    try:
-        with subprocess.Popen(
-            [str(binary), *args], cwd=scratch, env=env, start_new_session=True,
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        ) as child:
-            complete = False
-            try:
-                descriptor = child.stdout.fileno()
-                data = bytearray()
-                limit = 64 * 1024
-                while len(data) <= limit:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0 or not select.select([descriptor], [], [], remaining)[0]:
-                        return None
-                    block = os.read(descriptor, min(4096, limit + 1 - len(data)))
-                    if not block:
-                        exit_code = child.wait(timeout=max(0, deadline - time.monotonic()))
-                        complete = True
-                        return data.decode("utf-8", errors="replace") if exit_code == 0 else None
-                    data.extend(block)
-                return None
-            finally:
-                if not complete:
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(child.pid, signal.SIGKILL)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    data = _bounded_probe_stdout([str(binary), *args], timeout, 64 * 1024, cwd=scratch, env=env)
+    return data.decode("utf-8", errors="replace") if data is not None else None
 
 
 def _probe_codex_cli(binary: Path) -> CodexCapabilities:
+    cleanup_detail = None
+    version, queue, app, app_server = "", "", None, False
     try:
         with tempfile.TemporaryDirectory(prefix="codex-bridge-cli-") as scratch:
             version = _probe_cli_output(binary, ("--version",), scratch) or ""
             queue = _probe_cli_output(binary, ("queue", "--help"), scratch) or ""
             app = _probe_cli_output(binary, ("app", "--help"), scratch)
+            app_server = _probe_app_server(binary, scratch)
+    except _UnverifiedProbeCleanup as exc:
+        cleanup_detail = str(exc)
     except OSError:
-        return CodexCapabilities(None, False, False)
+        return CodexCapabilities(None, False, False, False)
     match = re.search(r"(?m)^codex(?:-cli)?[ \t]+v?([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})(?:-([A-Za-z0-9.-]{1,64}))?\b", version)
     parsed = None
     if match is not None:
@@ -3400,7 +3478,12 @@ def _probe_codex_cli(binary: Path) -> CodexCapabilities:
         parsed = CodexVersion(numbers, not suffix, prerelease, ".".join(map(str, numbers)) + (f"-{suffix}" if suffix else ""))
     queue_supported = all(re.search(r"(?<![\w-])" + flag + r"(?![\w-])", queue) for flag in ("--thread", "--message"))
     app_supported = bool(re.search(r"(?mi)^[ \t]*usage:[ \t]+codex(?:-cli)?[ \t]+app(?:[ \t]|$)", app or ""))
-    return CodexCapabilities(parsed, queue_supported, app_supported)
+    return CodexCapabilities(parsed, queue_supported, app_supported, app_server, cleanup_detail)
+
+
+def _probe_app_server(binary: Path, scratch: str, *, timeout: float = 2.0) -> bool:
+    help_text = _probe_cli_output(binary, ("app-server", "--help"), scratch, timeout=timeout)
+    return bool(re.search(r"(?<![\w-])--stdio(?![\w-])", help_text or ""))
 
 
 def _doctor_cli_checks(add: Callable[..., None]) -> None:
@@ -3422,6 +3505,7 @@ def _doctor_cli_checks(add: Callable[..., None]) -> None:
         add("codex_version", "warning", "codex", "No CLI was available to probe.")
         add("queue_capability", "error", "codex", "No CLI was available to probe.")
         add("app_capability", "warning", "codex", "No CLI was available to probe.")
+        add("app_server_capability", "warning", "codex", "No CLI was available to probe.")
     else:
         legacy = source == "CODEX_BRIDGE_BIN"
         add("codex_cli", "warning" if legacy else "ok", "codex", f"Selected the executable from {source}.",
@@ -3434,22 +3518,28 @@ def _doctor_cli_checks(add: Callable[..., None]) -> None:
             "Use CODEX_BIN to select a CLI with queue support." if not capabilities.queue else "")
         add("app_capability", "ok" if capabilities.app else "warning", "codex",
             "App help is available." if capabilities.app else "The CLI did not return app help.")
+        add("app_server_capability", "ok" if capabilities.app_server else "warning", "codex",
+            "App-server help exposes --stdio." if capabilities.app_server else "App-server help does not expose --stdio.",
+            "Use CODEX_BIN to select a CLI with app-server --stdio support." if not capabilities.app_server else "")
 
     on_path = _path_codex_binary()
     if on_path is None:
         add("path_cli", "ok", "codex", "No competing executable Codex CLI was found on PATH.")
-        return
-    path_caps = probe(on_path)
-    desktop_path = desktop[0] if desktop else None
-    desktop_caps = probe(desktop_path) if desktop_path is not None else None
-    stale = desktop_caps and desktop_caps.version and path_caps.version and path_caps.version < desktop_caps.version
-    if not path_caps.queue or stale:
-        hint = (f"Use export CODEX_BIN={shlex.quote(str(desktop_path))}." if desktop_caps and desktop_caps.queue
-                else "Install a queue-capable Codex CLI and set CODEX_BIN to its executable.")
-        detail = "The PATH CLI lacks queue support." if not path_caps.queue else "The PATH CLI is older than the verified Desktop CLI."
-        add("path_cli", "warning", "codex", detail, hint)
     else:
-        add("path_cli", "ok", "codex", "The PATH CLI exposes the required queue options.")
+        path_caps = probe(on_path)
+        desktop_path = desktop[0] if desktop else None
+        desktop_caps = probe(desktop_path) if desktop_path is not None else None
+        stale = desktop_caps and desktop_caps.version and path_caps.version and path_caps.version < desktop_caps.version
+        if not path_caps.queue or stale:
+            hint = (f"Use export CODEX_BIN={shlex.quote(str(desktop_path))}." if desktop_caps and desktop_caps.queue
+                    else "Install a queue-capable Codex CLI and set CODEX_BIN to its executable.")
+            detail = "The PATH CLI lacks queue support." if not path_caps.queue else "The PATH CLI is older than the verified Desktop CLI."
+            add("path_cli", "warning", "codex", detail, hint)
+        else:
+            add("path_cli", "ok", "codex", "The PATH CLI exposes the required queue options.")
+    cleanup = next((capability.process_cleanup for capability in probes.values() if capability.process_cleanup is not None), None)
+    if cleanup is not None:
+        add("process_cleanup", "warning", "codex", cleanup)
 
 
 def _table_columns(connection: sqlite3.Connection, name: str) -> set[str]:
@@ -3866,6 +3956,7 @@ def _doctor_sqlite_checks(raw_home: Optional[str], add: Callable[..., None]) -> 
         ("state_project_roots", PROJECT_ROOT_COLUMNS <= with_state.get("project_roots", set()), "project_roots catalog columns"),
         ("state_threads_project_id", "project_id" in columns, "threads.project_id column"),
         ("state_threads_cwd", "cwd" in columns, "threads.cwd column"),
+        ("state_threads_attached_parent", "attached_thread_parent_id" in columns, "threads.attached_thread_parent_id column"),
     ):
         add(check_id, "ok" if present else "warning", "sqlite", f"{label} {'present' if present else 'unavailable'}.")
 
@@ -3945,6 +4036,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     add("python", "ok" if python_ok else "error", "runtime", "Python 3.10 or newer is required.")
     _doctor_cli_checks(add)
     queue_ok = _doctor_sqlite_checks(args.codex_home, add)
+    try:
+        _local_desktop_home(args.codex_home)
+        local_home = True
+    except (OSError, ValueError, RuntimeError):
+        local_home = False
+    add("direct_codex_home", "ok" if local_home else "warning", "codex",
+        "The selected CODEX_HOME is local to Desktop." if local_home else "Direct mode requires the default local CODEX_HOME.")
     lsof = shutil.which("lsof") is not None
     add("lsof", "ok" if lsof else "warning", "runtime", "lsof is available." if lsof else "Writer locks cannot be probed without lsof.")
     migration_clear = _doctor_runtime_checks(args, add)
@@ -3956,7 +4054,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     readiness = {"list": listing, "bind": binding, "dispatch": binding and watching and queue_ok and status["queue_capability"] == "ok",
                  "watch": watching,
                  "projects": all(status[key] == "ok" for key in ("state_db", "state_projects", "state_project_roots")),
-                 "new_task": watching and binding and status["desktop_bundle"] == "ok" and status["state_threads_cwd"] == "ok"}
+                 "new_task": watching and binding and status["desktop_bundle"] == "ok" and status["state_threads_cwd"] == "ok",
+                 "direct_new_task": mac and python_ok and lsof and binding and local_home
+                 and status.get("process_cleanup", "ok") == "ok" and all(
+                     status[key] == "ok" for key in ("desktop_bundle", "app_server_capability", "state_threads_attached_parent")
+                 )}
     exit_code = int(not readiness["dispatch"])
     if args.json:
         print(json.dumps({"checks": checks, "ready_for": readiness, "exit_code": exit_code}, ensure_ascii=False, indent=2))
@@ -4029,6 +4131,7 @@ def _save_binding(
     root: Path, project: str, codex_home: Path, repo_path: Optional[str],
     info: dict[str, Any], existing: dict[str, Any], max_auto_loops: Optional[int] = None,
     *, deadline: Optional[float] = None, default_profile: Optional[str] = None,
+    direct_binary: Optional[Path] = None,
 ) -> tuple[Path, dict[str, Any]]:
     _assert_unique_thread_binding(root, project, str(codex_home), info["id"])
     state = {
@@ -4040,7 +4143,7 @@ def _save_binding(
         "rollout_path": info["rollout_path"],
         "repo_path": repo_path,
         "codex_home": str(codex_home),
-        "codex_bin": find_codex_binary(),
+        "codex_bin": str(direct_binary) if direct_binary is not None else find_codex_binary(),
         "bound_at": now_iso(),
         "round_seq": existing.get("round_seq", 0),
         "dispatch_seq": existing.get("dispatch_seq", 0),
@@ -4054,6 +4157,8 @@ def _save_binding(
         state["default_profile"] = default_profile
     elif "default_profile" in existing:
         state["default_profile"] = existing["default_profile"]
+    if direct_binary is not None:
+        return _write_direct_state(root, project, state, deadline), state
     if deadline is None:
         return _write_state_unlocked(root, project, state), state
     return _write_state_unlocked(root, project, state, lambda: _ensure_desktop_deadline(deadline)), state
@@ -4233,11 +4338,11 @@ def _environment_preamble(text: str, cwd: str) -> bool:
     return len(locations) == 1 and _canonical_desktop_path(locations[0].text) == cwd
 
 
-def _rollout_in_sessions(codex_home: Path, value: Any) -> Optional[Path]:
+def _rollout_in_sessions(codex_home: Path, value: Any, *, archived: bool = False) -> Optional[Path]:
     if not isinstance(value, str) or not os.path.isabs(value) or "\x00" in value:
         return None
     path = _platform_path(Path(value))
-    sessions = codex_home / "sessions"
+    sessions = codex_home / ("archived_sessions" if archived else "sessions")
     if ".." in path.parts or sessions not in path.parents or path.suffix != ".jsonl":
         return None
     for part in (path, *path.parents):
@@ -5060,6 +5165,13 @@ def _relay_home(args: argparse.Namespace) -> Path:
     return home
 
 
+def _local_desktop_home(raw_home: Optional[str]) -> Path:
+    home = _resolve_effective_codex_home(raw_home)
+    if home != (Path.home() / ".codex").resolve():
+        raise DesktopTaskError("codex_home_mismatch", "Direct mode requires the default local Desktop CODEX_HOME.")
+    return home
+
+
 def _relay_options(args: argparse.Namespace, action: str, attach: bool) -> tuple[float, dict[str, Any]]:
     settings = {}
     if action == "create":
@@ -5088,7 +5200,7 @@ def _pending_relay(root: Path, project: str) -> Optional[dict[str, Any]]:
     return None
 
 
-def _relay_thread_row(home: Path, state: dict[str, Any]) -> tuple[int, str]:
+def _relay_thread_row(home: Path, state: dict[str, Any], *, exact: bool = False) -> tuple[int, str]:
     thread = state.get("thread_id")
     if not _is_uuid(thread) or _canonical_desktop_path(state.get("codex_home")) != str(home):
         raise DesktopTaskError("binding_mismatch", "Relay requires an exact local Desktop UUID binding.")
@@ -5097,10 +5209,13 @@ def _relay_thread_row(home: Path, state: dict[str, Any]) -> tuple[int, str]:
         required = {"id", "archived", "source", "originator", "cwd", "rollout_path", "attached_thread_parent_id"}
         if not required <= columns:
             raise DesktopTaskError("schema_unavailable", "The state schema cannot verify the bound Desktop chat.")
+        if exact and connection.execute("SELECT COUNT(*) FROM threads WHERE id COLLATE BINARY = ?", (thread,)).fetchone()[0] != 1:
+            raise DesktopTaskError("binding_mismatch", "The bound UUID does not identify one local Desktop chat.")
         rows = connection.execute(
             "SELECT archived, cwd, rollout_path FROM threads WHERE id COLLATE BINARY = ? "
             "AND typeof(archived) = 'integer' AND archived IN (0, 1) AND source COLLATE BINARY = 'vscode' "
-            "AND originator COLLATE BINARY = 'Codex Desktop' AND attached_thread_parent_id IS NULL", (thread,),
+            "AND originator COLLATE BINARY IN (?, ?) AND attached_thread_parent_id IS NULL",
+            (thread, *sorted(DESKTOP_ORIGINATORS)),
         ).fetchall()
     if len(rows) != 1 or not _absolute_text_path(rows[0][1]) or not _absolute_text_path(rows[0][2]):
         raise DesktopTaskError("binding_mismatch", "The bound UUID does not identify one local Desktop chat.")
@@ -5703,11 +5818,698 @@ def _cmd_desktop_relay(args: argparse.Namespace, action: str, *, attach: bool = 
     return {"bound": 0, "archived": 0, "rejected": 1, "timeout": 3, "recovery_required": 6}[receipt["status"]]
 
 
+def _direct_remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise DesktopTaskError("timeout", "The direct Desktop deadline expired.")
+    return remaining
+
+
+def _direct_state_db_identity(home: Path) -> tuple[int, int]:
+    path = home / "state_5.sqlite"
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise DesktopTaskError("state_store_unverified", "The default Desktop state database could not be verified.") from exc
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise DesktopTaskError("state_store_unverified", "The default Desktop state database is not a safe regular file.")
+    return info.st_dev, info.st_ino
+
+
+def _assert_direct_state_db(home: Path, expected: tuple[int, int]) -> None:
+    if _direct_state_db_identity(home) != expected:
+        raise DesktopTaskError("state_store_changed", "The default Desktop state database was replaced during this command.")
+
+
+def _prove_app_server_state_db(
+    child: subprocess.Popen[bytes], home: Path, expected: tuple[int, int], deadline: float, receipt: dict[str, Any],
+) -> None:
+    """Observe the actual SQLite file open by this process, including managed config overrides."""
+    problem = DesktopTaskError("state_store_unverified", "The app server did not confirm exclusive use of the default Desktop state database.")
+    _assert_direct_state_db(home, expected)
+    try:
+        argv = ["/usr/sbin/lsof", "-nP", "-a", "-p", str(child.pid), "-F0pftDin"]
+        data = _bounded_probe_stdout(argv, min(2.0, _direct_remaining(deadline)), APP_SERVER_LINE_LIMIT)
+        prefix = b"p" + str(child.pid).encode("ascii")
+        records = (data or b"").split(b"\0\n")
+        if records[0] != prefix or records[-1] != b"" or child.poll() is not None:
+            raise problem
+        stores = set()
+        for record in records[1:-1]:
+            fields = {item[:1]: item[1:] for item in record.split(b"\0")}
+            if b"f" not in fields:
+                raise problem
+            name = os.fsdecode(fields.get(b"n", b""))
+            if not re.fullmatch(r"state_[0-9]+\.sqlite(?: \(deleted\))?", Path(name).name):
+                continue
+            if fields.get(b"t") != b"REG":
+                raise problem
+            stores.add((_canonical_desktop_path(name), int(fields[b"D"], 16), int(fields[b"i"])))
+    except _UnverifiedProbeCleanup as exc:
+        receipt.update(exc.fields)
+        raise problem from exc
+    except (OSError, KeyError, ValueError) as exc:
+        raise problem from exc
+    if stores != {(str(home / "state_5.sqlite"), *expected)}:
+        raise problem
+    _assert_direct_state_db(home, expected)
+
+
+class _DesktopAppServer:
+    """One bounded JSONL connection to the selected local Codex CLI."""
+
+    def __init__(self, child: subprocess.Popen[bytes], selector: selectors.BaseSelector, deadline: float):
+        self.child = child
+        self.selector = selector
+        self.deadline = deadline
+        self.output = bytearray()
+        self.output_size = 0
+        self.next_id = 0
+
+    def _pump(self, outgoing: Optional[memoryview] = None, on_send: Optional[Callable[[], None]] = None) -> int:
+        for key, _ in self.selector.select(min(0.05, _direct_remaining(self.deadline))):
+            try:
+                if key.fileobj is self.child.stdin:
+                    _direct_remaining(self.deadline)
+                    if on_send is not None:
+                        on_send()
+                    return os.write(key.fd, outgoing)
+                block = os.read(key.fd, 65536)
+            except BlockingIOError:
+                continue
+            if not block:
+                self.selector.unregister(key.fileobj)
+            elif key.fileobj is self.child.stdout:
+                self.output_size += len(block)
+                if self.output_size > APP_SERVER_OUTPUT_LIMIT:
+                    raise DesktopTaskError("app_server_protocol", "The app server exceeded its stdout limit.")
+                self.output.extend(block)
+        return 0
+
+    def _send(self, message: dict[str, Any], on_send: Optional[Callable[[], None]] = None) -> None:
+        data = json.dumps(message, separators=(",", ":")).encode("ascii") + b"\n"
+        if len(data) > APP_SERVER_LINE_LIMIT:
+            raise DesktopTaskError("invalid_options", "The app-server request exceeds its line limit.")
+        stdin = self.child.stdin
+        self.selector.register(stdin, selectors.EVENT_WRITE)
+        try:
+            offset = 0
+            while offset < len(data):
+                if self.child.stdout not in self.selector.get_map():
+                    raise DesktopTaskError("app_server_eof", "The app server closed stdout before the request was sent.")
+                offset += self._pump(memoryview(data)[offset:], on_send if offset == 0 else None)
+        finally:
+            self.selector.unregister(stdin)
+
+    def _read_message(self) -> dict[str, Any]:
+        while True:
+            _direct_remaining(self.deadline)
+            newline = self.output.find(b"\n")
+            if newline >= APP_SERVER_LINE_LIMIT or newline < 0 and len(self.output) >= APP_SERVER_LINE_LIMIT:
+                raise DesktopTaskError("app_server_protocol", "The app server emitted an oversized JSON line.")
+            if newline >= 0:
+                raw = self.output[:newline]
+                del self.output[:newline + 1]
+                try:
+                    message = _strict_json(raw.decode("utf-8"))
+                except (ValueError, RecursionError) as exc:
+                    raise DesktopTaskError("app_server_protocol", "The app server emitted malformed JSON.") from exc
+                if not isinstance(message, dict):
+                    raise DesktopTaskError("app_server_protocol", "The app server emitted a non-object message.")
+                return message
+            if self.child.stdout not in self.selector.get_map():
+                raise DesktopTaskError("app_server_eof", "The app server closed stdout before replying.")
+            self._pump()
+
+    def request(
+        self, method: str, params: dict[str, Any], *, on_send: Optional[Callable[[], None]] = None,
+    ) -> dict[str, Any]:
+        self.next_id += 1
+        request_id = self.next_id
+        _direct_remaining(self.deadline)
+        self._send({"method": method, "id": request_id, "params": params}, on_send)
+        while True:
+            message = self._read_message()
+            version = message.pop("jsonrpc", "2.0")
+            if version != "2.0":
+                raise DesktopTaskError("app_server_protocol", "The app server used an unsupported JSON-RPC version.")
+            if "method" in message:
+                if (isinstance(message["method"], str) and message["method"]
+                        and {"id", "result", "error"}.isdisjoint(message)):
+                    continue
+                raise DesktopTaskError("app_server_protocol", "The app server emitted an unexpected method message.")
+            if type(message.get("id")) is not int or message["id"] != request_id:
+                raise DesktopTaskError("app_server_protocol", "The app server returned a mismatched response ID.")
+            if message.keys() == {"id", "result"} and isinstance(message["result"], dict):
+                return message["result"]
+            error = message.get("error")
+            if (message.keys() == {"id", "error"} and isinstance(error, dict)
+                    and type(error.get("code")) is int and isinstance(error.get("message"), str)):
+                raise DesktopTaskError("app_server_rejected", f"The app server rejected {method} (code {error['code']}).")
+            raise DesktopTaskError("app_server_protocol", "The app server response could not be interpreted safely.")
+
+    def initialize(self, home: Path) -> None:
+        initialized = self.request("initialize", {"clientInfo": {
+            "name": "codex-desktop-bridge", "title": "Codex Desktop Bridge", "version": DIRECT_CLIENT_VERSION,
+        }, "capabilities": {}})
+        if _canonical_desktop_path(initialized.get("codexHome")) != str(home):
+            raise DesktopTaskError("codex_home_mismatch", "The app server did not confirm the selected Desktop CODEX_HOME.")
+        self._send({"method": "initialized", "params": {}})
+
+    def reap(self) -> bool:
+        child = self.child
+        try:
+            child.stdin.close()
+            for wait, next_signal in ((0.5, signal.SIGTERM), (0.15, signal.SIGKILL)):
+                stop = min(self.deadline, time.monotonic() + wait)
+                while child.poll() is None:
+                    remaining = stop - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    # Drain both pipes while the child handles EOF or SIGTERM.
+                    for key, _ in self.selector.select(min(0.02, remaining)):
+                        with contextlib.suppress(BlockingIOError):
+                            if not os.read(key.fd, 65536):
+                                self.selector.unregister(key.fileobj)
+                if child.poll() is not None:
+                    return next_signal == signal.SIGTERM and child.returncode == 0
+                if next_signal == signal.SIGTERM:
+                    _signal_cli_process(child, next_signal)
+        except (OSError, ValueError):
+            pass
+        finally:
+            _force_reap_cli_process(child)
+        return False
+
+
+@contextlib.contextmanager
+def _direct_app_server(binary: Path, home: Path, deadline: float, receipt: dict[str, Any]) -> Iterator[_DesktopAppServer]:
+    _direct_remaining(deadline)
+    env = dict(os.environ, CODEX_HOME=str(home))
+    with selectors.DefaultSelector() as selector:
+        child = subprocess.Popen(
+            [str(binary), "app-server", "--stdio"], env=env, start_new_session=True, bufsize=0,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        server = _DesktopAppServer(child, selector, deadline)
+        try:
+            for stream in (child.stdin, child.stdout, child.stderr):
+                os.set_blocking(stream.fileno(), False)
+            for stream in (child.stdout, child.stderr):
+                selector.register(stream, selectors.EVENT_READ)
+            server.initialize(home)
+            yield server
+        finally:
+            clean = False
+            with contextlib.suppress(OSError):
+                clean = server.reap()
+            _close_cli_pipes(child)
+            cleanup_detail = _cli_process_cleanup_detail(child)
+            if cleanup_detail is not None:
+                receipt.update(process_cleanup="unverified", process_cleanup_detail=cleanup_detail)
+        if not clean or cleanup_detail is not None:
+            raise DesktopTaskError("app_server_shutdown", "The app server did not exit cleanly after stdin closed.")
+
+
+_DIRECT_THREAD_COLUMNS = {"id", "archived", "source", "originator", "cwd", "rollout_path",
+                          "attached_thread_parent_id", "name", "title"}
+
+
+def _direct_catalog(connection: sqlite3.Connection, target: DesktopTarget) -> tuple[set[str], set[str]]:
+    columns = _table_columns(connection, "threads")
+    if not _DIRECT_THREAD_COLUMNS <= columns:
+        raise DesktopTaskError("schema_unavailable", "The state schema cannot verify a direct Desktop chat.")
+    if _canonical_desktop_path(target.root) != target.root:
+        raise DesktopTaskError("root_mismatch", "The selected Desktop directory changed before verification.")
+    return columns, _recheck_desktop_target(connection, target)
+
+
+def _direct_session_file(home: Path, path: Path, thread: str) -> None:
+    problem = DesktopTaskError("rollout_unverified", "The exact Desktop rollout could not be verified.")
+    try:
+        with _desktop_parent_fd(home, path) as parent:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise problem
+                line = stream.readline(APP_SERVER_LINE_LIMIT + 1)
+                if len(line) > APP_SERVER_LINE_LIMIT or not line.endswith(b"\n"):
+                    raise problem
+                item = _strict_json(line.decode("utf-8"))
+                payload = item.get("payload") if isinstance(item, dict) and item.get("type") == "session_meta" else None
+                if not isinstance(payload, dict) or payload.get("id") != thread:
+                    raise problem
+                with _desktop_parent_fd(home, path) as current:
+                    if _file_identity(info) != _file_identity(os.stat(path.name, dir_fd=current, follow_symlinks=False)):
+                        raise problem
+    except (OSError, ValueError, RecursionError) as exc:
+        raise problem from exc
+
+
+def _direct_default_title(home: Path, target: DesktopTarget, rollout: Path, thread: dict[str, Any]) -> Optional[str]:
+    problem = DesktopTaskError("rollout_unverified", "The app server did not establish a safe, unnamed rollout to materialize.")
+    try:
+        with _desktop_parent_fd(home, rollout) as parent:
+            info = os.stat(rollout.name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        info = None
+    except OSError as exc:
+        raise problem from exc
+    if info is not None:
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise problem
+        return None
+    if "name" not in thread or thread["name"] is not None:
+        raise problem
+    with open_ro_sqlite_snapshot(home / "state_5.sqlite") as connection:
+        _direct_catalog(connection, target)
+        persisted = connection.execute("SELECT 1 FROM threads WHERE id COLLATE NOCASE = ? LIMIT 1", (thread["id"],)).fetchone()
+    if persisted is not None:
+        raise problem
+    return "New chat"
+
+
+def _direct_created_row(
+    home: Path, target: DesktopTarget, thread: str, rollout: Path, name: Optional[str] = None,
+) -> dict[str, Any]:
+    with open_ro_sqlite_snapshot(home / "state_5.sqlite") as connection:
+        columns, owners = _direct_catalog(connection, target)
+        membership = "project_id" if "project_id" in columns else "NULL"
+        rows = connection.execute(
+            f"SELECT archived, source, originator, cwd, rollout_path, attached_thread_parent_id, name, title, {membership} "
+            "FROM threads WHERE id COLLATE BINARY = ?", (thread,),
+        ).fetchall()
+    if len(rows) != 1:
+        raise DesktopTaskError("thread_unverified", "The app-server UUID does not identify one thread in the Desktop catalog.")
+    archived, source, originator, cwd, recorded, parent, stored_name, title, project = rows[0]
+    if (type(archived) is not int or archived != 0 or source != "vscode"
+            or originator not in DESKTOP_ORIGINATORS or parent is not None or _canonical_desktop_path(cwd) != target.root):
+        raise DesktopTaskError("thread_unverified", "The catalog does not confirm a local, unarchived Desktop chat at the selected root.")
+    if target.project_id is not None and project != target.project_id and not (project is None and owners == {target.project_id}):
+        raise DesktopTaskError("root_mismatch", "The created chat could not be attributed to the selected Desktop project.")
+    if _rollout_in_sessions(home, recorded) != rollout:
+        raise DesktopTaskError("rollout_unverified", "The catalog rollout differs from the app-server rollout.")
+    if name is not None and stored_name != name:
+        raise DesktopTaskError("title_unverified", "The Desktop catalog does not confirm the requested chat title.")
+    _direct_session_file(home, rollout, thread)
+    return {"id": thread, "rollout_path": str(rollout), "name": stored_name if isinstance(stored_name, str) else None,
+            "title": title if isinstance(title, str) else None}
+
+
+def _direct_idle(home: Path, thread: str) -> None:
+    locks = home / "thread-writer-locks"
+    try:
+        if _check_path_type(locks, directory=True):
+            _check_path_type(locks / f"{thread}.lock", directory=False)
+        writer = writer_lock_state(home, thread)
+    except (OSError, ValueError):
+        writer = "probe_failed"
+    if writer != "idle":
+        raise DesktopTaskError("target_busy", "Switch away from this chat in Desktop and wait for its writer to become idle.")
+
+
+def _direct_archived_rollout(home: Path, original: Path, value: str, thread: str) -> None:
+    if _rollout_in_sessions(home, value) == original:
+        folder = home / "archived_sessions"
+        # A catalog can retain its original recording path after the rollout is moved.
+        paths = {original, folder / original.name, folder / original.relative_to(home / "sessions")}
+        candidates = [path for path in paths if os.path.lexists(path)]
+    else:
+        path = _rollout_in_sessions(home, value, archived=True)
+        candidates = [path] if path is not None and path.name == original.name and not os.path.lexists(original) else []
+    if len(candidates) != 1:
+        raise DesktopTaskError("rollout_unverified", "The archived catalog row does not identify one exact rollout.")
+    _direct_session_file(home, candidates[0], thread)
+
+
+def _direct_archive_row(
+    root: Path, home: Path, state: dict[str, Any], *, require_queue_db: bool = True, check_subtree: bool = False,
+) -> int:
+    thread = state.get("thread_id")
+    archived, value = _relay_thread_row(home, state, exact=True)
+    _assert_unique_thread_binding(root, state["project"], str(home), thread)
+    workspace = _canonical_desktop_path(state.get("repo_path"))
+    if workspace is None or _within_existing_path(Path(workspace), root):
+        raise DesktopTaskError("binding_mismatch", "The binding does not identify an exact workspace outside the bridge runtime.")
+    original = _rollout_in_sessions(home, state.get("rollout_path"))
+    already_relocated = _rollout_in_sessions(home, state.get("rollout_path"), archived=True)
+    if archived == 1 and already_relocated is not None and _rollout_in_sessions(home, value, archived=True) == already_relocated:
+        _direct_session_file(home, already_relocated, thread)
+    elif original is None:
+        raise DesktopTaskError("rollout_unverified", "The binding has no safe Desktop sessions rollout.")
+    elif archived == 1:
+        _direct_archived_rollout(home, original, value, thread)
+    elif _rollout_in_sessions(home, value) == original:
+        _direct_session_file(home, original, thread)
+    else:
+        raise DesktopTaskError("rollout_unverified", "The catalog rollout differs from the bound Desktop rollout.")
+    if check_subtree and archived == 0:
+        _assert_direct_archive_subtree(root, state["project"], home, thread)
+    if require_queue_db:
+        _require_empty_relay_queue(home, thread)
+    else:
+        readable, items = get_queued_items_for_thread(home, thread)
+        if not readable or items:
+            raise DesktopTaskError("queue_busy", "The new chat's queue could not be confirmed empty.")
+    _direct_idle(home, thread)
+    return archived
+
+
+def _assert_direct_archive_subtree(root: Path, project: str, home: Path, thread: str) -> None:
+    protected = {}
+    for state in _namespace_states(root):
+        if state["project"] != project:
+            identity = _binding_identity(state.get("codex_home"), state.get("thread_id"))
+            if identity is not None and identity[0] == str(home):
+                protected[identity[1]] = state["project"]
+    if not protected:
+        return
+    problem = DesktopTaskError("archive_scope_unverified", "The app server's native archive subtree could not be verified.")
+    try:
+        with open_ro_sqlite_snapshot(home / "state_5.sqlite") as connection:
+            if not {"parent_thread_id", "child_thread_id", "status"} <= _table_columns(connection, "thread_spawn_edges"):
+                raise problem
+            rows = connection.execute(
+                "WITH RECURSIVE descendants(id) AS ("
+                "SELECT child_thread_id FROM thread_spawn_edges WHERE parent_thread_id = ? "
+                "UNION SELECT edge.child_thread_id FROM thread_spawn_edges AS edge "
+                "JOIN descendants ON edge.parent_thread_id = descendants.id) SELECT id FROM descendants",
+                (thread.lower(),),
+            ).fetchall()
+    except (SQLiteSnapshotError, sqlite3.Error) as exc:
+        raise problem from exc
+    for (descendant,) in rows:
+        if not _is_uuid(descendant):
+            raise problem
+        other = protected.get(descendant.lower())
+        if other is not None:
+            raise DesktopTaskError("archive_descendant_bound", f"A spawned descendant is separately bound to {other!r}.",
+                                   descendant_project=other)
+
+
+def _write_direct_state(root: Path, project: str, state: dict[str, Any], deadline: Optional[float]) -> Path:
+    path = project_dir(root, project) / "state.json"
+    before_publish = (lambda: _direct_remaining(deadline)) if deadline is not None else None
+    try:
+        return _write_state_unlocked(root, project, state, before_publish)
+    except _DirectoryDurabilityError as exc:
+        if _read_state_unlocked(root, project) != state:
+            raise
+        try:
+            if deadline is not None:
+                _direct_remaining(deadline)
+            _sync_directory_chain(path.parent)
+        except (OSError, DesktopTaskError) as retry:
+            raise DesktopTaskError("durability_unconfirmed", str(exc), state_file=str(path), bound=state["bound"],
+                                   binding_durable=False) from retry
+        return path
+
+
+def _direct_options(args: argparse.Namespace, action: str) -> tuple[float, dict[str, Any]]:
+    if args.resume_relay or (action == "create" and (args.via is not None or args.open or args.wait or any(
+        getattr(args, key) is not None for key in ("attach_thread", "request_id", "created_after")
+    ))):
+        raise DesktopTaskError("invalid_options", "--direct cannot be combined with launcher, interactive, or attach options.")
+    settings = {key: getattr(args, key) for key in ("model", "thinking", "title")
+                if action == "create" and getattr(args, key) is not None}
+    _relay_create_options(settings)
+    title = settings.get("title")
+    if title is not None and title != title.strip():
+        raise DesktopTaskError("invalid_options", "--title cannot start or end with whitespace in direct mode.")
+    try:
+        timeout = float(args.timeout) if args.timeout is not None else 30.0
+    except ValueError as exc:
+        raise DesktopTaskError("invalid_options", "--timeout must be a finite positive duration.") from exc
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise DesktopTaskError("invalid_options", "--timeout must be a finite positive duration.")
+    return timeout, settings
+
+
+def _select_direct_binary(home: Path, deadline: float, receipt: dict[str, Any]) -> Path:
+    try:
+        binary, _ = _discover_codex_binary()
+    except FileNotFoundError as exc:
+        raise DesktopTaskError("app_server_unavailable", str(exc)) from exc
+    scratch_parent = _sqlite_snapshot_parent(home / "state_5.sqlite")
+    with tempfile.TemporaryDirectory(prefix="codex-bridge-cli-", dir=scratch_parent) as scratch:
+        try:
+            supported = _probe_app_server(binary, scratch, timeout=min(2.0, _direct_remaining(deadline)))
+        except _UnverifiedProbeCleanup as exc:
+            receipt.update(exc.fields)
+            supported = False
+    _direct_remaining(deadline)
+    if not supported:
+        raise DesktopTaskError("app_server_unavailable", "The selected Codex CLI does not advertise app-server --stdio.")
+    return binary
+
+
+def _activate_direct_chat(bundle: Path, home: Path, thread: str, url: str, deadline: float) -> None:
+    try:
+        result = subprocess.run(
+            ["/usr/bin/open", "-g", "-a", str(bundle), url], timeout=min(5.0, _direct_remaining(deadline)),
+            check=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise DesktopTaskError("launch_failed", "Desktop could not be opened in the background.") from exc
+    if result.returncode != 0:
+        raise DesktopTaskError("launch_failed", "Desktop rejected the background launch.")
+    while True:
+        _direct_remaining(deadline)
+        writer = writer_lock_state(home, thread)
+        remaining = _direct_remaining(deadline)
+        if writer == "active":
+            return
+        time.sleep(min(0.05, remaining))
+
+
+def _archive_mismatched_chat(
+    root: Path, project: str, home: Path, binary: Path, target: DesktopTarget, info: dict[str, Any],
+    expected_state: tuple[int, int], deadline: float, receipt: dict[str, Any],
+) -> None:
+    victim = {"project": project, "thread_id": info["id"], "repo_path": target.root,
+              "rollout_path": info["rollout_path"], "codex_home": str(home)}
+    with _direct_app_server(binary, home, deadline, receipt) as server:
+        _direct_created_row(home, target, info["id"], Path(info["rollout_path"]))
+        if _direct_archive_row(root, home, victim, require_queue_db=False, check_subtree=True) != 0:
+            raise DesktopTaskError("archive_unconfirmed", "The mismatched chat changed before cleanup.")
+        _prove_app_server_state_db(server.child, home, expected_state, deadline, receipt)
+        server.request("thread/archive", {"threadId": info["id"]})
+    archived = _direct_archive_row(root, home, victim, require_queue_db=False)
+    _assert_direct_state_db(home, expected_state)
+    if archived != 1:
+        raise DesktopTaskError("archive_unconfirmed", "Desktop did not confirm cleanup of the mismatched chat.")
+
+
+def _create_direct_chat(
+    root: Path, project: str, home: Path, target: DesktopTarget, settings: dict[str, Any],
+    deadline: float, receipt: dict[str, Any],
+) -> None:
+    existing = _binding_slot(root, project, home, target, None)
+    expected_state = _direct_state_db_identity(home)
+    with open_ro_sqlite_snapshot(home / "state_5.sqlite") as connection:
+        _direct_catalog(connection, target)
+    _assert_direct_state_db(home, expected_state)
+    binary = _select_direct_binary(home, deadline, receipt)
+    params = {"cwd": target.root, "ephemeral": False}
+    if "model" in settings:
+        params["model"] = settings["model"]
+    if "thinking" in settings:
+        params["config"] = {"model_reasoning_effort": settings["thinking"]}
+    name = settings.get("title")
+    if name is not None:
+        receipt["requested_title"] = name
+    problem: Optional[DesktopTaskError] = None
+    try:
+        with _direct_app_server(binary, home, deadline, receipt) as server:
+            with open_ro_sqlite_snapshot(home / "state_5.sqlite") as connection:
+                _direct_catalog(connection, target)
+                baseline = {row[0].lower() for row in connection.execute("SELECT id FROM threads") if _is_uuid(row[0])}
+            _prove_app_server_state_db(server.child, home, expected_state, deadline, receipt)
+            result = server.request("thread/start", params, on_send=lambda: receipt.update(status="recovery_required"))
+            thread = result.get("thread")
+            thread_id = thread.get("id") if isinstance(thread, dict) else None
+            if not _is_uuid(thread_id) or thread_id.lower() in baseline:
+                raise DesktopTaskError("thread_unverified", "The app server did not return a new, exact Desktop UUID.")
+            url = f"codex://threads/{thread_id}"
+            receipt.update(thread_id=thread_id, thread_url=url)
+            rollout = _rollout_in_sessions(home, thread.get("path"))
+            if rollout is None:
+                raise DesktopTaskError("rollout_unverified", "The app-server rollout is outside the local Desktop sessions.")
+            receipt["rollout_path"] = str(rollout)
+            if (_canonical_desktop_path(thread.get("cwd")) != target.root
+                    or "cwd" in result and _canonical_desktop_path(result["cwd"]) != target.root):
+                raise DesktopTaskError("thread_unverified", "The app server did not confirm the selected Desktop workspace.")
+            model, effort = result.get("model"), result.get("reasoningEffort")
+            mismatch = next((key for key, observed in (("model", model), ("thinking", effort))
+                             if key in settings and settings[key] != observed), None)
+            if mismatch is not None:
+                problem = DesktopTaskError("settings_mismatch", f"The new chat did not confirm the requested --{mismatch} setting.")
+            else:
+                if not isinstance(model, str) or not model or effort is not None and not isinstance(effort, str):
+                    raise DesktopTaskError("app_server_protocol", "The app server did not return the effective model settings.")
+                if name is None:
+                    name = _direct_default_title(home, target, rollout, thread)
+                if name is not None:
+                    _prove_app_server_state_db(server.child, home, expected_state, deadline, receipt)
+                    server.request("thread/name/set", {"threadId": thread_id, "name": name})
+    except DesktopTaskError as exc:
+        if problem is None or exc.reason != "app_server_shutdown":
+            raise
+        receipt.update(cleanup="unconfirmed", cleanup_reason=exc.reason)
+        raise problem from exc
+
+    if problem is not None:
+        try:
+            info = _direct_created_row(home, target, thread_id, rollout)
+            _assert_direct_state_db(home, expected_state)
+            _archive_mismatched_chat(root, project, home, binary, target, info, expected_state, deadline, receipt)
+        except (SQLiteSnapshotError, sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
+            receipt.update(cleanup="unconfirmed", cleanup_reason=getattr(exc, "reason", getattr(exc, "code", "unsafe_or_unavailable")))
+            raise problem from exc
+        receipt.update(status="rejected", cleanup="archived", bound=False)
+        raise problem
+
+    info = _direct_created_row(home, target, thread_id, rollout, name)
+    _assert_direct_state_db(home, expected_state)
+    saved, _ = _save_binding(root, project, home, target.root, info, existing, deadline=deadline, direct_binary=binary)
+    receipt.update(status="bound_pending_activation", bound=True, state_file=str(saved), model=model,
+                   reasoning_effort=effort, activation="pending", desktop_lock_active=False)
+    if name is not None:
+        receipt["effective_title"] = info["name"]
+
+
+def _archive_direct_chat(root: Path, project: str, home: Path, deadline: float, receipt: dict[str, Any]) -> None:
+    state = _relay_target_state(root, project)
+    if not state["bound"]:
+        raise DesktopTaskError("unbound", "This bridge project has no Desktop chat binding.")
+    target = DesktopTarget(_canonical_desktop_path(state.get("repo_path")) or "")
+    state = _binding_slot(root, project, home, target, state.get("thread_id"))
+    expected_state = _direct_state_db_identity(home)
+    archived = _direct_archive_row(root, home, state)
+    _assert_direct_state_db(home, expected_state)
+    thread = state["thread_id"]
+
+    def recheck_archive(*, check_subtree: bool = False) -> int:
+        if _binding_slot(root, project, home, target, thread) != state:
+            raise DesktopTaskError("binding_mismatch", "The bound Desktop chat changed during direct archive.")
+        return _direct_archive_row(root, home, state, check_subtree=check_subtree)
+
+    receipt.update(bound=True, thread_id=thread, thread_url=f"codex://threads/{thread}",
+                   state_file=str(project_dir(root, project) / "state.json"))
+    if not archived:
+        binary = _select_direct_binary(home, deadline, receipt)
+        with _direct_app_server(binary, home, deadline, receipt) as server:
+            if recheck_archive(check_subtree=True) == 0:
+                _prove_app_server_state_db(server.child, home, expected_state, deadline, receipt)
+                server.request("thread/archive", {"threadId": thread},
+                               on_send=lambda: receipt.update(status="recovery_required"))
+        archived = recheck_archive()
+        _assert_direct_state_db(home, expected_state)
+        if archived != 1:
+            raise DesktopTaskError("archive_unconfirmed", "Desktop did not confirm archived=1 for the exact bound UUID.")
+    receipt.update(status="recovery_required", desktop_archived=True)
+    state.update(_UNBOUND_FIELDS)
+    saved = _write_direct_state(root, project, state, deadline)
+    receipt.update(status="archived", bound=False, state_file=str(saved))
+
+
+def _direct_recovery(root: Path, home: Path, receipt: dict[str, Any], action: str) -> dict[str, str]:
+    status = shlex.join([sys.executable, "-B", str(SOURCE_FILE), "--bridges-dir", str(root), "--codex-home", str(home),
+                         "status", "--project", receipt["project"], "--json"])
+    recovery = {"status": status}
+    if receipt["status"] == "bound_pending_activation":
+        recovery.update(open_chat=shlex.join(["/usr/bin/open", receipt["thread_url"]]),
+                        instruction="Open this existing chat and check its writer state. Do not rerun new-task --direct.")
+    elif action == "create":
+        recovery["instruction"] = "Inspect the exact available evidence in Desktop. Do not rerun new-task --direct."
+    elif receipt.get("bound") is False:
+        recovery["instruction"] = "Check the visible unbound state before taking any further archive action."
+    else:
+        recovery["instruction"] = ("Confirm that the exact chat appears in Desktop's archived chats, then rerun "
+                                   "archive --direct to clear its binding. Do not retry while the archive outcome is unknown.")
+    return recovery
+
+
+def _cmd_desktop_direct(args: argparse.Namespace, action: str) -> int:
+    mode = "creation_mode" if action == "create" else "archive_mode"
+    receipt: dict[str, Any] = {"status": "rejected", "project": args.project, mode: "direct"}
+    lock_scope = None
+    interrupted_before_send = False
+    try:
+        timeout, settings = _direct_options(args, action)
+        deadline = time.monotonic() + timeout
+        lock_scope = _RELAY_LOCK_DEADLINE.set(deadline)
+        home = _local_desktop_home(args.codex_home)
+        root = _resolve_runtime_root(args.bridges_dir, args.codex_home, migration=False)
+        _validate_identifier(args.project, "project name")
+        if action == "create":
+            target = _resolve_desktop_target(args, home)
+            receipt.update(target=target.json_target(), warnings=list(target.warnings))
+            _assert_external_root(root, repo=target.root, codex_home=str(home))
+            if _within_existing_path(Path(target.root), root):
+                raise DesktopTaskError("root_mismatch", "Select a workspace outside the bridge runtime directory.")
+            bundle = _verified_desktop_launcher(home)
+        else:
+            _assert_no_relay_activity(root, args.project)
+            if not _relay_target_state(root, args.project)["bound"]:
+                raise DesktopTaskError("unbound", "This bridge project has no Desktop chat binding.")
+        try:
+            if action == "create":
+                with contextlib.ExitStack() as project_lock:
+                    with _namespace_lock(root, nonblocking=True):
+                        project_lock.enter_context(state_lock(root, args.project, create=True, nonblocking=True))
+                        _direct_remaining(deadline)
+                        _create_direct_chat(root, args.project, home, target, settings, deadline, receipt)
+                    # Retain the binding lock while Desktop activates this chat.
+                    _activate_direct_chat(bundle, home, receipt["thread_id"], receipt["thread_url"], deadline)
+                    receipt.update(status="bound", activation="active", desktop_lock_active=True)
+            else:
+                with _namespace_lock(root, nonblocking=True), state_lock(root, args.project, nonblocking=True):
+                    _direct_remaining(deadline)
+                    _archive_direct_chat(root, args.project, home, deadline, receipt)
+        except BlockingIOError as exc:
+            if receipt["status"] != "rejected":
+                raise
+            raise DesktopTaskError("binding_busy", "Retry after the bridge binding lock is released.") from exc
+    except (SQLiteSnapshotError, sqlite3.Error, OSError, RuntimeError, ValueError, KeyboardInterrupt) as exc:
+        fields = getattr(exc, "fields", {})
+        if isinstance(exc, KeyboardInterrupt) and receipt["status"] == "rejected":
+            if receipt.get("process_cleanup") != "unverified" and fields.get("process_cleanup") != "unverified":
+                raise
+            interrupted_before_send = True
+        reason = getattr(exc, "reason", getattr(exc, "code", "interrupted" if isinstance(exc, KeyboardInterrupt) else "unsafe_or_unavailable"))
+        if receipt["status"] == "rejected" and reason == "timeout":
+            receipt["status"] = "timeout"
+        receipt.update(reason=reason, detail=str(exc) or "The direct Desktop command was interrupted.", **fields)
+    finally:
+        if lock_scope is not None:
+            _RELAY_LOCK_DEADLINE.reset(lock_scope)
+    if receipt["status"] in ("bound_pending_activation", "recovery_required"):
+        receipt["recovery"] = _direct_recovery(root, home, receipt, action)
+    if args.json:
+        print(json.dumps(receipt, ensure_ascii=False, indent=2))
+    else:
+        print(receipt.get("detail", f"Direct Desktop chat {receipt['status']}."))
+        if "process_cleanup_detail" in receipt:
+            print(receipt["process_cleanup_detail"])
+        if receipt.get("cleanup_reason") == "app_server_shutdown":
+            print("Settings cleanup remains unconfirmed (app_server_shutdown).")
+        for instruction in receipt.get("recovery", {}).values():
+            print(instruction)
+    if interrupted_before_send:
+        return 130
+    return {"bound": 0, "archived": 0, "rejected": 1, "timeout": 3,
+            "bound_pending_activation": 3, "recovery_required": 6}[receipt["status"]]
+
+
 def cmd_archive(args: argparse.Namespace) -> int:
-    return _cmd_desktop_relay(args, "archive")
+    return _cmd_desktop_direct(args, "archive") if args.direct else _cmd_desktop_relay(args, "archive")
 
 
 def cmd_new_task(args: argparse.Namespace) -> int:
+    if args.direct:
+        return _cmd_desktop_direct(args, "create")
     if args.via is not None:
         return _cmd_desktop_relay(args, "create")
     response: dict[str, Any] = {"prompt": None, "url": None, "request_id": None, "requested_at_ms": None,
@@ -7553,7 +8355,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_projects.add_argument("--json", action="store_true")
     p_projects.set_defaults(func=cmd_projects)
 
-    p_new_task = sub.add_parser("new-task", help="Guide creation and safe binding of a new Codex Desktop chat")
+    p_new_task = sub.add_parser("new-task", help="Create or guide safe binding of a new Codex Desktop chat")
     target = p_new_task.add_mutually_exclusive_group(required=True)
     target.add_argument("--codex-project", metavar="NAME")
     target.add_argument("--codex-project-id", metavar="ID")
@@ -7562,23 +8364,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_new_task.add_argument("--root", metavar="PATH")
     p_new_task.add_argument("--open", action="store_true", help="Open the link with a verified Desktop app")
     p_new_task.add_argument("--wait", action="store_true", help="Wait for fresh, cross-verified binding evidence")
-    p_new_task.add_argument("--timeout", metavar="SECONDS", help="Positive wait deadline (default 180 seconds)")
+    p_new_task.add_argument("--timeout", metavar="SECONDS", help="Positive deadline (30 seconds direct, 180 seconds otherwise)")
     p_new_task.add_argument("--attach-thread", metavar="UUID")
     p_new_task.add_argument("--request-id", metavar="HEX")
     p_new_task.add_argument("--created-after", metavar="EPOCH_MS")
     p_new_task.add_argument("--via", metavar="LAUNCHER_PROJECT", help="Create through an existing local Desktop binding")
+    p_new_task.add_argument("--direct", action="store_true", help="Create directly through the local Codex app server")
     p_new_task.add_argument("--resume-relay", action="store_true", help="Resume the previously reserved launcher round")
-    p_new_task.add_argument("--model", metavar="MODEL", help="Explicit native model override for a new relay")
-    p_new_task.add_argument("--thinking", metavar="EFFORT", help="Explicit native reasoning effort for a new relay")
-    p_new_task.add_argument("--title", metavar="TITLE", help="Explicit native title for a new relay")
+    p_new_task.add_argument("--model", metavar="MODEL", help="Explicit native model for direct or relay creation")
+    p_new_task.add_argument("--thinking", metavar="EFFORT", help="Explicit native reasoning effort for direct or relay creation")
+    p_new_task.add_argument("--title", metavar="TITLE", help="Explicit native title for direct or relay creation")
     p_new_task.add_argument("--json", action="store_true")
     p_new_task.set_defaults(func=cmd_new_task)
 
-    p_archive = sub.add_parser("archive", help="Archive a settled Desktop chat through a distinct launcher and clear its binding")
+    p_archive = sub.add_parser("archive", help="Archive a settled, idle Desktop chat and clear its binding")
     p_archive.add_argument("--project", required=True, metavar="BRIDGE_KEY")
-    p_archive.add_argument("--via", required=True, metavar="LAUNCHER_PROJECT")
+    archive_mode = p_archive.add_mutually_exclusive_group(required=True)
+    archive_mode.add_argument("--via", metavar="LAUNCHER_PROJECT", help="Use a distinct active launcher chat")
+    archive_mode.add_argument("--direct", action="store_true", help="Archive directly through the local Codex app server")
     p_archive.add_argument("--resume-relay", action="store_true", help="Resume the previous archive without queuing another request")
-    p_archive.add_argument("--timeout", metavar="SECONDS", help="Positive total relay deadline (default 180 seconds)")
+    p_archive.add_argument("--timeout", metavar="SECONDS", help="Positive deadline (30 seconds direct, 180 seconds via relay)")
     p_archive.add_argument("--json", action="store_true")
     p_archive.set_defaults(func=cmd_archive)
 
@@ -7698,7 +8503,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 args.bridges_dir, args.codex_home, migration=args.command in ("migrate", "list"),
             )
         return args.func(args)
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as exc:
+        detail = getattr(exc, "fields", {}).get("process_cleanup_detail")
+        if detail is not None:
+            print(detail, file=sys.stderr)
         return 130
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

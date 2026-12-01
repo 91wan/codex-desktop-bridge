@@ -12,6 +12,16 @@ For work sent manually from Codex Desktop, use `watch --project PROJECT`. After 
 | `6` | Dispatch acceptance uncertain | Resume the existing round by ID and check for acknowledgement |
 | `7` | Design or review report missing or stale | Ask for the expected report and recheck that round with `--reverify-report` |
 
+## Recover a direct Desktop operation
+
+If direct creation returns `bound_pending_activation` with exit 3, open the returned `codex://threads/…` URL in Desktop and use `status --project PROJECT --json` to confirm the writer is active. The binding already points to that chat. Do not rerun `new-task --direct`.
+
+If native creation may have occurred before a binding was confirmed, use the returned details and check Desktop and the bridge slot first. Preserve a returned UUID for verification, and confirm the exact chat and workspace before any manual binding. An absent receipt or lost response leaves the native outcome uncertain.
+
+If the receipt includes `process_cleanup: unverified`, the bridge stopped because it could not confirm that the CLI probe or app-server process and its group had exited. When the receipt includes recovery instructions, use them for the original command.
+
+If direct archive cannot confirm the outcome, inspect the original chat and binding. Once the exact target is confirmed idle and archived, the direct archive command can finish clearing its remaining binding without calling the native archive again. For a writer still active or uncertain, switch away in Desktop and check the idle status before continuing. Follow the returned recovery instructions if a binding update needs confirmation.
+
 ## Recover a Desktop launcher relay
 
 For `new-task --via` and `archive --via`, exit `0` means `bound` or `archived`, `1` means a confirmed rejection, `3` means the observation deadline expired, and `6` means `recovery_required`. Use the retained request ID, timestamp, launcher round ID, and recovery command from the result. Retry observation with the same target and launcher. Use the original Project and root selector for create, and omit `--model`, `--thinking`, and `--title` on resume.
@@ -25,6 +35,6 @@ Timeout, uncertain queue acceptance, interrupted execution, missing evidence, an
 
 For creation, the bridge may also return an exact `--attach-thread` command when it can identify a candidate. This path reuses the original claim, nonce, creation time, Project, and native evidence. Preserve all returned arguments. A manually edited or reverified report cannot supply the original execution evidence.
 
-To resume a dispatched archive, the bridge checks the original launcher call and paired native success for the exact chat, the originally verified report and its digest, and the settled chat’s integer `archived=1` readback. The same evidence is required to confirm an unbind that may already be visible after an interruption. Missing or changed evidence keeps the request in recovery. If the chat was already archived and settled at reservation, the recorded direct path uses local readback to finish the unbind.
+To resume a dispatched archive, the bridge checks the original launcher call and paired native success for the exact chat, the originally verified report and its digest, and the settled chat’s integer `archived=1` readback. The same evidence is required to confirm an unbind that may already be visible after an interruption. Missing or changed evidence keeps the request in recovery. If the chat was already archived and settled at reservation, the recorded reservation can use local readback to finish the unbind.
 
 If `doctor` reports a missing or stale CLI, follow its executable hint and rerun the check. To migrate a settled legacy runtime tree, preview with `migrate --from LEGACY_ROOT`, review the results, and pass `--apply` when ready. `gc` previews eligible archives and `gc --apply --project PROJECT` moves eligible rounds to the project archive.

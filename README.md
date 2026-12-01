@@ -75,23 +75,31 @@ Open an Antigravity chat and ask in plain language.
 
 > Act as architect and reviewer: create a new Codex Desktop task in my `<Project>` project and drive implementation through review.
 
-Antigravity checks readiness and, with an eligible launcher, automatically creates and binds the live Codex Desktop chat, dispatches Markdown handoffs, waits for completion via `kqueue`, and reviews the resulting diff. Use the numbered steps below whenever you want direct command-line control.
+Antigravity checks readiness, creates and binds the Desktop chat, dispatches Markdown handoffs, waits for completion via `kqueue`, and reviews the resulting diff. Use the numbered steps below for direct command-line control.
 
-1. Use `projects` to find the Desktop Project ID. Use `status --all` to find a local launcher binding. When its rounds are settled and its queue is empty, use its bridge key to create and bind a chat without sending a manual confirmation.
+1. Use `projects` to find the Desktop Project ID, then create and bind the chat with `--direct`. On a ready local Desktop, the bridge opens the new chat in the background without a launcher or a manual Enter. One macOS run took about 1.5 seconds.
 
     ```bash
-    bridge projects
+    bridge projects --json
+    bridge new-task --codex-project-id PROJECT_ID --project example-project --direct --json
+    ```
+
+    Use `--root PATH` to select a registered root in a Project with several roots, or `--cwd PATH` to select an existing directory. If you omit `--title` and Codex has yet to write the thread to disk, the bridge can apply the default title `New chat` to complete binding without a model turn. If the receipt says `bound_pending_activation`, open its existing chat URL and check `bridge status --project example-project --json`. Keep working with that chat.
+
+    If checks rule out direct creation before submission, use a dedicated, lightweight launcher whose writer is active, rounds are settled, and queue is empty.
+
+    ```bash
     bridge status --all
     bridge new-task --codex-project-id PROJECT_ID --project example-project --via existing-launcher --json
     ```
 
-    After a timeout or uncertain outcome, resume the original request with the same selectors and `--resume-relay`. With no eligible launcher before submission, use the guided Desktop link.
+    To recover an uncertain launcher submission, add `--resume-relay` with the original selectors. If both routes are unavailable before submission, use the guided Desktop link.
 
     ```bash
     bridge new-task --codex-project-id PROJECT_ID --project example-project --wait
     ```
 
-    Open the displayed link, check the workspace in Codex Desktop, and send the prefilled confirmation as the first message. Add `--open` to launch the link from the command, or omit `--wait` to get just the link and the details for a later attachment. For a Project with several roots, add `--root PATH`. To select a directory directly, use `--cwd PATH` in place of `--codex-project-id`.
+    Open the displayed link, check the workspace in Codex Desktop, and send the prefilled confirmation as the first message. Add `--open` to launch the link from the command, or omit `--wait` to get just the link and the details for a later attachment.
 
     To bind a chat that already exists, run the following commands from its workspace and replace `THREAD_ID` with the ID returned by `list`.
 
@@ -122,11 +130,17 @@ Antigravity checks readiness and, with an eligible launcher, automatically creat
     bridge watch --project example-project --resume-inflight --round-id ROUND_ID
     ```
 
-5. When the user asks to archive a settled Desktop chat, specify its bridge key and a separate eligible launcher. Successful archival clears the binding and preserves round history. Use `--resume-relay` with the same selectors after an uncertain outcome. Use `unbind` to clear a settled project binding by itself. Preview eligible round archives with `gc` and add `--apply` after reviewing the preview.
+5. When the user asks to archive a settled Desktop chat, switch away from the target in Desktop and confirm its writer is idle and queue empty. Use direct archive first, or use a separate eligible launcher for the same idle target. Successful archive clears the active binding and preserves round history.
 
     ```bash
-    bridge status --all
+    bridge archive --project example-project --direct --json
+    # Or use a separate launcher
     bridge archive --project example-project --via existing-launcher --json
+    ```
+
+    Codex's native archive call can also archive chats spawned by the target. Before sending that call, handle any separate descendant bindings in the same bridge runtime and Codex home. When the target is already archived, direct archive can finish by clearing only its local binding. Use `--resume-relay` with the original selectors to recover a launcher archive. Use `unbind` to clear a settled binding by itself. Preview round archives with `gc` before applying them.
+
+    ```bash
     bridge unbind --project example-project
     bridge gc --project example-project --older-than-days 30
     ```
@@ -237,23 +251,31 @@ bridge doctor
 
 > 你来负责架构设计和审核，在 Codex 的 `<项目名>` 项目下新建一个 Codex Desktop 任务，并推进实现和审核。
 
-Antigravity 会检查就绪状态，并在有符合条件的 launcher 时自动创建并绑定正在运行的 Codex Desktop 聊天、派发 Markdown 交接任务、通过 `kqueue` 等待完成，再审查代码差异。需要直接使用命令行时，按下方步骤操作即可。
+Antigravity 会检查就绪状态，创建并绑定 Desktop 聊天、派发 Markdown 交接任务、通过 `kqueue` 等待完成，再审查代码差异。需要操作命令行时，可按下方步骤执行。
 
-1. 用 `projects` 查询 Desktop 项目 ID，用 `status --all` 查找本机 launcher 绑定。轮次已收尾且队列为空时，可以用它的桥接键创建并绑定新聊天，省去手动发送确认消息。
+1. 用 `projects` 查找 Desktop 项目 ID，然后用 `--direct` 建聊并绑定。就绪的本机 Desktop 会在后台加载新聊天，省去 launcher 和手动发送确认消息。一次 macOS 实测约 1.5 秒。
 
     ```bash
-    bridge projects
+    bridge projects --json
+    bridge new-task --codex-project-id PROJECT_ID --project example-project --direct --json
+    ```
+
+    项目有多个根目录时，用 `--root PATH` 选择已登记的根。也可以用 `--cwd PATH` 选择现有目录。省略 `--title` 且 Codex 尚未将聊天写入磁盘时，桥接可用默认标题 `New chat` 完成绑定，无需模型回合。若收到 `bound_pending_activation`，打开回执中的现有聊天链接，并运行 `bridge status --project example-project --json` 检查状态，后续沿用同一聊天。
+
+    预检确认直连不可用且尚未提交建聊时，可用独立的轻量 launcher。该启动聊天的 writer 要活跃，轮次已收尾，队列为空。
+
+    ```bash
     bridge status --all
     bridge new-task --codex-project-id PROJECT_ID --project example-project --via existing-launcher --json
     ```
 
-    超时或结果不明确时，沿用原选择参数并加 `--resume-relay`，继续核验同一个请求。发出请求之前若没有符合条件的 launcher，可用 Desktop 链接进行引导式绑定。
+    Launcher 派发结果不明确时，沿用原选择参数并加 `--resume-relay`。若提交前两条路径均不可用，可用 Desktop 链接进行引导式绑定。
 
     ```bash
     bridge new-task --codex-project-id PROJECT_ID --project example-project --wait
     ```
 
-    打开命令显示的链接，在 Codex Desktop 核对工作目录，并将预填的确认文本作为首条消息发送。可加 `--open` 直接唤起 Desktop，或省略 `--wait` 以获取链接和稍后核验绑定所需的信息。项目有多个根目录时加 `--root PATH`。要直接选择目录，用 `--cwd PATH` 替换 `--codex-project-id`。
+    打开命令显示的链接，在 Codex Desktop 核对工作目录，并将预填的确认文本作为首条消息发送。可加 `--open` 直接唤起 Desktop，或省略 `--wait` 以获取链接和稍后核验绑定所需的信息。
 
     如需绑定已有会话，在其工作目录内运行下列命令，并把 `THREAD_ID` 换成 `list` 返回的会话 ID。
 
@@ -284,11 +306,17 @@ Antigravity 会检查就绪状态，并在有符合条件的 launcher 时自动�
     bridge watch --project example-project --resume-inflight --round-id ROUND_ID
     ```
 
-5. 用户要求归档已收尾的 Desktop 聊天时，指定其桥接键和另一条符合条件的 launcher。归档成功后会解除绑定并保留轮次历史。结果不明确时，沿用原选择参数并加 `--resume-relay`。只需解除已收尾项目的绑定时，可用 `unbind`。先用 `gc` 预览可归档轮次，核对后再加 `--apply`。
+5. 用户要求归档已收尾的 Desktop 聊天时，先在 Desktop 切离目标聊天，确认 writer 空闲、队列为空。优先用直连归档，也可用独立且符合条件的 launcher 归档同一个空闲目标。成功后解除绑定并保留轮次历史。
 
     ```bash
-    bridge status --all
+    bridge archive --project example-project --direct --json
+    # 或用独立 launcher
     bridge archive --project example-project --via existing-launcher --json
+    ```
+
+    Codex 的原生归档请求可能一并归档目标派生的聊天。发送原生请求前，先处理同一桥接运行目录和 Codex 主目录中的独立派生聊天绑定。若目标已归档，直连可只解除它的本地绑定。Launcher 归档结果不明确时，沿用原选择参数并加 `--resume-relay`。只需解除已收尾项目的绑定时，可用 `unbind`。先用 `gc` 预览，再决定是否应用。
+
+    ```bash
     bridge unbind --project example-project
     bridge gc --project example-project --older-than-days 30
     ```
