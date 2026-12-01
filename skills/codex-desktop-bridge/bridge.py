@@ -1,0 +1,7705 @@
+#!/usr/bin/env python3
+"""
+Antigravity <-> Codex Desktop Bridge (Option 2: Production-Hardened Event-Driven Pipeline)
+
+Key Engineering Invariants (Hardened across 3 Adversarial Cross-Reviews):
+1. Strict First-Line Header Correlation & Zero Cross-Turn Hijacking:
+   - Only parses `[AGY-BRIDGE-RUN:<token>]` on the very first line of a user message (body
+     quotes of other tokens are never matched in rollout OR queue_1.sqlite).
+   - Tracks `foreign_turn_ids` and `tentative_turn_id` so a marker lacking `turn_id` never
+     steals another queued or composer turn; resolves multi-turn `turn_aborted(null)` via
+     candidate-set elimination.
+2. Zero-TOCTOU, Continuous Multi-Segment macOS kqueue Follower:
+   - Opens file descriptor FIRST and verifies `(dev, ino, head_len, head_sha256, anchor_sha256)`
+     directly via `os.pread(fd, ...)` on that exact descriptor.
+   - Snaps start offsets to complete newline boundaries; reads in O(N) via `ChunkLineSplitter`
+     even on 32+ MiB single lines; safely skips valid non-object JSON lines.
+   - Drains old fd completely BEFORE switching to a rotated inode; replays archived/prior
+     segments in chronological order on resume; persists full checkpoint `(offset, fingerprint,
+     target_turn_id, active_turns, foreign_turn_ids, pending_null_aborts)` at match cursor so
+     prior events before target start are never misattributed on resume.
+3. Crash-Consistent, Idempotent 3-File Reconciliation & Terminal-Wins Commits:
+   - Protects `state.json`, `dispatch.json`, and `result.json` with `fcntl.flock` and unique
+     `tempfile.mkstemp` atomic writes.
+   - Reconciles partial crash states idempotently before selecting/returning cached results.
+   - Enforces token + monotonic `dispatch_seq` ownership and `verified` delivery monotonicity
+     in `commit_round_result`.
+   - Persists accepted enqueue evidence immediately; only marks `rejected` and releases
+     rework quota when positive rejection is confirmed (no accepted ID, no marker in rollout,
+     readable queue absent).
+4. Strict Round/Mode/Batch/Repo/CODEX_HOME & Writer-Lock Guards:
+   - Locks `mode`, `batch_id`, and `repo_path` in `round_meta.json`; validates repo identity
+     at dispatch; requires explicit `--mode` for legacy rounds; disallows `--raw-message`
+     bypassing prepared read-only (`design`/`review`) rounds.
+   - Persists resolved `CODEX_HOME` in dispatch records and propagates/validates it on both
+     queue subprocesses and `--resume-inflight`.
+   - Single-read content SHA-256 + Unicode/BOM visible-text report verification unified across
+     `dispatch`, `watch`, legacy results, and explicit `--reverify-report`.
+   - Fail-closed tri-state writer lock (`idle` only allows `--allow-resume`; `active` and
+     `probe_failed` refuse).
+"""
+
+from __future__ import annotations
+
+import argparse
+import codecs
+import contextlib
+import datetime as dt
+import errno
+import fcntl
+import functools
+import glob
+import hashlib
+import json
+import math
+import os
+import re
+import secrets
+import select
+import shlex
+import shutil
+import signal
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+import uuid
+import xml.etree.ElementTree as ET
+from contextvars import ContextVar
+from copy import deepcopy
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, BinaryIO, Callable, Iterator, Optional, Protocol
+from urllib.parse import quote, urlencode
+
+# Default paths
+SOURCE_FILE = Path(__file__).absolute()
+PACKAGE_DIR = SOURCE_FILE.resolve().parent
+REPO_ROOT = PACKAGE_DIR.parent.parent if PACKAGE_DIR.parent.name == "skills" else None
+DEFAULT_BRIDGES_DIR = "~/.local/share/codex-desktop-bridge"
+DEFAULT_CODEX_HOME = Path(os.environ.get("CODEX_HOME", "~/.codex"))
+DESKTOP_APP_BUNDLES = (Path("/Applications/ChatGPT.app"), Path("/Applications/Codex.app"))
+DESKTOP_CLI_LOCATIONS = (
+    Path("Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
+    Path("Contents/Resources/codex"),
+)
+TEMPLATES_DIR = PACKAGE_DIR / "templates"
+
+QUEUED_ID_RE = re.compile(r"Queued message\s+([0-9a-fA-F-]+)\s+for thread\s+(\S+)")
+ROUND_NUM_RE = re.compile(r"^round-(\d+)$")
+HEADER_TOKEN_RE = re.compile(r"^\[AGY-BRIDGE-RUN:([^\s\]]+)\]$")
+ANCHOR_WINDOW_BYTES = 512
+_RELAY_LOCK_DEADLINE: ContextVar[Optional[float]] = ContextVar("relay_lock_deadline", default=None)
+
+TERMINAL_STATUSES = frozenset({"task_complete", "turn_aborted"})
+PHASE_RANK = {
+    "intent": 1,
+    "unknown": 2,
+    "queued_after_nonzero_exit": 3,
+    "queued": 4,
+    "rejected": 5,
+    "finalized": 6,
+}
+
+MODE_TEMPLATES = {
+    "design": "design_task.md",
+    "impl": "impl_task.md",
+    "review": "review_task.md",
+    "custom": "impl_task.md",
+}
+
+MODE_PROMPTS = {
+    "design": (
+        "【阶段：仅输出详细设计方案，严禁修改项目代码】\n"
+        "请完整阅读架构任务书：`{task_path}`\n"
+        "完成后仅将你的详细设计方案、边界分析与实现计划写入：`{report_path}`（不要改动业务代码），"
+        "并在本轮最终回复中给出简明结论。"
+    ),
+    "impl": (
+        "【阶段：施工与验证】\n"
+        "请严格阅读并执行任务书：`{task_path}`\n"
+        "完成后请将交付摘要、修改文件清单、执行的测试命令与结果、遗留风险写入：`{report_path}`，"
+        "并在本轮最终回复中给出简明结论。"
+    ),
+    "review": (
+        "【阶段：交叉审阅，严禁修改业务代码】\n"
+        "请阅读审阅任务书：`{task_path}`\n"
+        "完成独立审阅后，请将按严重级别分类的问题清单与改进建议写入：`{report_path}`（不要直接修改代码），"
+        "并在本轮最终回复中给出简明结论。"
+    ),
+    "custom": (
+        "请完整阅读并执行任务书：`{task_path}`\n"
+        "完成后请将结构化结果写入：`{report_path}`，并在本轮最终回复中给出简明结论。"
+    ),
+}
+
+
+def now_iso() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def format_ts(epoch: Optional[int]) -> str:
+    if not epoch:
+        return "-"
+    try:
+        return dt.datetime.fromtimestamp(epoch).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return str(epoch)
+
+
+def normalize_path_str(path: Optional[str]) -> Optional[str]:
+    if not path:
+        return None
+    return os.path.realpath(os.path.expanduser(path))
+
+
+def _executable_path(path: Path) -> Optional[Path]:
+    try:
+        resolved = path.expanduser().resolve(strict=True)
+        if resolved.is_file() and os.access(resolved, os.X_OK):
+            return resolved
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+def _desktop_bundle_clis() -> list[tuple[Path, Path]]:
+    binaries = []
+    for bundle in DESKTOP_APP_BUNDLES:
+        try:
+            root = Path(bundle).resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        for location in DESKTOP_CLI_LOCATIONS:
+            binary = _executable_path(root / location)
+            if binary is not None and root in binary.parents:
+                binaries.append((root, binary))
+                break
+    return binaries
+
+
+def _desktop_binaries() -> list[Path]:
+    return [binary for _, binary in _desktop_bundle_clis()]
+
+
+def _path_codex_binary() -> Optional[Path]:
+    found = shutil.which("codex")
+    return _executable_path(Path(found)) if found else None
+
+
+def _discover_codex_binary() -> tuple[Path, str]:
+    for name in ("CODEX_BIN", "CODEX_BRIDGE_BIN"):
+        if name in os.environ:
+            binary = _executable_path(Path(os.environ[name])) if os.environ[name] else None
+            if binary is None:
+                raise FileNotFoundError(f"{name} must name a regular executable Codex CLI file.")
+            return binary, name
+    desktop = _desktop_binaries()
+    if desktop:
+        return desktop[0], "desktop"
+    binary = _path_codex_binary()
+    if binary is not None:
+        return binary, "PATH"
+    raise FileNotFoundError("No executable Codex CLI found. Set CODEX_BIN or install Codex Desktop.")
+
+
+def find_codex_binary() -> str:
+    return str(_discover_codex_binary()[0])
+
+
+class SQLiteSnapshotError(RuntimeError):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+def _file_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _sqlite_source_identity(path: Path) -> Optional[tuple[int, int, int, int, int]]:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise SQLiteSnapshotError("unreadable")
+    return _file_identity(info)
+
+
+def _copy_sqlite_snapshot(source: Path, target: Path) -> bool:
+    paths = (source, source.with_name(source.name + "-wal"))
+    copies = (target, target.with_name(target.name + "-wal"))
+    before = tuple(_sqlite_source_identity(path) for path in paths)
+    if before[0] is None:
+        raise SQLiteSnapshotError("missing")
+    journal = source.with_name(source.name + "-journal")
+    journal_before = _sqlite_source_identity(journal)
+    with contextlib.ExitStack() as closer:
+        journal_stream = None
+        if journal_before is not None:
+            try:
+                fd = os.open(journal, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                return False
+            journal_stream = closer.enter_context(os.fdopen(fd, "rb"))
+            if _file_identity(os.fstat(fd)) != journal_before:
+                return False
+            # PERSIST commits by zeroing the rollback header without removing the file.
+            if journal_before[2] > 0 and os.pread(fd, 28, 0) != bytes(28):
+                return False
+        inputs = []
+        for path, identity in zip(paths, before):
+            if identity is None:
+                inputs.append(None)
+                continue
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                return False
+            stream = closer.enter_context(os.fdopen(fd, "rb"))
+            if _file_identity(os.fstat(fd)) != identity:
+                return False
+            inputs.append(stream)
+        for stream, copy, identity in zip(inputs, copies, before):
+            if stream is None:
+                continue
+            remaining = identity[2]
+            with copy.open("xb") as output:
+                while remaining:
+                    block = stream.read(min(remaining, 1024 * 1024))
+                    if not block:
+                        return False
+                    output.write(block)
+                    remaining -= len(block)
+        journal_stable = _sqlite_source_identity(journal) == journal_before and (
+            journal_stream is None or _file_identity(os.fstat(journal_stream.fileno())) == journal_before
+        )
+        return journal_stable and all(
+            _sqlite_source_identity(path) == identity
+            and (stream is None or _file_identity(os.fstat(stream.fileno())) == identity)
+            for path, identity, stream in zip(paths, before, inputs)
+        )
+
+
+def _sqlite_snapshot_parent(source: Path) -> Path:
+    candidates = (tempfile.tempdir, *(os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP")), "/tmp", "/var/tmp")
+    try:
+        home = source.parent.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SQLiteSnapshotError("unreadable") from exc
+    for raw in candidates:
+        if raw:
+            try:
+                parent = Path(os.fsdecode(raw)).resolve(strict=True)
+                if parent.is_dir() and os.access(parent, os.W_OK | os.X_OK) and not _within_existing_path(parent, home):
+                    return parent
+            except (OSError, RuntimeError, ValueError):
+                continue
+    raise SQLiteSnapshotError("unreadable")
+
+
+@contextlib.contextmanager
+def open_ro_sqlite_snapshot(path: Path) -> Iterator[sqlite3.Connection]:
+    """Read a stable, private copy of SQLite and WAL without opening the source in SQLite."""
+    # Pick an external parent without tempfile.gettempdir() probing inside the live source directory.
+    temp_parent = _sqlite_snapshot_parent(path)
+    for attempt in range(3):
+        with contextlib.ExitStack() as closer:
+            try:
+                scratch = closer.enter_context(tempfile.TemporaryDirectory(prefix="codex-bridge-sqlite-", dir=temp_parent))
+                target = Path(scratch) / "snapshot.db"
+                if not _copy_sqlite_snapshot(path, target):
+                    continue
+            except OSError as exc:
+                raise SQLiteSnapshotError("unreadable") from exc
+            except SQLiteSnapshotError as exc:
+                if exc.code != "missing" or attempt == 0:
+                    raise
+                continue
+            try:
+                connection = sqlite3.connect(f"{target.as_uri()}?mode=ro", uri=True, timeout=1.0)
+                closer.enter_context(contextlib.closing(connection))
+                connection.execute("PRAGMA query_only = ON")
+                connection.execute("SELECT name FROM sqlite_schema LIMIT 1").fetchone()
+            except sqlite3.Error as exc:
+                code = getattr(exc, "sqlite_errorcode", None)
+                if code is None:
+                    # Python 3.10 does not expose the SQLite result code on exceptions.
+                    unreadable = isinstance(exc, sqlite3.OperationalError)
+                else:
+                    unreadable = (code & 0xff) in {
+                        sqlite3.SQLITE_PERM, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+                        sqlite3.SQLITE_READONLY, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN,
+                    }
+                raise SQLiteSnapshotError("unreadable" if unreadable else "corrupt") from exc
+            yield connection
+            return
+    raise SQLiteSnapshotError("snapshot_busy")
+
+
+def _run_readonly_probe(argv: list[str], cap: float) -> subprocess.CompletedProcess[str]:
+    deadline = _RELAY_LOCK_DEADLINE.get()
+    timeout = min(cap, _relay_wait_budget(deadline, cap))
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    finally:
+        _relay_wait_budget(deadline, cap)
+
+
+def writer_lock_state(codex_home: Path, thread_id: str) -> str:
+    """
+    Tri-state writer lock probe:
+    - 'idle': lock file absent, or lsof confirmed no open holder
+    - 'active': lsof confirmed an active holder PID
+    - 'probe_failed': lsof timed out, missing, or errored (fail-closed for --allow-resume)
+    """
+    lock_file = codex_home / "thread-writer-locks" / f"{thread_id}.lock"
+    if not lock_file.exists():
+        return "idle"
+    try:
+        res = _run_readonly_probe(["lsof", "-t", str(lock_file)], 3.0)
+    except DesktopTaskError:
+        raise
+    except Exception:
+        return "probe_failed"
+    if res.returncode == 0:
+        return "active" if res.stdout.strip() else "idle"
+    if res.returncode == 1 and not res.stderr.strip():
+        return "idle"
+    return "probe_failed"
+
+
+def writer_lock_active(codex_home: Path, thread_id: str) -> bool:
+    return writer_lock_state(codex_home, thread_id) == "active"
+
+
+def _line_boundary_on_fd(fd: int, raw_offset: int) -> int:
+    pos = min(raw_offset, os.fstat(fd).st_size)
+    while pos > 0:
+        start = max(0, pos - 65536)
+        last_newline = os.pread(fd, pos - start, start).rfind(b"\n")
+        if last_newline >= 0:
+            return start + last_newline + 1
+        pos = start
+    return 0
+
+
+def snap_offset_to_line_boundary(path: Path, raw_offset: int) -> int:
+    try:
+        with path.open("rb") as stream:
+            return _line_boundary_on_fd(stream.fileno(), raw_offset)
+    except OSError:
+        return 0
+
+
+def compute_fd_fingerprint(fd: int, offset: int) -> dict[str, Any]:
+    """Capture `(dev, ino)` + fixed-length head SHA-256 + pre-cursor anchor SHA-256 via os.pread."""
+    st = os.fstat(fd)
+    eff_offset = min(max(0, offset), st.st_size)
+    head_len = min(ANCHOR_WINDOW_BYTES, eff_offset)
+    anchor_start = max(0, eff_offset - ANCHOR_WINDOW_BYTES)
+    anchor_len = eff_offset - anchor_start
+    head_hash = hashlib.sha256(os.pread(fd, head_len, 0)).hexdigest() if head_len > 0 else ""
+    anchor_hash = hashlib.sha256(os.pread(fd, anchor_len, anchor_start)).hexdigest() if anchor_len > 0 else ""
+    return {
+        "dev": st.st_dev,
+        "ino": st.st_ino,
+        "offset": eff_offset,
+        "head_len": head_len,
+        "head_sha256": head_hash,
+        "anchor_start": anchor_start,
+        "anchor_len": anchor_len,
+        "anchor_sha256": anchor_hash,
+    }
+
+
+def compute_file_fingerprint(path: Path, offset: int) -> dict[str, Any]:
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        return compute_fd_fingerprint(fd, offset)
+    finally:
+        os.close(fd)
+
+
+def verify_fd_fingerprint(fd: int, fp: Optional[dict[str, Any]]) -> bool:
+    """Verify `(dev, ino, head, anchor)` directly on an already-open fd (zero TOCTOU)."""
+    if not fp:
+        return False
+    try:
+        st = os.fstat(fd)
+        if fp.get("dev") is not None and st.st_dev != fp["dev"]:
+            return False
+        if fp.get("ino") is not None and st.st_ino != fp["ino"]:
+            return False
+        rec_offset = int(fp.get("offset", 0))
+        if st.st_size < rec_offset:
+            return False
+        head_len = fp.get("head_len")
+        if head_len is None:
+            head_len = min(ANCHOR_WINDOW_BYTES, rec_offset)
+        head_len = int(head_len)
+        if head_len > 0:
+            hdata = os.pread(fd, head_len, 0)
+            if len(hdata) != head_len or hashlib.sha256(hdata).hexdigest() != fp.get("head_sha256"):
+                return False
+        anchor_len = int(fp.get("anchor_len", 0))
+        if anchor_len > 0:
+            adata = os.pread(fd, anchor_len, int(fp["anchor_start"]))
+            if len(adata) != anchor_len or hashlib.sha256(adata).hexdigest() != fp.get("anchor_sha256"):
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def verify_file_fingerprint(path: Path, fp: Optional[dict[str, Any]]) -> bool:
+    if not fp or not path.exists():
+        return False
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        return verify_fd_fingerprint(fd, fp)
+    finally:
+        os.close(fd)
+
+
+def query_threads(
+    codex_home: Path,
+    cwd_filter: Optional[str] = None,
+    include_archived: bool = False,
+    limit: int = 15,
+) -> list[dict[str, Any]]:
+    clauses = []
+    params: list[Any] = []
+    if not include_archived:
+        clauses.append("(archived IS NULL OR archived = 0)")
+    if cwd_filter:
+        norm = os.path.realpath(os.path.expanduser(cwd_filter))
+        clauses.append("(cwd = ? OR cwd = ? OR cwd LIKE ?)")
+        params.extend([cwd_filter, norm, f"{norm}/%"])
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    sql = f"""
+        SELECT id, name, title, rollout_path, updated_at, originator, source, cwd, first_user_message
+        FROM threads
+        {where_sql}
+        ORDER BY updated_at DESC
+        LIMIT ?
+    """
+    params.append(limit)
+    try:
+        with open_ro_sqlite_snapshot(codex_home / "state_5.sqlite") as conn:
+            rows = conn.execute(sql, params).fetchall()
+    except SQLiteSnapshotError as exc:
+        if exc.code in ("missing", "unreadable"):
+            return []
+        raise
+    results = []
+    for r in rows:
+        tid = r[0]
+        rpath = r[3]
+        lock_st = writer_lock_state(codex_home, tid)
+        results.append(
+            {
+                "id": tid,
+                "name": r[1],
+                "title": r[2],
+                "rollout_path": rpath,
+                "rollout_exists": bool(rpath and os.path.exists(rpath)),
+                "updated_at": r[4],
+                "updated_str": format_ts(r[4]),
+                "originator": r[5],
+                "source": r[6],
+                "cwd": r[7],
+                "first_user_message": (r[8] or "")[:120],
+                "desktop_lock_state": lock_st,
+                "desktop_lock_active": lock_st == "active",
+            }
+        )
+    return results
+
+
+def resolve_thread_info(
+    codex_home: Path,
+    thread_ref: Optional[str] = None,
+    cwd_filter: Optional[str] = None,
+) -> dict[str, Any]:
+    """Resolve thread UUID and rollout_path from state_5.sqlite or rollout glob fallback."""
+    if thread_ref:
+        try:
+            with open_ro_sqlite_snapshot(codex_home / "state_5.sqlite") as conn:
+                row = conn.execute(
+                    """
+                    SELECT id, name, title, rollout_path, updated_at, originator, source, cwd
+                    FROM threads
+                    WHERE id = ? OR name = ?
+                    ORDER BY updated_at DESC
+                    LIMIT 1
+                    """,
+                    (thread_ref, thread_ref),
+                ).fetchone()
+        except SQLiteSnapshotError as exc:
+            if exc.code not in ("missing", "unreadable"):
+                raise
+            row = None
+        if row:
+            rpath = row[3]
+            if not rpath or not os.path.exists(rpath):
+                rpath = find_rollout_by_glob(codex_home, row[0])
+            return {
+                "id": row[0],
+                "name": row[1],
+                "title": row[2],
+                "rollout_path": rpath,
+                "updated_at": row[4],
+                "originator": row[5],
+                "source": row[6],
+                "cwd": row[7],
+            }
+        rpath = find_rollout_by_glob(codex_home, thread_ref)
+        if rpath:
+            return {
+                "id": thread_ref,
+                "name": None,
+                "title": None,
+                "rollout_path": rpath,
+                "updated_at": int(os.path.getmtime(rpath)),
+                "originator": None,
+                "source": None,
+                "cwd": cwd_filter,
+            }
+    elif cwd_filter:
+        matches = query_threads(codex_home, cwd_filter=cwd_filter, limit=20)
+        top_level = [
+            m
+            for m in matches
+            if m["rollout_exists"] and not (isinstance(m["source"], str) and "subagent" in m["source"])
+        ]
+        desktop_live = [m for m in top_level if m["desktop_lock_active"]]
+        chosen = (desktop_live or top_level or matches)[:1]
+        if chosen:
+            return chosen[0]
+
+    raise ValueError(
+        f"Unable to resolve Codex thread (thread_ref={thread_ref!r}, cwd={cwd_filter!r}). "
+        "Run `bridge.py list` to inspect available sessions."
+    )
+
+
+def _file_birth_ns(st: os.stat_result) -> int:
+    return getattr(st, "st_birthtime_ns", int(getattr(st, "st_birthtime", st.st_ctime) * 1_000_000_000))
+
+
+def _segment_timestamp_ns(path: Path) -> Optional[int]:
+    """Find the first rollout timestamp without reading an unbounded JSONL line."""
+    try:
+        with path.open("rb") as stream:
+            for raw in stream.read(131072).splitlines():
+                if b'"timestamp"' not in raw:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                    stamp = obj.get("timestamp") if isinstance(obj, dict) and obj.get("type") != "session_meta" else None
+                    if isinstance(stamp, str):
+                        parsed = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                        if parsed.tzinfo is not None:
+                            return int(parsed.timestamp() * 1_000_000_000)
+                except (ValueError, OverflowError):
+                    continue
+    except OSError:
+        pass
+    return None
+
+
+def find_all_rollout_segments_chronological(
+    codex_home: Path,
+    thread_id: str,
+    recorded_path: Optional[Path] = None,
+) -> list[Path]:
+    """
+    Collect all readable rollout segments for `thread_id` (active + archived + sibling rotated
+    copies in recorded_path.parent), deduplicated by (st_dev, st_ino), ordered oldest -> newest.
+    """
+    patterns = [
+        str(codex_home / "sessions" / "*" / "*" / "*" / f"*{thread_id}.jsonl*"),
+        str(codex_home / "archived_sessions" / f"*{thread_id}.jsonl*"),
+    ]
+    if recorded_path and recorded_path.parent.is_dir():
+        basename, sep, _ = recorded_path.name.partition(".jsonl")
+        if sep:
+            patterns.append(str(recorded_path.parent / (glob.escape(basename + sep) + "*")))
+
+    raw_paths: list[Path] = []
+    if recorded_path and recorded_path.is_file():
+        raw_paths.append(recorded_path)
+    for pat in patterns:
+        for p in glob.glob(pat):
+            pp = Path(p)
+            if pp.is_file():
+                raw_paths.append(pp)
+
+    # Deduplicate by (dev, ino), preferring the canonical .jsonl name over .old if hardlinked
+    by_inode: dict[tuple[int, int], tuple[Path, os.stat_result]] = {}
+    for pp in raw_paths:
+        try:
+            st = os.stat(pp)
+        except OSError:
+            continue
+        key = (st.st_dev, st.st_ino)
+        if key not in by_inode or pp == recorded_path or (
+            pp.name.endswith(".jsonl") and not by_inode[key][0].name.endswith(".jsonl")
+        ):
+            by_inode[key] = (pp, st)
+
+    timestamps = {path: _segment_timestamp_ns(path) for path, _ in by_inode.values()}
+    segs = [
+        path
+        for path, _ in sorted(
+            by_inode.values(),
+            key=lambda item: (timestamps[item[0]] or _file_birth_ns(item[1]), item[1].st_mtime_ns, str(item[0])),
+        )
+    ]
+
+    # Numbered rotations for the same basename age backwards (.2, .1, live).
+    # Compare known event times within the numbered slots and keep generation order on ties.
+    groups: dict[tuple[Path, str], list[tuple[int, int]]] = {}
+    for index, path in enumerate(segs):
+        stem, sep, generation = path.name.rpartition(".jsonl.")
+        if sep and re.fullmatch(r"[0-9]+", generation):
+            groups.setdefault((path.parent, stem), []).append((index, int(generation)))
+    for slots in groups.values():
+        numbered = [(segs[index], generation) for index, generation in slots]
+        numbered.sort(key=lambda item: -item[1])
+        dated = iter(sorted(
+            (item for item in numbered if timestamps[item[0]] is not None),
+            key=lambda item: (timestamps[item[0]], -item[1]),
+        ))
+        for (index, _), (path, _) in zip(slots, numbered):
+            segs[index] = path if timestamps[path] is None else next(dated)[0]
+    if recorded_path in segs:
+        segs.remove(recorded_path)
+        segs.append(recorded_path)
+    return segs
+
+
+def find_rollout_by_glob(codex_home: Path, thread_id: str) -> Optional[str]:
+    patterns = [
+        str(codex_home / "sessions" / "*" / "*" / "*" / f"*{thread_id}.jsonl"),
+        str(codex_home / "archived_sessions" / f"*{thread_id}.jsonl"),
+    ]
+    candidates: list[tuple[int, str]] = []
+    for pat in patterns:
+        for path in glob.iglob(pat):
+            try:
+                candidates.append((os.stat(path).st_mtime_ns, path))
+            except OSError:
+                continue
+    return max(candidates)[1] if candidates else None
+
+
+# ---- Strict First-Line Bridge Header Extraction ----
+
+
+def format_run_marker(run_token: str) -> str:
+    return f"[AGY-BRIDGE-RUN:{run_token}]"
+
+
+def extract_bridge_header_token(text: str, expected_token: Optional[str] = None) -> Optional[str]:
+    """
+    Strictly parse `[AGY-BRIDGE-RUN:<token>]` ONLY when it is the exact first line of `text`.
+    Mentions of other tokens in line 2+ (e.g. quoted reports/tasks) are never matched.
+    """
+    if not text:
+        return None
+    first_line = text.removeprefix("\ufeff").partition("\n")[0].removesuffix("\r")
+    if expected_token and first_line == format_run_marker(expected_token):
+        return expected_token  # Historical receipts could contain spaces in their already-issued tokens.
+    m = HEADER_TOKEN_RE.fullmatch(first_line)
+    return m.group(1) if m else None
+
+
+def extract_queue_payload_header_token(
+    payload_json: Optional[str], expected_token: Optional[str] = None,
+) -> Optional[str]:
+    """Extract the bridge header token from a queued_items.payload_json column strictly from line 1."""
+    if not payload_json:
+        return None
+    try:
+        obj = json.loads(payload_json)
+    except json.JSONDecodeError:
+        return extract_bridge_header_token(payload_json, expected_token)
+
+    # Search known Codex queue payload shapes for the primary user text string
+    def _walk_texts(val: Any) -> Iterator[str]:
+        if isinstance(val, str):
+            yield val
+        elif isinstance(val, dict):
+            for k in ("text", "message", "prompt", "input_text"):
+                v = val.get(k)
+                if isinstance(v, str):
+                    yield v
+            for k in ("input", "items", "content", "payload"):
+                if k in val:
+                    yield from _walk_texts(val[k])
+        elif isinstance(val, list):
+            for item in val:
+                yield from _walk_texts(item)
+
+    return extract_bridge_header_token(next(_walk_texts(obj), ""), expected_token)
+
+
+def get_queued_items_for_thread(codex_home: Path, thread_id: str) -> tuple[bool, list[dict[str, Any]]]:
+    """
+    Return (db_available, queued_items) for thread_id from a private SQLite snapshot.
+    A missing snapshot means a known-empty queue only when the source files are
+    genuinely absent inside an existing Codex home. Other failures mean unavailable.
+    """
+    db_path = codex_home / "queue_1.sqlite"
+    try:
+        with open_ro_sqlite_snapshot(db_path) as conn:
+            rows = conn.execute(
+                "SELECT id, queue_order, created_at_ms, payload_json FROM queued_items WHERE thread_id = ? ORDER BY queue_order ASC",
+                (thread_id,),
+            ).fetchall()
+    except SQLiteSnapshotError as exc:
+        if exc.code != "missing":
+            return False, []
+        try:
+            # Orphaned sidecars or a reappearing main file make absence ambiguous.
+            absent = codex_home.is_dir() and all(
+                _sqlite_source_identity(db_path.with_name(db_path.name + suffix)) is None
+                for suffix in ("", "-wal", "-journal", "-shm")
+            )
+            return absent, []
+        except (OSError, SQLiteSnapshotError):
+            return False, []
+    except sqlite3.Error:
+        return False, []
+    return True, [
+        {"id": r[0], "queue_order": r[1], "created_at_ms": r[2], "payload_json": r[3]}
+        for r in rows
+    ]
+
+
+def check_target_queue_state(
+    codex_home: Path,
+    thread_id: str,
+    queued_msg_id: Optional[str],
+    run_token: Optional[str] = None,
+) -> tuple[str, Optional[str]]:
+    """
+    Distinguish queue status strictly for our target message:
+    Returns (state, discovered_msg_id) where state is:
+    - 'present': target message is still queued in queue_1.sqlite (header token verified if known)
+    - 'absent': queue_1.sqlite is readable and target message is no longer queued
+    - 'unavailable': queue_1.sqlite could not be queried or target cannot be identified
+    """
+    ok, items = get_queued_items_for_thread(codex_home, thread_id)
+    if not ok:
+        return "unavailable", None
+    if queued_msg_id:
+        for it in items:
+            if it["id"] == queued_msg_id:
+                # If payload has a bridge header token, ensure it doesn't belong to a different token
+                htok = extract_queue_payload_header_token(it.get("payload_json"), run_token)
+                if run_token and htok is not None and htok != run_token:
+                    continue
+                return "present", it["id"]
+        return "absent", None
+    if run_token:
+        for it in items:
+            htok = extract_queue_payload_header_token(it.get("payload_json"), run_token)
+            if htok == run_token:
+                return "present", it["id"]
+        return "absent", None
+    return "unavailable", None
+
+
+# ---- Atomic File Writing & Project State Management (flock-protected) ----
+
+
+class _DirectoryDurabilityError(RuntimeError):
+    def __init__(self, path: Path, cause: OSError) -> None:
+        super().__init__(
+            f"The change to {path} may already be visible. Its directory durability is unconfirmed ({cause})."
+        )
+
+
+@contextlib.contextmanager
+def _confirm_directory_durability(path: Path) -> Iterator[None]:
+    try:
+        yield
+    except OSError as exc:
+        raise _DirectoryDurabilityError(path, exc) from exc
+
+
+@contextlib.contextmanager
+def _atomic_output(path: Path, before_publish: Optional[Callable[[], None]] = None) -> Iterator[BinaryIO]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            yield stream
+            stream.flush()
+            os.fsync(stream.fileno())
+        if before_publish is not None:
+            before_publish()
+        os.replace(tmp_path, path)
+        with _confirm_directory_durability(path):
+            _sync_directory_chain(path.parent)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+
+
+def _write_json_atomic(path: Path, data: dict[str, Any], before_publish: Optional[Callable[[], None]] = None) -> None:
+    _check_path_type(path, directory=False)
+    with _atomic_output(path, before_publish) as stream:
+        stream.write((json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+
+
+def _write_task_atomic(path: Path, content: str | Path) -> None:
+    _check_path_type(path, directory=False, content=_is_content_path(path))
+    with _atomic_output(path) as stream:
+        if isinstance(content, Path):
+            _check_path_type(content, directory=False, content=_is_content_path(content))
+            with content.open("rb") as source:
+                shutil.copyfileobj(source, stream)
+        else:
+            stream.write(content.encode("utf-8"))
+
+
+def _read_runtime_json(path: Path) -> Optional[dict[str, Any]]:
+    _check_path_type(path, directory=False)
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    try:
+        value = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid runtime JSON: {path}") from exc
+    if not isinstance(value, dict):
+        raise ValueError(f"Expected a JSON object: {path}")
+    return value
+
+
+def _validate_identifier(value: str, label: str) -> None:
+    if (not isinstance(value, str) or not value or value.startswith(".") or value.endswith(".")
+            or value != value.strip() or "/" in value or "\\" in value
+            or any(unicodedata.category(ch) in ("Cc", "Cf", "Cs") for ch in value)):
+        raise ValueError(f"Invalid {label}: {value!r}")
+
+
+def _identifier_key(value: str) -> str:
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", value).casefold())
+
+
+PROFILE_LIMIT = 65536
+DEFAULT_PROFILE = "default"
+BUILTIN_PROFILES = frozenset({DEFAULT_PROFILE, "pr-review-loop"})
+
+
+def _validate_profile_name(name: str) -> None:
+    _validate_identifier(name, "profile name")
+    if _identifier_key(name) in BUILTIN_PROFILES and name not in BUILTIN_PROFILES:
+        raise ValueError(f"Profile {name!r} aliases a reserved built-in name; use its exact spelling.")
+
+
+def _profile_pin(name: str, data: bytes) -> dict[str, str]:
+    if len(data) > PROFILE_LIMIT:
+        raise ValueError(f"Profile {name!r} exceeds {PROFILE_LIMIT} bytes.")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Profile {name!r} is not valid UTF-8.") from exc
+    if name == DEFAULT_PROFILE:
+        if text:
+            raise ValueError("The default profile must have empty text.")
+    elif not _has_visible_text(text):
+        raise ValueError(f"Profile {name!r} must contain visible text.")
+    return {"name": name, "sha256": hashlib.sha256(data).hexdigest(), "text": text}
+
+
+def _load_profile(root: Path, name: str) -> dict[str, str]:
+    _validate_profile_name(name)
+    if name == DEFAULT_PROFILE:
+        return _profile_pin(name, b"")
+    filename = f"{name}.md"
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        with contextlib.ExitStack() as closer:
+            if name in BUILTIN_PROFILES:
+                directory = os.open(TEMPLATES_DIR / "profiles", dir_flags)
+            else:
+                root_fd = os.open(root, dir_flags)
+                closer.callback(os.close, root_fd)
+                directory = os.open("profiles", dir_flags, dir_fd=root_fd)
+            closer.callback(os.close, directory)
+            if name not in BUILTIN_PROFILES and any(
+                entry != filename and _identifier_key(entry) == _identifier_key(filename) for entry in os.listdir(directory)
+            ):
+                raise ValueError(f"Profile {name!r} has a case or Unicode alias collision.")
+            info = os.stat(filename, dir_fd=directory, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"Profile {name!r} must be a regular non-symlink Markdown file.")
+            if info.st_size > PROFILE_LIMIT:
+                raise ValueError(f"Profile {name!r} exceeds {PROFILE_LIMIT} bytes.")
+            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            with os.fdopen(fd, "rb") as stream:
+                before = _file_identity(info)
+                if before != _file_identity(os.fstat(fd)):
+                    raise ValueError(f"Profile {name!r} changed while opening it.")
+                data = stream.read(PROFILE_LIMIT + 1)
+                after = os.stat(filename, dir_fd=directory, follow_symlinks=False)
+                if before != _file_identity(after) or before != _file_identity(os.fstat(fd)):
+                    raise ValueError(f"Profile {name!r} changed while reading it.")
+    except OSError as exc:
+        raise ValueError(f"Profile {name!r} could not be read safely: {exc.strerror or 'unavailable'}.") from exc
+    return _profile_pin(name, data)
+
+
+def _round_profile(
+    root: Path, state: dict[str, Any], explicit: Optional[str], metadata: Optional[dict[str, Any]],
+) -> dict[str, str]:
+    if explicit is not None:
+        _validate_profile_name(explicit)
+    if metadata is None:
+        return _load_profile(root, explicit if explicit is not None else state.get("default_profile", DEFAULT_PROFILE))
+    if "profile" not in metadata:
+        pin = _profile_pin(DEFAULT_PROFILE, b"")
+    else:
+        recorded = metadata["profile"]
+        if not isinstance(recorded, dict) or set(recorded) != {"name", "sha256", "text"} or not isinstance(recorded["text"], str):
+            raise ValueError("Malformed pinned round profile.")
+        name = recorded["name"]
+        _validate_profile_name(name)
+        try:
+            data = recorded["text"].encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("Pinned profile text is not valid UTF-8.") from exc
+        pin = _profile_pin(name, data)
+        if recorded["sha256"] != pin["sha256"]:
+            raise ValueError(f"Pinned profile {name!r} has a SHA-256 digest mismatch.")
+    if explicit is not None and explicit != pin["name"]:
+        raise RuntimeError(f"The round has locked profile {pin['name']!r}; refusing conflicting --profile {explicit!r}.")
+    return pin
+
+
+def _reject_identifier_alias(parent: Path, name: str) -> None:
+    key = _identifier_key(name)
+    if parent.is_dir():
+        for existing in parent.iterdir():
+            if existing.name != name and _identifier_key(existing.name) == key:
+                raise ValueError(f"Identifier collision: {name!r} aliases {existing.name!r} in {parent}")
+
+
+def _is_content_path(path: Path) -> bool:
+    return path.suffix.casefold() in (".md", ".markdown")
+
+
+def _check_path_type(path: Path, *, directory: bool, content: bool = False) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    safe = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and (
+        info.st_nlink >= 1 if content else info.st_nlink == 1
+    )
+    if not safe:
+        raise ValueError(f"Unsafe runtime path (expected {'directory' if directory else 'regular file'}): {path}")
+    return True
+
+
+def _path_within(path: Path, parent: Path) -> bool:
+    return path == parent or parent in path.parents
+
+
+def _within_existing_path(path: Path, parent: Path) -> bool:
+    if _path_within(path, parent):
+        return True
+    if parent.exists():
+        for candidate in (path, *path.parents):
+            if candidate.exists() and candidate.samefile(parent):
+                return True
+    return False
+
+
+def _platform_path(path: Path) -> Path:
+    # macOS exposes these built-in aliases for /private/{tmp,var,etc}.
+    for alias in (Path("/tmp"), Path("/var"), Path("/etc")):
+        if _path_within(path, alias) and alias.is_symlink() and alias.resolve() == Path("/private") / alias.name:
+            return alias.resolve() / path.relative_to(alias)
+    return path
+
+
+def _checked_root_path(raw: str, option: str = "--bridges-dir") -> Path:
+    if not raw or not raw.strip():
+        raise ValueError(f"Empty {option}; supply a directory.")
+    path = _platform_path(Path(raw).expanduser().absolute())
+    for directory in (*reversed(path.parents), path):
+        _check_path_type(directory, directory=True)
+    return path.resolve()
+
+
+def _antigravity_plugin_roots() -> set[Path]:
+    roots = {Path("~/.gemini/config/plugins").expanduser().absolute()}
+    custom = os.environ.get("ANTIGRAVITY_PLUGINS_DIR")
+    if custom:
+        with contextlib.suppress(RuntimeError, ValueError):
+            roots.add(Path(custom).expanduser().absolute())
+    return roots
+
+
+def _checkout_legacy_dir() -> Optional[Path]:
+    if REPO_ROOT is None:
+        return None
+    marker = REPO_ROOT / ".git"
+    if marker.is_symlink() or not (marker.is_dir() or marker.is_file()):
+        return None
+    if any(_path_within(SOURCE_FILE, root) for root in _antigravity_plugin_roots()):
+        return None
+    directory = REPO_ROOT / "bridges"
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        return None
+    for project in directory.iterdir():
+        path = project / "state.json"
+        if not project.is_symlink() and project.is_dir() and not path.is_symlink() and path.is_file():
+            return directory
+    return None
+
+
+def _assert_external_root(root: Path, *, repo: Optional[str] = None, codex_home: Optional[str] = None) -> None:
+    for directory in (root, *root.parents):
+        if os.path.lexists(directory / ".git") or os.path.lexists(directory / "plugin.json"):
+            raise ValueError(f"Unsafe runtime root inside a Git checkout or plugin: {directory}")
+    homes = ("~/.codex", os.environ.get("CODEX_HOME"), str(DEFAULT_CODEX_HOME), codex_home)
+    if any(home and _within_existing_path(root, Path(home).expanduser().resolve()) for home in homes):
+        raise ValueError(f"Unsafe runtime root inside CODEX_HOME: {root}")
+    if repo and _within_existing_path(root, Path(repo).expanduser().resolve()):
+        raise ValueError(f"Runtime root must be outside the bound repository: {repo}")
+
+
+def _resolve_runtime_root(explicit: Optional[str], codex_home: Optional[str], *, migration: bool) -> Path:
+    raw = explicit if explicit is not None else (
+        os.environ.get("CODEX_DESKTOP_BRIDGE_HOME") or os.environ.get("CODEX_BRIDGE_HOME") or DEFAULT_BRIDGES_DIR
+    )
+    root = _checked_root_path(raw)
+    _assert_external_root(root, codex_home=codex_home)
+    projects = root / "projects"
+    _check_path_type(projects, directory=True)
+    _check_path_type(root / "profiles", directory=True)
+    if explicit is None and not migration:
+        legacy = _checkout_legacy_dir()
+        if legacy is not None and not _has_project_state(projects):
+            raise RuntimeError(f"migration_required: run bridge.py migrate --from {str(legacy)!r} to preview migration.")
+    return root
+
+
+def project_dir(bridges_dir: Path, project: str) -> Path:
+    _validate_identifier(project, "project name")
+    _check_path_type(bridges_dir, directory=True)
+    projects = bridges_dir / "projects"
+    _check_path_type(projects, directory=True)
+    _reject_identifier_alias(projects, project)
+    pdir = projects / project
+    _check_path_type(pdir, directory=True)
+    return pdir
+
+
+def _round_parent(pdir: Path, tree: str) -> Path:
+    directory = pdir / tree
+    _check_path_type(directory, directory=True)
+    return directory
+
+
+class ArchivedRoundError(RuntimeError):
+    pass
+
+
+def _assert_round_scope(path: Path, state: dict[str, Any], *records: Optional[dict[str, Any]]) -> None:
+    checked = set()
+    for record in (state, *records):
+        if record is None:
+            continue
+        repo, home = record.get("repo_path"), record.get("codex_home")
+        if any(value is not None and not isinstance(value, str) for value in (repo, home)):
+            raise ValueError(f"Invalid round repository or CODEX_HOME at {path}")
+        pair = (repo, home)
+        if pair not in checked:
+            _assert_external_root(path, repo=repo, codex_home=home)
+            checked.add(pair)
+
+
+def _active_round_path(pdir: Path, round_id: str, state: dict[str, Any], expected: Optional[Path] = None) -> Path:
+    """Resolve an active round only while holding its project lock."""
+    _validate_identifier(round_id, "round ID")
+    archive = _round_parent(pdir, "archive")
+    _reject_identifier_alias(archive, round_id)
+    if os.path.lexists(archive / round_id):
+        raise ArchivedRoundError(f"Round {round_id!r} is archived and read-only.")
+    rounds = _round_parent(pdir, "rounds")
+    _reject_identifier_alias(rounds, round_id)
+    rdir = rounds / round_id
+    if expected is not None and expected.resolve() != rdir.resolve():
+        raise ValueError(f"Round path does not match {round_id!r}: {expected}")
+    _check_round_paths(rdir)
+    meta = _read_runtime_json(rdir / "round_meta.json")
+    _check_round_identity(meta, state["project"], round_id, rdir / "round_meta.json")
+    _assert_round_scope(rdir, state, meta, {"repo_path": _prepared_repo_path(meta, rdir / "task.md")})
+    return rdir
+
+
+def _check_round_paths(rdir: Path) -> None:
+    _check_path_type(rdir, directory=True)
+    for name in ("round_meta.json", "dispatch.json", "result.json", "task.md", "report.md"):
+        path = rdir / name
+        _check_path_type(path, directory=False, content=_is_content_path(path))
+
+
+def _check_migration_staging(root: Path) -> None:
+    pending = next(root.glob(".migrate-staging-*"), None)
+    if pending is not None:
+        raise RuntimeError(f"Incomplete migration at {pending}; inspect staged and published projects before continuing.")
+
+
+@contextlib.contextmanager
+def _file_lock(path: Path, *, create: bool = False, shared: bool = False, nonblocking: bool = False) -> Iterator[None]:
+    _check_path_type(path, directory=False)
+    flags = os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError(f"Unsafe runtime lock: {path}")
+        operation = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        deadline = _RELAY_LOCK_DEADLINE.get()
+        if deadline is None:
+            fcntl.flock(fd, operation | (fcntl.LOCK_NB if nonblocking else 0))
+        else:
+            while True:
+                _relay_wait_budget(deadline, 0.0)
+                try:
+                    fcntl.flock(fd, operation | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if nonblocking:
+                        raise
+                    time.sleep(min(0.02, _relay_wait_budget(deadline, 0.0)))
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def _namespace_lock(root: Path, *, nonblocking: bool = False) -> Iterator[None]:
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with _file_lock(root / ".migrate.lock", create=True, nonblocking=nonblocking):
+        _check_migration_staging(root)
+        yield
+
+
+@contextlib.contextmanager
+def state_lock(
+    bridges_dir: Path, project: str, *, create: bool = False, nonblocking: bool = False, shared: bool = False,
+) -> Iterator[None]:
+    pdir = project_dir(bridges_dir, project)
+    _check_migration_staging(bridges_dir)
+    if create:
+        pdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with _file_lock(pdir / ".state.lock", create=create, nonblocking=nonblocking, shared=shared):
+        _check_migration_staging(bridges_dir)
+        yield
+
+
+def _normalize_state(state: dict[str, Any]) -> dict[str, Any]:
+    inflight_map = state.get("in_flight_rounds")
+    if not isinstance(inflight_map, dict):
+        inflight_map = {}
+    legacy = state.get("in_flight")
+    if isinstance(legacy, dict) and legacy.get("round_id"):
+        inflight_map.setdefault(legacy["round_id"], legacy)
+    state["in_flight_rounds"] = inflight_map
+    state.pop("in_flight", None)
+
+    if not isinstance(state.get("batch_loops"), dict):
+        state["batch_loops"] = {}
+    if "batch_rework_tokens" not in state:
+        state["batch_rework_tokens"] = {
+            batch: [f"legacy-{i}" for i in range(count)] for batch, count in state["batch_loops"].items()
+        }
+    if not isinstance(state.get("dispatch_seq"), int):
+        state["dispatch_seq"] = 0
+    state.setdefault("bound", bool(state.get("thread_id")))
+    return state
+
+
+def _conflicting_run_ownership(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    return any(left.get(field) is not None and right.get(field) is not None and left[field] != right[field]
+               for field in ("run_token", "dispatch_seq"))
+
+
+def _read_project_state(pdir: Path, *, legacy: bool = False) -> dict[str, Any]:
+    sfile = pdir / "state.json"
+    state = _read_runtime_json(sfile)
+    if state is None:
+        raise FileNotFoundError(f"Project {pdir.name!r} has no state at {sfile}; run `bridge.py bind` first.")
+    if "default_profile" in state:
+        _validate_profile_name(state["default_profile"])
+    project = state.get("project")
+    allowed_names = {pdir.name}
+    if legacy:
+        _validate_identifier(project, "legacy project name")
+        # The v0.1 directory was derived from the label stored in state.json.
+        sanitized = re.sub(r"[^A-Za-z0-9._-]+", "_", project).strip("._-")
+        if sanitized == pdir.name:
+            allowed_names.add(project)
+    if not isinstance(project, str) or project not in allowed_names:
+        raise ValueError(f"Project identity mismatch in {sfile}: {project!r}")
+    for field in ("in_flight_rounds", "batch_loops", "batch_rework_tokens"):
+        if field in state and not isinstance(state[field], dict):
+            raise ValueError(f"Invalid {field} in {sfile}")
+    for field in ("in_flight", "last_round"):
+        if state.get(field) is not None and not isinstance(state[field], dict):
+            raise ValueError(f"Invalid {field} in {sfile}")
+    if "desktop_relay" in state:
+        _validate_relay_claim(state["desktop_relay"], project)
+    for field in ("repo_path", "codex_home", "rollout_path", "thread_id"):
+        if state.get(field) is not None and not isinstance(state[field], str):
+            raise ValueError(f"Invalid {field} in {sfile}")
+    for field in ("round_seq", "dispatch_seq", "max_auto_loops"):
+        if field in state and type(state[field]) is not int:
+            raise ValueError(f"Invalid {field} in {sfile}")
+    if "bound" in state and (type(state["bound"]) is not bool or state["bound"] != bool(state.get("thread_id"))):
+        raise ValueError(f"Invalid binding in {sfile}")
+    if state.get("thread_id"):
+        _validate_identifier(state["thread_id"], "thread ID")
+    inflight = state.get("in_flight_rounds") or {}
+    for round_id, record in inflight.items():
+        _validate_identifier(round_id, "round ID")
+        if not isinstance(record, dict) or record.get("round_id") != round_id:
+            raise ValueError(f"Invalid in-flight ownership for {round_id!r} in {sfile}")
+        _check_round_identity(record, project, round_id, sfile)
+    for field in ("in_flight", "last_round"):
+        if state.get(field) is not None:
+            record = state[field]
+            _validate_identifier(record.get("round_id"), "round ID")
+            _check_round_identity(record, project, record["round_id"], sfile)
+    legacy_record = state.get("in_flight")
+    if legacy_record is not None:
+        current = inflight.get(legacy_record["round_id"])
+        if current is not None and _conflicting_run_ownership(legacy_record, current):
+            raise ValueError(f"Conflicting in-flight ownership for {legacy_record['round_id']!r} in {sfile}")
+    counts = state.get("batch_loops", {})
+    for batch, count in counts.items():
+        if type(count) is not int or count < 0:
+            raise ValueError(f"Invalid rework count for batch {batch!r} in {sfile}")
+    if "batch_rework_tokens" in state:
+        tokens_by_batch = state["batch_rework_tokens"]
+        for batch in counts.keys() | tokens_by_batch.keys():
+            tokens = tokens_by_batch.get(batch, [])
+            if (not isinstance(tokens, list) or any(not isinstance(token, str) or not token for token in tokens)
+                    or len(set(tokens)) != len(tokens) or len(tokens) != counts.get(batch, 0)):
+                raise ValueError(f"Inconsistent rework tokens and count for batch {batch!r} in {sfile}")
+    return state
+
+
+def _has_project_state(projects: Path) -> bool:
+    if projects.exists():
+        for pdir in projects.iterdir():
+            try:
+                _validate_identifier(pdir.name, "project name")
+                _check_path_type(pdir, directory=True)
+                if not _check_path_type(pdir / ".state.lock", directory=False):
+                    continue
+                _read_project_state(pdir)
+                return True
+            except (OSError, ValueError):
+                continue
+    return False
+
+
+def _read_state_unlocked(bridges_dir: Path, project: str) -> dict[str, Any]:
+    pdir = project_dir(bridges_dir, project)
+    state = _read_project_state(pdir)
+    _assert_external_root(pdir.resolve(), repo=state.get("repo_path"), codex_home=state.get("codex_home"))
+    return _normalize_state(state)
+
+
+def _write_state_unlocked(
+    bridges_dir: Path, project: str, state: dict[str, Any], before_publish: Optional[Callable[[], None]] = None,
+) -> Path:
+    sfile = project_dir(bridges_dir, project) / "state.json"
+    if before_publish is None:
+        _write_json_atomic(sfile, state)
+    else:
+        _write_json_atomic(sfile, state, before_publish)
+    return sfile
+
+
+def _namespace_states(root: Path) -> Iterator[dict[str, Any]]:
+    for entry in _project_paths(root, None):
+        if os.path.lexists(entry / "state.json"):
+            yield _read_state_unlocked(root, entry.name)
+
+
+def _binding_identity(codex_home: Any, thread_id: Any) -> Optional[tuple[str, str]]:
+    if not isinstance(thread_id, str) or not UUID_RE.fullmatch(thread_id):
+        return None
+    return str(_resolve_effective_codex_home(codex_home)), thread_id.lower()
+
+
+def _assert_unique_thread_binding(root: Path, project: str, codex_home: Any, thread_id: Any) -> None:
+    identity = _binding_identity(codex_home, thread_id)
+    if identity is None:
+        return
+    for state in _namespace_states(root):
+        if state["project"] != project and _binding_identity(state.get("codex_home"), state.get("thread_id")) == identity:
+            raise DesktopTaskError("binding_alias", f"The Desktop UUID is already bound to {state['project']!r}.")
+
+
+def _assert_no_relay_activity(root: Path, project: str, *, allow: Optional[dict[str, Any]] = None) -> None:
+    if not _check_path_type(project_dir(root, project) / "state.json", directory=False):
+        return
+    selected = _read_state_unlocked(root, project)
+    claim = selected.get("desktop_relay")
+    if claim is not None and claim != allow:
+        raise _RelayPendingError(claim)
+    # A launcher referenced by another project's claim must have a native UUID binding.
+    if not _is_uuid(selected.get("thread_id")):
+        return
+    for state in _namespace_states(root):
+        claim = state.get("desktop_relay")
+        if claim is not None and claim != allow and claim["launcher_project"] == project:
+            raise _RelayPendingError(claim)
+
+
+def _merge_dispatch_records(a: Optional[dict[str, Any]], b: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """Recover the newer attempt or merge richer receipts for the same attempt."""
+    if not a:
+        return dict(b) if b else None
+    if not b:
+        return dict(a)
+    token_a, token_b = a.get("run_token"), b.get("run_token")
+    seq_a, seq_b = a.get("dispatch_seq"), b.get("dispatch_seq")
+    if token_a and token_b and token_a != token_b:
+        if not (type(seq_a) is int and type(seq_b) is int and min(seq_a, seq_b) > 0 and seq_a != seq_b):
+            raise ValueError("Conflicting dispatch ownership: different run tokens require distinct positive sequences.")
+        return dict(b if seq_b > seq_a else a)
+    if seq_a is not None and seq_b is not None and seq_a != seq_b:
+        raise ValueError("Conflicting dispatch ownership: the same attempt has different sequences.")
+    rank_a = PHASE_RANK.get(str(a.get("phase")), 0)
+    rank_b = PHASE_RANK.get(str(b.get("phase")), 0)
+    base = dict(b if rank_b >= rank_a else a)
+    other = a if rank_b >= rank_a else b
+    for key in (
+        "round_id",
+        "run_token",
+        "dispatch_seq",
+        "queued_message_id",
+        "target_turn_id",
+        "queue_stdout",
+        "start_fingerprint",
+        "report_before_meta",
+        "codex_home",
+        "checkpoint",
+    ):
+        if not base.get(key) and other.get(key):
+            base[key] = other[key]
+    # Prefer the checkpoint with higher offset if both exist on the same inode
+    cp_a = a.get("checkpoint")
+    cp_b = b.get("checkpoint")
+    if isinstance(cp_a, dict) and isinstance(cp_b, dict):
+        fp_a, fp_b = cp_a.get("fingerprint") or {}, cp_b.get("fingerprint") or {}
+        if (fp_a.get("dev"), fp_a.get("ino")) != (fp_b.get("dev"), fp_b.get("ino")):
+            # The sidecar is written first. Byte offsets from two segments cannot be ordered.
+            base["checkpoint"] = cp_b
+            return base
+        if int(cp_b.get("offset") or 0) >= int(cp_a.get("offset") or 0):
+            base["checkpoint"] = cp_b
+        else:
+            base["checkpoint"] = cp_a
+    return base
+
+
+def _release_rework_token_unlocked(state: dict[str, Any], bkey: Optional[str], run_token: Optional[str]) -> bool:
+    if not bkey or not run_token:
+        return False
+    toks = state["batch_rework_tokens"].get(bkey)
+    if not isinstance(toks, list) or run_token not in toks:
+        return False
+    new_toks = [t for t in toks if t != run_token]
+    state["batch_rework_tokens"][bkey] = new_toks
+    state["batch_loops"][bkey] = len(new_toks)
+    return True
+
+
+def _restore_rework_reservation(state: dict[str, Any], record: dict[str, Any]) -> None:
+    batch, token = record.get("rework_batch_key"), record.get("run_token")
+    if batch and token:
+        tokens = state["batch_rework_tokens"].setdefault(batch, [])
+        if token not in tokens:
+            tokens.append(token)
+        state["batch_loops"][batch] = len(tokens)
+
+
+def reconcile_project_state_unlocked(bridges_dir: Path, project: str, state: dict[str, Any], *, write: bool = True) -> bool:
+    """
+    Idempotently reconcile `state.json`, per-round `dispatch.json`, and `result.json` under lock.
+    Fixes partial-crash windows where `result.json` or `dispatch.json` committed before `state.json`!
+    Returns True if state or sidecar repair is needed. With write=False, repairs are only simulated.
+    """
+    if not write:
+        state = deepcopy(state)
+    pdir = project_dir(bridges_dir, project)
+    rounds = _round_parent(pdir, "rounds")
+    archive = _round_parent(pdir, "archive")
+    archive_keys = {_identifier_key(entry.name) for entry in archive.iterdir()} if archive.exists() else set()
+    dirty = False
+    # An intent is written before its project index. Recover that first write even
+    # if the interrupted caller never got far enough to register the round.
+    inflight = state["in_flight_rounds"]
+    last = state.get("last_round") or {}
+    for rid in (*inflight, *((last["round_id"],) if last.get("round_id") else ())):
+        _active_round_path(pdir, rid, state)
+    if rounds.exists():
+        for rdir in rounds.iterdir():
+            rid = rdir.name
+            if rid in inflight or _identifier_key(rid) in archive_keys:
+                continue
+            _validate_identifier(rid, "round ID")
+            _check_path_type(rdir, directory=True)
+            rec = _read_runtime_json(rdir / "dispatch.json")
+            _check_round_identity(rec, project, rid, rdir / "dispatch.json")
+            if not rec or rec.get("round_id") != rid or not rec.get("dispatch_seq"):
+                continue
+            was_accepted = rec.get("queued_message_id") or rec.get("target_turn_id")
+            if (rec.get("phase") not in ("intent", "queued", "unknown", "queued_after_nonzero_exit")
+                    and not (rec.get("phase") == "rejected" and was_accepted)):
+                continue
+            tok = rec.get("run_token")
+            if not tok:
+                continue
+            _active_round_path(pdir, rid, state)
+            inflight[rid] = rec
+            state["dispatch_seq"] = max(state["dispatch_seq"], int(rec["dispatch_seq"]))
+            _sync_round_seq_from_explicit_id(state, rid)
+            _restore_rework_reservation(state, rec)
+            dirty = True
+    # Check ownership for every indexed attempt before repairing any sidecar.
+    checked = []
+    for rid, srec in inflight.items():
+        rdir = pdir / "rounds" / rid
+        dpath = rdir / "dispatch.json"
+        rpath = rdir / "result.json"
+        drec = _read_runtime_json(dpath)
+        res = _read_runtime_json(rpath)
+        _check_round_identity(drec, project, rid, dpath)
+        _check_round_identity(res, project, rid, rpath)
+        _assert_round_scope(rdir, state, srec, drec, res)
+        merged = _merge_dispatch_records(srec, drec)
+        if merged is None:
+            continue
+        if res and _terminal_receipt(res):
+            owner = _receipt_owner(merged, rid, require_sequence=False)
+            result_owner = _receipt_owner(res, rid, require_sequence=False)
+            if owner is None or result_owner is None or _conflicting_run_ownership(merged, res):
+                raise ValueError(f"Terminal result does not prove dispatch ownership for round {rid!r}.")
+        checked.append((rid, srec, drec, res, merged))
+
+    for rid, srec, drec, res, merged in checked:
+        rdir = rounds / rid
+        dpath = rdir / "dispatch.json"
+        rpath = rdir / "result.json"
+        tok = merged.get("run_token")
+        # 1. Only a matching terminal result proves completion of the indexed attempt.
+        if res and _terminal_receipt(res):
+            if drec and drec.get("phase") != "finalized" and drec.get("run_token") == tok:
+                drec["phase"] = "finalized"
+                if res.get("turn_id"):
+                    drec["target_turn_id"] = res["turn_id"]
+                if write:
+                    _write_json_atomic(dpath, drec)
+            state["in_flight_rounds"].pop(rid, None)
+            state["last_round"] = {
+                "round_id": rid,
+                "mode": res.get("mode"),
+                "status": res["status"],
+                "delivery_status": res.get("delivery_status"),
+                "turn_id": res.get("turn_id"),
+                "completed_at": res.get("completed_at"),
+                "report_updated": res.get("report_updated"),
+                "result_path": str(rpath),
+            }
+            dirty = True
+            continue
+        if merged.get("phase") == "finalized":
+            # The finalized marker still fences redispatch while completion evidence is missing.
+            continue
+
+        # 2. Rejected dispatch.json -> remove from in_flight_rounds AND release rework token idempotently
+        if merged.get("phase") == "rejected" and (merged.get("queued_message_id") or merged.get("target_turn_id")):
+            # Older versions could leave a rejected sidecar carrying an actual acknowledgement.
+            merged["phase"] = "queued_after_nonzero_exit"
+            _restore_rework_reservation(state, merged)
+            if write:
+                _write_json_atomic(dpath, merged)
+            dirty = True
+        elif merged.get("phase") == "rejected":
+            state["in_flight_rounds"].pop(rid, None)
+            _release_rework_token_unlocked(state, merged.get("rework_batch_key"), tok)
+            dirty = True
+            continue
+
+        # 3. Propagate richer dispatch.json fields (phase, queued_message_id, target_turn_id, checkpoint) to state.json
+        if merged != srec:
+            state["in_flight_rounds"][rid] = merged
+            dirty = True
+
+    # Reverification can update a finalized result after it left the in-flight
+    # index. Complete an interrupted update of its project summary on recovery.
+    last = state.get("last_round") or {}
+    if last.get("round_id"):
+        rdir = pdir / "rounds" / last["round_id"]
+        latest = _read_runtime_json(rdir / "result.json")
+        owner = _read_runtime_json(rdir / "dispatch.json") or {}
+        _check_round_identity(latest, project, last["round_id"], rdir / "result.json")
+        _check_round_identity(owner, project, last["round_id"], rdir / "dispatch.json")
+        try:
+            _check_last_round(last, rdir, owner, latest)
+        except ValueError:
+            # Leave inconsistent history for the lifecycle snapshot to diagnose.
+            pass
+        else:
+            for key in ("report_updated", "delivery_status"):
+                if key in latest and last.get(key) != latest[key]:
+                    last[key] = latest[key]
+                    dirty = True
+    if dirty and write:
+        _write_state_unlocked(bridges_dir, project, state)
+    return dirty
+
+
+def load_state(bridges_dir: Path, project: str, reconcile: bool = True) -> dict[str, Any]:
+    with state_lock(bridges_dir, project):
+        state = _read_state_unlocked(bridges_dir, project)
+        if reconcile:
+            reconcile_project_state_unlocked(bridges_dir, project, state)
+        return state
+
+
+def _allocate_free_round_id_unlocked(pdir: Path, state: dict[str, Any]) -> str:
+    occupied = {_identifier_key(rid) for rid in state["in_flight_rounds"]}
+    for tree in ("rounds", "archive"):
+        directory = _round_parent(pdir, tree)
+        if directory.exists():
+            occupied.update(_identifier_key(entry.name) for entry in directory.iterdir())
+    seq = int(state.get("round_seq", 0))
+    while True:
+        seq += 1
+        candidate = f"round-{seq:03d}"
+        if _identifier_key(candidate) not in occupied:
+            state["round_seq"] = seq
+            return candidate
+
+
+def _sync_round_seq_from_explicit_id(state: dict[str, Any], round_id: str) -> None:
+    m = ROUND_NUM_RE.match(round_id)
+    if m:
+        num = int(m.group(1))
+        if num > int(state.get("round_seq", 0)):
+            state["round_seq"] = num
+
+
+# ---- Git Snapshot & Single-Read Report Digest Helpers ----
+
+
+def _run_git(repo_path: Path, args: list[str]) -> Optional[str]:
+    try:
+        res = _run_readonly_probe(["git", "-C", str(repo_path), *args], 10.0)
+        if res.returncode == 0:
+            return res.stdout.strip()
+    except DesktopTaskError:
+        raise
+    except Exception:
+        pass
+    return None
+
+
+def capture_git_head(repo_path: Optional[str]) -> Optional[str]:
+    if not repo_path or not os.path.isdir(repo_path):
+        return None
+    p = Path(repo_path)
+    if _run_git(p, ["rev-parse", "--is-inside-work-tree"]) != "true":
+        return None
+    return _run_git(p, ["rev-parse", "HEAD"])
+
+
+def capture_git_snapshot(repo_path: Optional[str], pre_head: Optional[str] = None) -> dict[str, Any]:
+    if not repo_path or not os.path.isdir(repo_path):
+        return {"is_git_repo": False}
+    p = Path(repo_path)
+    if _run_git(p, ["rev-parse", "--is-inside-work-tree"]) != "true":
+        return {"is_git_repo": False}
+
+    post_head = _run_git(p, ["rev-parse", "HEAD"])
+    branch = _run_git(p, ["rev-parse", "--abbrev-ref", "HEAD"])
+    status_short = _run_git(p, ["status", "--short"]) or ""
+    unstaged_stat = _run_git(p, ["diff", "--stat"]) or ""
+    staged_stat = _run_git(p, ["diff", "--cached", "--stat"]) or ""
+
+    commits_added = ""
+    commit_diff_stat = ""
+    if pre_head and post_head and pre_head != post_head:
+        commits_added = _run_git(p, ["log", "--oneline", f"{pre_head}..{post_head}"]) or ""
+        commit_diff_stat = _run_git(p, ["diff", "--stat", f"{pre_head}..{post_head}"]) or ""
+
+    return {
+        "is_git_repo": True,
+        "repo_path": str(p),
+        "branch": branch,
+        "pre_head": pre_head,
+        "post_head": post_head,
+        "commits_added": commits_added,
+        "commit_diff_stat": commit_diff_stat,
+        "status_short": status_short,
+        "staged_diff_stat": staged_stat,
+        "unstaged_diff_stat": unstaged_stat,
+    }
+
+
+def _has_visible_text(text: str) -> bool:
+    """Require a visible Unicode letter, number, punctuation mark, or symbol."""
+    # Hangul fillers, blank braille, and Egyptian hieroglyph blanks fall into L or S.
+    blank_characters = "\u115f\u1160\u3164\uffa0\u2800\U00013441\U00013442"
+    return any(ch not in blank_characters and unicodedata.category(ch)[0] in "LNPS" for ch in text)
+
+
+def read_report_snapshot(path: Optional[Path]) -> tuple[dict[str, Any], Optional[str]]:
+    """
+    Single-read atomic snapshot of a report file so digest, non_empty, and preview ALWAYS match
+    the exact same byte sequence!
+    """
+    if not path or not _check_path_type(path, directory=False, content=_is_content_path(path)):
+        return {"exists": False, "size": 0, "non_empty": False, "sha256": None}, None
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return {"exists": False, "size": 0, "non_empty": False, "sha256": None}, None
+    encoding = "utf-8"
+    if raw.startswith((codecs.BOM_UTF32_BE, codecs.BOM_UTF32_LE)):
+        encoding = "utf-32"
+    elif raw.startswith((codecs.BOM_UTF16_BE, codecs.BOM_UTF16_LE)):
+        encoding = "utf-16"
+    try:
+        text = raw.decode(encoding)
+        content = text
+    except UnicodeDecodeError:
+        # Preserve decoding diagnostics in the preview without counting them as body text.
+        text = raw.decode(encoding, errors="replace")
+        content = raw.decode(encoding, errors="ignore")
+    digest = {
+        "exists": True,
+        "size": len(raw),
+        "non_empty": _has_visible_text(content),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    return digest, text
+
+
+def stat_file_digest(path: Optional[Path]) -> dict[str, Any]:
+    digest, _ = read_report_snapshot(path)
+    return digest
+
+
+# ---- O(N) Chunk-List JSONL Line Reader ----
+
+
+class ChunkLineSplitter:
+    """True O(N) line splitter: scans newlines only inside newly fed chunks and joins once per line."""
+
+    def __init__(self) -> None:
+        self._parts: list[bytes] = []
+        self._partial_len: int = 0
+
+    def clear(self) -> None:
+        self._parts.clear()
+        self._partial_len = 0
+
+    def feed_with_lengths(self, data: bytes) -> Iterator[tuple[bytes, int]]:
+        """Yield `(raw_line_without_nl, total_raw_bytes_consumed_including_nl)` in O(N)."""
+        if not data:
+            return
+        pos = 0
+        n = len(data)
+        while pos < n:
+            nl = data.find(b"\n", pos)
+            if nl == -1:
+                rem = data[pos:]
+                self._parts.append(rem)
+                self._partial_len += len(rem)
+                return
+            seg_len = nl - pos
+            consumed = self._partial_len + seg_len + 1
+            if self._parts:
+                self._parts.append(data[pos:nl])
+                line = b"".join(self._parts)
+                self._parts.clear()
+                self._partial_len = 0
+            else:
+                line = data[pos:nl]
+            yield line, consumed
+            pos = nl + 1
+
+    def feed(self, data: bytes) -> Iterator[bytes]:
+        for line, _ in self.feed_with_lengths(data):
+            yield line
+
+
+# ---- Rollout Event Parsing, Pre-Offset State Recovery & kqueue Watcher ----
+
+
+def scan_history_state_before_offset(
+    rollout_path: Path, limit_offset: int, *, fd: Optional[int] = None,
+) -> tuple[set[str], list[tuple[dict[str, Any], set[str]]]]:
+    """
+    O(N) streaming scan of complete lines in rollout bytes [0, limit_offset) to reconstruct
+    BOTH `active_turns` AND unresolved `pending_null_aborts` right up to `limit_offset`.
+    """
+    active: set[str] = set()
+    pending_null_aborts: list[tuple[dict[str, Any], set[str]]] = []
+    if limit_offset <= 0:
+        return active, pending_null_aborts
+    splitter = ChunkLineSplitter()
+    try:
+        with (open(rollout_path, "rb") if fd is None else os.fdopen(os.dup(fd), "rb")) as f:
+            f.seek(0)
+            bytes_left = limit_offset
+            while bytes_left > 0:
+                chunk = f.read(min(131072, bytes_left))
+                if not chunk:
+                    break
+                bytes_left -= len(chunk)
+                for raw_line in splitter.feed(chunk):
+                    if (
+                        b"task_started" not in raw_line
+                        and b"task_complete" not in raw_line
+                        and b"turn_aborted" not in raw_line
+                    ):
+                        continue
+                    try:
+                        obj = json.loads(raw_line.decode("utf-8", errors="replace"))
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict) or obj.get("type") != "event_msg":
+                        continue
+                    pl = obj.get("payload")
+                    if not isinstance(pl, dict):
+                        continue
+                    pt = pl.get("type")
+                    tid = pl.get("turn_id")
+                    if pt == "task_started" and isinstance(tid, str):
+                        active.add(tid)
+                    elif pt == "task_complete" and isinstance(tid, str):
+                        active.discard(tid)
+                        _prune_history_abort_snapshots(pending_null_aborts, tid, active)
+                    elif pt == "turn_aborted":
+                        if isinstance(tid, str):
+                            active.discard(tid)
+                            _prune_history_abort_snapshots(pending_null_aborts, tid, active)
+                        elif len(active) == 1:
+                            active.clear()
+                            pending_null_aborts.clear()
+                        elif len(active) > 1:
+                            pending_null_aborts.append((obj, set(active)))
+    except OSError:
+        return active, pending_null_aborts
+    return active, pending_null_aborts
+
+
+def scan_active_turns_before_offset(rollout_path: Path, limit_offset: int) -> set[str]:
+    active, _ = scan_history_state_before_offset(rollout_path, limit_offset)
+    return active
+
+
+def _prune_history_abort_snapshots(
+    pending: list[tuple[dict[str, Any], set[str]]],
+    resolved_tid: str,
+    active: set[str],
+) -> None:
+    q = [resolved_tid]
+    while q:
+        rtid = q.pop(0)
+        next_list: list[tuple[dict[str, Any], set[str]]] = []
+        for ev, cand in pending:
+            cand.discard(rtid)
+            cand.intersection_update(active)
+            if len(cand) == 1:
+                only = next(iter(cand))
+                active.discard(only)
+                q.append(only)
+            elif len(cand) > 1:
+                next_list.append((ev, cand))
+        pending[:] = next_list
+
+
+def serialize_pending_null_aborts(pending: list[tuple[dict[str, Any], set[str]]]) -> list[dict[str, Any]]:
+    return [{"event": ev, "candidates": sorted(cands)} for ev, cands in pending]
+
+
+def deserialize_pending_null_aborts(raw: Any) -> list[tuple[dict[str, Any], set[str]]]:
+    out: list[tuple[dict[str, Any], set[str]]] = []
+    if not isinstance(raw, list):
+        return out
+    for item in raw:
+        if isinstance(item, dict) and isinstance(item.get("event"), dict) and isinstance(item.get("candidates"), list):
+            out.append((item["event"], {str(x) for x in item["candidates"] if isinstance(x, str)}))
+    return out
+
+
+@dataclass
+class TurnWatchState:
+    run_token: Optional[str] = None
+    target_turn_id: Optional[str] = None
+    tentative_turn_id: Optional[str] = None
+    # A target remembered without a matching cursor is evidence for explicit IDs only.
+    remembered_turn_id: Optional[str] = None
+    unassigned_headers: set[str] = field(default_factory=set)
+    ordinary_turn_ids: set[str] = field(default_factory=set)
+    ambiguous_user_message: bool = False
+    saw_target_marker: bool = False
+    pending_correlation: bool = False
+    pending_since: Optional[float] = None
+    active_turns: set[str] = field(default_factory=set)
+    active_queue_turns: list[str] = field(default_factory=list)
+    foreign_turn_ids: set[str] = field(default_factory=set)
+    pending_null_aborts: list[tuple[dict[str, Any], set[str]]] = field(default_factory=list)
+    compactions: int = 0
+    events_seen: int = 0
+    non_object_lines_skipped: int = 0
+    matched_at: Optional[float] = None
+    terminal_event: Optional[dict[str, Any]] = None
+    terminal_status: Optional[str] = None  # "task_complete" | "turn_aborted"
+    checkpoint_warning: Optional[str] = None
+    queued_message_id: Optional[str] = None
+
+    @property
+    def marker(self) -> Optional[str]:
+        return format_run_marker(self.run_token) if self.run_token else None
+
+    @property
+    def is_correlated(self) -> bool:
+        return self.target_turn_id is not None or self.pending_correlation
+
+    def unclaimed_queue_turn(self, turn_id: str) -> bool:
+        return turn_id not in self.foreign_turn_ids and turn_id not in self.ordinary_turn_ids
+
+    def match_single_queued_turn(self) -> None:
+        self.tentative_turn_id = None
+        if (
+            self.target_turn_id is not None
+            or self.ambiguous_user_message
+            or self.unassigned_headers != {self.run_token}
+        ):
+            return
+        candidates = [turn_id for turn_id in self.active_queue_turns if self.unclaimed_queue_turn(turn_id)]
+        if len(candidates) == 1:
+            self.tentative_turn_id = candidates[0]
+
+    def snapshot_for_checkpoint(self, rollout_path: Path, offset: int, fp: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "rollout_path": str(rollout_path),
+            "offset": offset,
+            "fingerprint": fp,
+            "target_turn_id": self.target_turn_id,
+            "active_turns": sorted(self.active_turns),
+            "active_queue_turns": list(self.active_queue_turns),
+            "foreign_turn_ids": sorted(self.foreign_turn_ids),
+            "pending_null_aborts": serialize_pending_null_aborts(self.pending_null_aborts),
+            "terminal_status": self.terminal_status,
+            "terminal_event": self.terminal_event,
+            "compactions": self.compactions,
+            "non_object_lines_skipped": self.non_object_lines_skipped,
+        }
+
+    def lose_cursor(self) -> None:
+        """Keep explicit evidence when an in-place rewrite removes the verified timeline."""
+        self.remembered_turn_id = self.target_turn_id or self.remembered_turn_id
+        self.target_turn_id = self.tentative_turn_id = None
+        self.active_turns.clear()
+        self.active_queue_turns.clear()
+        self.pending_null_aborts.clear()
+        self.unassigned_headers.clear()
+        self.ambiguous_user_message = False
+        self.pending_correlation = False
+        self.pending_since = None
+
+
+def extract_message_text(payload: dict[str, Any]) -> str:
+    parts: list[str] = []
+    content = payload.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict):
+                txt = item.get("text")
+                if isinstance(txt, str):
+                    parts.append(txt)
+    elif isinstance(content, str):
+        parts.append(content)
+    return "\n".join(parts)
+
+
+def _is_explicit_terminal(obj: Any, turn_id: str) -> bool:
+    if not isinstance(obj, dict) or obj.get("type") != "event_msg":
+        return False
+    payload = obj.get("payload")
+    return isinstance(payload, dict) and payload.get("type") in TERMINAL_STATUSES and payload.get("turn_id") == turn_id
+
+
+def _fd_has_recovery_evidence(fd: int, offset: int, token: Optional[str], turn_id: Optional[str]) -> bool:
+    """Disambiguate a copied cursor when the live file repeats exactly the same prefix."""
+    with os.fdopen(os.dup(fd), "rb") as stream:
+        stream.seek(offset)
+        for raw in stream:
+            if not raw.endswith(b"\n"):
+                return False
+            if b"AGY-BRIDGE-RUN:" not in raw and not (turn_id and (b"task_complete" in raw or b"turn_aborted" in raw)):
+                continue
+            try:
+                obj = json.loads(raw)
+            except (ValueError, UnicodeError):
+                continue
+            if turn_id and _is_explicit_terminal(obj, turn_id):
+                return True
+            if token and isinstance(obj, dict) and obj.get("type") == "response_item":
+                payload = obj.get("payload")
+                if isinstance(payload, dict) and payload.get("type") == "message" and payload.get("role") == "user":
+                    if extract_bridge_header_token(extract_message_text(payload), token) == token:
+                        return True
+    return False
+
+
+def _fingerprint_content(fingerprint: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in fingerprint.items() if key not in ("dev", "ino")}
+
+
+def _resolve_pending_null_aborts(st: TurnWatchState, resolved_tid: str) -> bool:
+    """
+    Propagate explicit turn termination across earlier ambiguous `turn_aborted(null)` snapshots.
+    If any snapshot narrows down uniquely to `{target_turn_id}` (or `{tentative_turn_id}` not foreign),
+    terminate cleanly!
+    """
+    queue_resolved = [resolved_tid]
+    while queue_resolved:
+        rtid = queue_resolved.pop(0)
+        remaining: list[tuple[dict[str, Any], set[str]]] = []
+        for ev_obj, cand in st.pending_null_aborts:
+            cand.discard(rtid)
+            cand.intersection_update(st.active_turns)
+            if len(cand) == 1:
+                only = next(iter(cand))
+                st.active_turns.discard(only)
+                if only in st.active_queue_turns:
+                    st.active_queue_turns.remove(only)
+                if st.target_turn_id is not None and only == st.target_turn_id:
+                    st.terminal_status = "turn_aborted"
+                    st.terminal_event = ev_obj
+                    st.pending_null_aborts.clear()
+                    return True
+                if (
+                    st.target_turn_id is None
+                    and st.tentative_turn_id is not None
+                    and only == st.tentative_turn_id
+                    and only not in st.foreign_turn_ids
+                ):
+                    st.target_turn_id = only
+                    st.tentative_turn_id = None
+                    st.pending_correlation = False
+                    st.pending_since = None
+                    st.terminal_status = "turn_aborted"
+                    st.terminal_event = ev_obj
+                    st.pending_null_aborts.clear()
+                    return True
+                queue_resolved.append(only)
+            elif len(cand) > 1:
+                remaining.append((ev_obj, cand))
+        st.pending_null_aborts = remaining
+    return False
+
+
+def process_rollout_object(obj: Any, st: TurnWatchState) -> bool:
+    """
+    Process a single parsed JSONL object from Codex rollout.
+    Returns True if a matching terminal event was reached.
+    """
+    if not isinstance(obj, dict):
+        st.non_object_lines_skipped += 1
+        return False
+
+    st.events_seen += 1
+    top_type = obj.get("type")
+    payload = obj.get("payload")
+
+    if top_type == "compacted":
+        st.compactions += 1
+        return False
+
+    if not isinstance(payload, dict):
+        return False
+
+    ptype = payload.get("type")
+
+    if top_type == "event_msg" and ptype == "task_started":
+        turn_id = payload.get("turn_id")
+        if isinstance(turn_id, str):
+            st.active_turns.add(turn_id)
+            attr = payload.get("turn_attribution")
+            is_queue = isinstance(attr, dict) and attr.get("turn_trigger") == "queue"
+            if is_queue and turn_id not in st.active_queue_turns:
+                st.active_queue_turns.append(turn_id)
+            if is_queue and st.pending_correlation:
+                st.match_single_queued_turn()
+        return False
+
+    if top_type == "response_item" and ptype == "message" and payload.get("role") == "user":
+        text = extract_message_text(payload)
+        header_token = extract_bridge_header_token(text, st.run_token)
+        meta = payload.get("internal_chat_message_metadata_passthrough")
+        tid = meta.get("turn_id") if isinstance(meta, dict) else None
+        tid_str = tid if (isinstance(tid, str) and tid) else None
+
+        if st.run_token and header_token is None:
+            if tid_str:
+                st.ordinary_turn_ids.add(tid_str)
+            else:
+                st.ambiguous_user_message = True
+            if st.pending_correlation:
+                st.match_single_queued_turn()
+        if st.run_token and header_token is not None:
+            if tid_str:
+                st.unassigned_headers.discard(header_token)
+            else:
+                st.unassigned_headers.add(header_token)
+            if header_token != st.run_token:
+                if tid_str:
+                    st.foreign_turn_ids.add(tid_str)
+                    if st.target_turn_id == tid_str:
+                        st.target_turn_id = None
+                        st.remembered_turn_id = None
+                        st.pending_correlation = True
+                        st.pending_since = time.monotonic()
+                if st.pending_correlation:
+                    st.match_single_queued_turn()
+                return False
+
+            # Exact first-line header match for OUR run_token!
+            st.saw_target_marker = True
+            if st.target_turn_id is None:
+                if tid_str and tid_str not in st.foreign_turn_ids:
+                    st.target_turn_id = tid_str
+                    st.tentative_turn_id = None
+                    st.active_turns.add(tid_str)
+                    st.pending_correlation = False
+                    st.pending_since = None
+                    st.matched_at = st.matched_at or time.monotonic()
+                elif not tid_str:
+                    st.pending_correlation = True
+                    st.pending_since = st.pending_since or time.monotonic()
+                    st.match_single_queued_turn()
+                    st.matched_at = time.monotonic()
+        return False
+
+    if top_type == "event_msg" and ptype in TERMINAL_STATUSES:
+        tid = payload.get("turn_id")
+        if (
+            st.target_turn_id is None
+            and tid
+            and tid == st.remembered_turn_id
+            and st.unclaimed_queue_turn(tid)
+        ):
+            st.target_turn_id = tid
+
+    if top_type == "event_msg" and ptype == "task_complete":
+        turn_id = payload.get("turn_id")
+        if isinstance(turn_id, str):
+            st.active_turns.discard(turn_id)
+            if turn_id in st.active_queue_turns:
+                st.active_queue_turns.remove(turn_id)
+
+        if st.run_token is None:
+            st.terminal_status = "task_complete"
+            st.terminal_event = obj
+            return True
+
+        if st.target_turn_id is not None and turn_id == st.target_turn_id:
+            st.terminal_status = "task_complete"
+            st.terminal_event = obj
+            return True
+
+        if (
+            st.target_turn_id is None
+            and st.tentative_turn_id is not None
+            and turn_id == st.tentative_turn_id
+            and turn_id not in st.foreign_turn_ids
+        ):
+            st.target_turn_id = turn_id
+            st.tentative_turn_id = None
+            st.pending_correlation = False
+            st.pending_since = None
+            st.terminal_status = "task_complete"
+            st.terminal_event = obj
+            return True
+
+        if isinstance(turn_id, str) and st.pending_null_aborts:
+            if _resolve_pending_null_aborts(st, turn_id):
+                return True
+        return False
+
+    if top_type == "event_msg" and ptype == "turn_aborted":
+        turn_id = payload.get("turn_id")
+        if isinstance(turn_id, str):
+            st.active_turns.discard(turn_id)
+            if turn_id in st.active_queue_turns:
+                st.active_queue_turns.remove(turn_id)
+
+        if st.run_token is None:
+            if turn_id is None and len(st.active_turns) == 1:
+                st.active_turns.clear()
+                st.active_queue_turns.clear()
+            st.terminal_status = "turn_aborted"
+            st.terminal_event = obj
+            return True
+
+        eff_target = st.target_turn_id or (
+            st.tentative_turn_id if (st.tentative_turn_id and st.tentative_turn_id not in st.foreign_turn_ids) else None
+        )
+        if eff_target is not None:
+            if turn_id == eff_target:
+                st.target_turn_id = eff_target
+                st.tentative_turn_id = None
+                st.pending_correlation = False
+                st.pending_since = None
+                st.terminal_status = "turn_aborted"
+                st.terminal_event = obj
+                return True
+            if turn_id is None:
+                other_active = st.active_turns - {eff_target}
+                if not other_active and eff_target in st.active_turns:
+                    st.active_turns.discard(eff_target)
+                    if eff_target in st.active_queue_turns:
+                        st.active_queue_turns.remove(eff_target)
+                    st.target_turn_id = eff_target
+                    st.tentative_turn_id = None
+                    st.pending_correlation = False
+                    st.pending_since = None
+                    st.terminal_status = "turn_aborted"
+                    st.terminal_event = obj
+                    return True
+                if st.active_turns:
+                    st.pending_null_aborts.append((obj, set(st.active_turns)))
+                return False
+            if isinstance(turn_id, str) and st.pending_null_aborts:
+                if _resolve_pending_null_aborts(st, turn_id):
+                    return True
+        else:
+            if turn_id is None:
+                if len(st.active_turns) == 1:
+                    st.active_turns.clear()
+                    st.active_queue_turns.clear()
+                    st.pending_null_aborts.clear()
+                elif len(st.active_turns) > 1:
+                    st.pending_null_aborts.append((obj, set(st.active_turns)))
+            elif isinstance(turn_id, str) and st.pending_null_aborts:
+                _resolve_pending_null_aborts(st, turn_id)
+        return False
+
+    return False
+
+
+def replay_segment_into_state(segment_path: Path, st: TurnWatchState, start_offset: int = 0) -> bool:
+    """Replay a rollout segment sequentially into an existing TurnWatchState. Returns True on terminal match."""
+    splitter = ChunkLineSplitter()
+    try:
+        with open(segment_path, "rb") as f:
+            if start_offset > 0:
+                f.seek(start_offset)
+            while True:
+                chunk = f.read(131072)
+                if not chunk:
+                    break
+                for raw_line in splitter.feed(chunk):
+                    raw_line = raw_line.strip()
+                    if not raw_line:
+                        continue
+                    try:
+                        obj = json.loads(raw_line.decode("utf-8", errors="replace"))
+                    except json.JSONDecodeError:
+                        continue
+                    if process_rollout_object(obj, st):
+                        return True
+    except OSError:
+        return False
+    return False
+
+
+@dataclass(frozen=True)
+class WatchEvent:
+    fd: int
+    invalidated: bool
+
+
+class FileWatcher(Protocol):
+    def watch_fd(self, fd: int) -> None: ...
+
+    def unwatch_fd(self, fd: int) -> None: ...
+
+    def wait(self, timeout: float) -> list[WatchEvent]: ...
+
+    def close(self) -> None: ...
+
+
+class KqueueWatcher:
+    def __init__(self) -> None:
+        self._kqueue = select.kqueue()
+
+    def watch_fd(self, fd: int) -> None:
+        event = select.kevent(
+            fd, filter=select.KQ_FILTER_VNODE, flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE | select.KQ_EV_CLEAR,
+            fflags=(select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND | select.KQ_NOTE_DELETE
+                    | select.KQ_NOTE_RENAME | select.KQ_NOTE_ATTRIB),
+        )
+        self._kqueue.control([event], 0, 0)
+
+    def unwatch_fd(self, fd: int) -> None:
+        event = select.kevent(fd, filter=select.KQ_FILTER_VNODE, flags=select.KQ_EV_DELETE)
+        try:
+            self._kqueue.control([event], 0, 0)
+        except OSError as exc:
+            if exc.errno not in (errno.ENOENT, errno.EBADF):
+                raise
+
+    def wait(self, timeout: float) -> list[WatchEvent]:
+        return [WatchEvent(event.ident, bool(event.fflags & (select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME)))
+                for event in self._kqueue.control(None, 8, timeout)]
+
+    def close(self) -> None:
+        self._kqueue.close()
+
+
+class RolloutFollower:
+    """
+    Zero-polling macOS kqueue follower with:
+    - Zero-TOCTOU open-first fd verification via `os.pread`
+    - O(N) chunk-list streaming line reassembly
+    - Old-FD complete tail drain BEFORE switching to a rotated inode
+    - Fixed-length head + rolling pre-cursor anchor digest verified before every drain
+    - Per-event busy/idle transition tracking and checkpoint persistence callback
+    """
+
+    def __init__(
+        self,
+        rollout_path: Path,
+        start_offset: int,
+        codex_home: Path,
+        thread_id: str,
+        expected_fingerprint: Optional[dict[str, Any]] = None,
+    ):
+        self.rollout_path = rollout_path
+        self.live_path = rollout_path
+        self.offset = start_offset
+        self.parsed_offset = start_offset
+        self.codex_home = codex_home
+        self.thread_id = thread_id
+        self.expected_fingerprint = expected_fingerprint
+        self.splitter = ChunkLineSplitter()
+        self.fd: Optional[int] = None
+        self.dev: Optional[int] = None
+        self.ino: Optional[int] = None
+        self.head_len: int = 0
+        self.head_sha256: str = ""
+        self.anchor_start: int = 0
+        self.anchor_len: int = 0
+        self.anchor_sha256: str = ""
+        self.pending_reopen: bool = False
+        self.boundary_verified = False
+        self.replay_initial_archives = False
+        self.seen_inodes: set[tuple[int, int]] = set()
+        self.recovery_successors: set[tuple[int, int]] = set()
+        self.explicit_terminal_only: Optional[str] = None
+        self.repeated_live_prefix: Optional[dict[str, Any]] = None
+        self.directory_mtime_ns: Optional[int] = None
+        self.watcher: Optional[FileWatcher] = None
+
+    def open(self) -> None:
+        self.watcher = KqueueWatcher()
+        self.directory_mtime_ns = self._live_directory_mtime()
+        if self.expected_fingerprint:
+            matched = self._open_matching_cursor(
+                [self.live_path], self.offset, self.expected_fingerprint, allow_copy=False,
+            ) or self._open_matching_start(self._initial_candidates(), self.offset, self.expected_fingerprint)
+            if matched:
+                self.boundary_verified = True
+                return
+            self.offset = 0
+            self.parsed_offset = 0
+        try:
+            fd = os.open(str(self.live_path), os.O_RDONLY)
+        except FileNotFoundError:
+            self.offset = 0
+            self.parsed_offset = 0
+            self.splitter.clear()
+            self.pending_reopen = True
+            return
+        self._attach_open_fd(fd, self.live_path)
+
+    def _initial_candidates(self) -> list[Path]:
+        paths = find_all_rollout_segments_chronological(self.codex_home, self.thread_id, self.live_path)
+        return [self.live_path, *(path for path in paths if path != self.live_path)]
+
+    def _archive_candidates(self, paths: list[Path]) -> list[Path]:
+        return [
+            path for path in paths
+            if path != self.live_path and (not path.name.endswith(".jsonl") or "archived_sessions" in path.parts)
+        ]
+
+    def _open_matching_start(
+        self, paths: list[Path], offset: int, fingerprint: dict[str, Any], token: Optional[str] = None,
+    ) -> bool:
+        # A live replacement can repeat the first session_meta line while earlier work lives in archives.
+        # Content alone therefore identifies an initial dispatch boundary only in an archived segment.
+        if self._open_matching_cursor(paths, offset, fingerprint, allow_copy=False):
+            if self.rollout_path == self.live_path and token:
+                self._recover_copied_fd((token, None))
+            return True
+        archived = self._archive_candidates(paths)
+        if token and self._open_matching_cursor(archived, offset, fingerprint, evidence=(token, None)):
+            return True
+        return self._open_matching_cursor(archived, offset, fingerprint)
+
+    def _open_matching_cursor(
+        self, paths: list[Path], offset: int, fingerprint: dict[str, Any], *, allow_copy: bool = True,
+        evidence: Optional[tuple[Optional[str], Optional[str]]] = None,
+    ) -> bool:
+        """Attach the exact FD whose original identity or copied prefix matches the cursor."""
+        if fingerprint.get("offset") != offset:
+            return False
+        content_fingerprint = _fingerprint_content(fingerprint)
+        fingerprints = [fingerprint]
+        if allow_copy and offset > 0 and content_fingerprint.get("head_sha256") and content_fingerprint.get("anchor_sha256"):
+            fingerprints.append(content_fingerprint)
+        for expected in fingerprints:
+            for path in paths:
+                try:
+                    fd = os.open(str(path), os.O_RDONLY)
+                except OSError:
+                    continue
+                if verify_fd_fingerprint(fd, expected) and (
+                    evidence is None or _fd_has_recovery_evidence(fd, offset, *evidence)
+                ):
+                    self.offset = self.parsed_offset = offset
+                    self._attach_open_fd(fd, path)
+                    self.offset = self.parsed_offset = offset
+                    self.head_len = expected.get("head_len", min(ANCHOR_WINDOW_BYTES, offset))
+                    self.head_sha256 = expected.get("head_sha256", "")
+                    self.anchor_start = expected.get("anchor_start", 0)
+                    self.anchor_len = expected.get("anchor_len", 0)
+                    self.anchor_sha256 = expected.get("anchor_sha256", "")
+                    if path != self.live_path:
+                        self.repeated_live_prefix = content_fingerprint
+                    return True
+                os.close(fd)
+        return False
+
+    def open_for_resume(self, inflight: dict[str, Any]) -> TurnWatchState:
+        """Recover state and a matching cursor together, before processing any new lines."""
+        self.watcher = KqueueWatcher()
+        self.directory_mtime_ns = self._live_directory_mtime()
+        checkpoint = inflight.get("checkpoint")
+        if not isinstance(checkpoint, dict):
+            checkpoint = {}
+        target = checkpoint.get("target_turn_id") or inflight.get("target_turn_id")
+        terminal = checkpoint.get("terminal_status")
+        event = checkpoint.get("terminal_event")
+        payload = event.get("payload") if isinstance(event, dict) and event.get("type") == "event_msg" else None
+        if (
+            target and terminal in TERMINAL_STATUSES and isinstance(payload, dict)
+            and payload.get("type") == terminal
+            and (payload.get("turn_id") == target or (terminal == "turn_aborted" and payload.get("turn_id") is None))
+        ):
+            self.rollout_path = Path(checkpoint.get("rollout_path") or self.live_path)
+            return TurnWatchState(
+                run_token=inflight.get("run_token"), target_turn_id=target, saw_target_marker=True,
+                terminal_status=terminal, terminal_event=event,
+                compactions=checkpoint.get("compactions", 0),
+                non_object_lines_skipped=checkpoint.get("non_object_lines_skipped", 0),
+            )
+
+        paths = self._initial_candidates()
+        cp_fp = checkpoint.get("fingerprint")
+        cp_path = Path(checkpoint.get("rollout_path") or self.live_path)
+        cp_paths = [cp_path, *(path for path in paths if path != cp_path)]
+        active = checkpoint.get("active_turns")
+        # Older checkpoints could skip the very terminal event that confirmed the target.
+        # Its target is absent from the active set, so replay using the dispatch boundary.
+        if (
+            target and (active is None or target in active)
+            and isinstance(cp_fp, dict) and isinstance(checkpoint.get("offset"), int)
+            and self._open_matching_cursor(cp_paths, checkpoint["offset"], cp_fp)
+        ):
+            if self.rollout_path == self.live_path:
+                self._recover_copied_fd((inflight.get("run_token"), target))
+            self._allow_newer_unstamped_segments(cp_fp, paths)
+            return TurnWatchState(
+                run_token=inflight.get("run_token"), target_turn_id=target, saw_target_marker=True,
+                active_turns=set(active or [target]),
+                active_queue_turns=list(checkpoint.get("active_queue_turns") or []),
+                foreign_turn_ids=set(checkpoint.get("foreign_turn_ids") or []),
+                pending_null_aborts=deserialize_pending_null_aborts(checkpoint.get("pending_null_aborts")),
+                compactions=checkpoint.get("compactions", 0),
+                non_object_lines_skipped=checkpoint.get("non_object_lines_skipped", 0),
+            )
+
+        state = TurnWatchState(
+            run_token=inflight.get("run_token"), remembered_turn_id=target, saw_target_marker=bool(target),
+        )
+        start_fp = inflight.get("start_fingerprint")
+        start_offset = int(inflight["start_offset"])
+        if isinstance(start_fp, dict):
+            self.boundary_verified = self._open_matching_start(paths, start_offset, start_fp, state.run_token)
+        elif self.live_path.is_file():
+            self._open_segment_from_start(self.live_path, start_offset)
+            self.boundary_verified = self.offset == start_offset
+        if self.boundary_verified:
+            if "pre_active_turns" in inflight:
+                state.active_turns = set(inflight.get("pre_active_turns") or [])
+                state.pending_null_aborts = deserialize_pending_null_aborts(inflight.get("pre_pending_null_aborts"))
+            else:
+                state.active_turns, state.pending_null_aborts = scan_history_state_before_offset(
+                    self.rollout_path, start_offset, fd=self.fd,
+                )
+            self._allow_newer_unstamped_segments(start_fp, paths)
+        else:
+            self.pending_reopen = True
+            self.replay_initial_archives = True
+        return state
+
+    def _allow_newer_unstamped_segments(
+        self, fingerprint: Optional[dict[str, Any]], paths: list[Path],
+    ) -> None:
+        """Recognize forward-numbered legacy rotations after an original dispatch inode."""
+        if not fingerprint or (fingerprint.get("dev"), fingerprint.get("ino")) != (self.dev, self.ino):
+            return
+        match = re.fullmatch(r"(.+\.jsonl)\.[0-9]+", self.rollout_path.name)
+        if not match or _segment_timestamp_ns(self.rollout_path) is not None:
+            return
+        assert self.fd is not None
+        written_at = os.fstat(self.fd).st_mtime_ns
+        for path in paths:
+            if path.parent != self.rollout_path.parent or not re.fullmatch(re.escape(match[1]) + r"\.[0-9]+", path.name):
+                continue
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            if _file_birth_ns(st) > written_at and _segment_timestamp_ns(path) is None:
+                self.recovery_successors.add((st.st_dev, st.st_ino))
+
+    def _open_segment_from_start(self, path: Path, offset: int) -> None:
+        try:
+            fd = os.open(str(path), os.O_RDONLY)
+        except OSError:
+            return
+        self.offset = self.parsed_offset = offset
+        self._attach_open_fd(fd, path)
+
+    def _refresh_digests_from_fd(self) -> None:
+        if self.fd is None:
+            return
+        eff = self.offset
+        if eff <= 0:
+            self.head_len = 0
+            self.head_sha256 = ""
+            self.anchor_start = 0
+            self.anchor_len = 0
+            self.anchor_sha256 = ""
+            return
+        new_head_len = min(ANCHOR_WINDOW_BYTES, eff)
+        if new_head_len > self.head_len:
+            hdata = os.pread(self.fd, new_head_len, 0)
+            self.head_len = len(hdata)
+            self.head_sha256 = hashlib.sha256(hdata).hexdigest() if hdata else ""
+        a_start = max(0, eff - ANCHOR_WINDOW_BYTES)
+        a_len = eff - a_start
+        adata = os.pread(self.fd, a_len, a_start)
+        self.anchor_start = a_start
+        self.anchor_len = len(adata)
+        self.anchor_sha256 = hashlib.sha256(adata).hexdigest() if adata else ""
+
+    def current_checkpoint_cursor(self) -> tuple[int, dict[str, Any]]:
+        """Return exact line-aligned `(parsed_offset, fingerprint)` right after the last yielded line."""
+        off = self.parsed_offset
+        if self.fd is None:
+            return off, {
+                "dev": self.dev,
+                "ino": self.ino,
+                "offset": off,
+                "head_len": 0,
+                "head_sha256": "",
+                "anchor_start": 0,
+                "anchor_len": 0,
+                "anchor_sha256": "",
+            }
+        return off, compute_fd_fingerprint(self.fd, off)
+
+    def _verify_fd_continuity(self) -> bool:
+        if self.fd is None:
+            return False
+        try:
+            st = os.fstat(self.fd)
+            if st.st_size < self.offset:
+                return False
+            if self.head_len > 0:
+                hdata = os.pread(self.fd, self.head_len, 0)
+                if len(hdata) != self.head_len or hashlib.sha256(hdata).hexdigest() != self.head_sha256:
+                    return False
+            if self.anchor_len > 0:
+                adata = os.pread(self.fd, self.anchor_len, self.anchor_start)
+                if len(adata) != self.anchor_len or hashlib.sha256(adata).hexdigest() != self.anchor_sha256:
+                    return False
+        except OSError:
+            return False
+        return True
+
+    def _attach_open_fd(self, fd: int, path: Path) -> None:
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+        self.fd = fd
+        self.explicit_terminal_only = None
+        st = os.fstat(self.fd)
+        self.dev = st.st_dev
+        self.ino = st.st_ino
+        self.seen_inodes.add((st.st_dev, st.st_ino))
+        self.rollout_path = path
+        self.head_len = 0
+        self.head_sha256 = ""
+        self.anchor_start = 0
+        self.anchor_len = 0
+        self.anchor_sha256 = ""
+        if self.offset > st.st_size:
+            self.offset = 0
+            self.parsed_offset = 0
+            self.splitter.clear()
+        self._refresh_digests_from_fd()
+        assert self.watcher is not None
+        self.watcher.watch_fd(self.fd)
+        self.pending_reopen = False
+
+    def close(self) -> None:
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+        if self.watcher is not None:
+            try:
+                self.watcher.close()
+            except OSError:
+                pass
+            self.watcher = None
+
+    def _iter_current_fd_objects(self) -> Iterator[Any]:
+        """Stream all unread lines from the CURRENTLY OPEN `self.fd` without switching inodes."""
+        if self.fd is None:
+            return
+        st = os.fstat(self.fd)
+        if st.st_size <= self.offset:
+            return
+        remaining = st.st_size - self.offset
+        advanced = False
+        try:
+            while remaining > 0:
+                data = os.pread(self.fd, min(remaining, 131072), self.offset)
+                if not data:
+                    break
+                self.offset += len(data)
+                remaining -= len(data)
+                advanced = True
+                for raw_line, consumed_bytes in self.splitter.feed_with_lengths(data):
+                    self.parsed_offset += consumed_bytes
+                    raw_line = raw_line.strip()
+                    if not raw_line:
+                        continue
+                    try:
+                        obj = json.loads(raw_line.decode("utf-8", errors="replace"))
+                    except json.JSONDecodeError:
+                        continue
+                    if self.explicit_terminal_only is None or _is_explicit_terminal(obj, self.explicit_terminal_only):
+                        yield obj
+        finally:
+            if advanced:
+                self._refresh_digests_from_fd()
+
+    def _live_candidate(self) -> Optional[Path]:
+        if self.live_path.is_file():
+            return self.live_path
+        found = find_rollout_by_glob(self.codex_home, self.thread_id)
+        return Path(found) if found else None
+
+    def _live_directory_mtime(self) -> Optional[int]:
+        try:
+            return self.live_path.parent.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def _live_inode_is_attached(self) -> bool:
+        try:
+            st = self.live_path.stat()
+        except OSError:
+            return False
+        return (st.st_dev, st.st_ino) == (self.dev, self.ino)
+
+    def _replacement_segments(self, live: Optional[Path]) -> list[tuple[Path, os.stat_result]]:
+        paths = find_all_rollout_segments_chronological(self.codex_home, self.thread_id, self.live_path)
+        if live in paths:
+            paths.remove(live)
+            paths.append(live)
+        candidates = []
+        for path in paths:
+            try:
+                candidates.append((path, path.stat()))
+            except OSError:
+                continue
+        return candidates
+
+    def _recover_copied_fd(self, evidence: Optional[tuple[Optional[str], Optional[str]]] = None) -> bool:
+        """Recover the unread tail from a copy before reading the replaced live content."""
+        old_inode = (self.dev, self.ino)
+        parsed_offset = self.parsed_offset
+        fp = {
+            "dev": self.dev, "ino": self.ino, "offset": self.offset,
+            "head_len": self.head_len, "head_sha256": self.head_sha256,
+            "anchor_start": self.anchor_start, "anchor_len": self.anchor_len, "anchor_sha256": self.anchor_sha256,
+        }
+        archived = [
+            path for path, st in self._replacement_segments(self._live_candidate())
+            if (st.st_dev, st.st_ino) not in self.seen_inodes
+        ]
+        if self._open_matching_cursor(archived, self.offset, fp, evidence=evidence):
+            self.parsed_offset = parsed_offset
+            self.seen_inodes.discard(old_inode)
+            assert self.fd is not None
+            self.repeated_live_prefix = _fingerprint_content(compute_fd_fingerprint(self.fd, parsed_offset))
+            return True
+        return False
+
+    def iter_new_objects(self, watch_state: Optional[TurnWatchState] = None) -> Iterator[Any]:
+        """
+        Verify continuity, drain current fd tail completely BEFORE switching to any rotated inode,
+        and stream newly appended JSONL objects in O(N).
+        """
+        if self.fd is not None:
+            directory_mtime = self._live_directory_mtime()
+            directory_changed = directory_mtime != self.directory_mtime_ns
+            self.directory_mtime_ns = directory_mtime
+            if not self._verify_fd_continuity():
+                if not self._recover_copied_fd():
+                    self.offset = self.parsed_offset = 0
+                    self.splitter.clear()
+                    self._refresh_digests_from_fd()
+                    if watch_state is not None:
+                        watch_state.lose_cursor()
+            elif (
+                directory_changed and watch_state and watch_state.run_token
+                and self.rollout_path == self.live_path and self._live_inode_is_attached()
+            ):
+                # A replacement may have restored the same prefix at the same inode.
+                self._recover_copied_fd((watch_state.run_token, watch_state.target_turn_id))
+        if self.fd is not None:
+            yield from self._iter_current_fd_objects()
+
+        live = self._live_candidate()
+        current_inode = (self.dev, self.ino)
+        if live is not None:
+            try:
+                st = live.stat()
+            except OSError:
+                live = None
+            else:
+                if (st.st_dev, st.st_ino) == current_inode:
+                    self.pending_reopen = live != self.live_path
+                    return
+
+        self.pending_reopen = True
+        candidates = self._replacement_segments(live)
+        inferred_successors: set[tuple[int, int]] = set()
+        if self.fd is None and not self.replay_initial_archives:
+            candidates = [(path, st) for path, st in candidates if path == live]
+        elif self.fd is not None:
+            for index, (_, st) in enumerate(candidates):
+                if (st.st_dev, st.st_ino) == current_inode:
+                    successors = [
+                        (path, earlier) for path, earlier in candidates[:index]
+                        if (earlier.st_dev, earlier.st_ino) in self.recovery_successors
+                    ]
+                    successors.sort(key=lambda item: _file_birth_ns(item[1]))
+                    inferred_successors = {(earlier.st_dev, earlier.st_ino) for _, earlier in successors}
+                    candidates = successors + candidates[index + 1:]
+                    break
+            else:
+                # An unlinked FD still provides its tail and creation time.
+                birth_ns = _file_birth_ns(os.fstat(self.fd))
+                candidates = [(path, st) for path, st in candidates if path == live or _file_birth_ns(st) > birth_ns]
+        for path, snapshot in candidates:
+            identity = (snapshot.st_dev, snapshot.st_ino)
+            if identity in self.seen_inodes:
+                continue
+            inferred = identity in inferred_successors
+            inferred_target = watch_state.target_turn_id if watch_state is not None else None
+            if inferred and inferred_target is None:
+                continue
+            try:
+                new_fd = os.open(str(path), os.O_RDONLY)
+            except OSError:
+                return
+            try:
+                st = os.fstat(new_fd)
+                if (st.st_dev, st.st_ino) != identity:
+                    return  # A concurrent rotation changed the candidate; rediscover on the next wakeup.
+                yield from self._iter_current_fd_objects()
+                offset = 0
+                if path == live and self.repeated_live_prefix:
+                    latest_offset, latest_fp = self.current_checkpoint_cursor()
+                    if latest_offset >= self.repeated_live_prefix["offset"] and verify_fd_fingerprint(
+                        new_fd, _fingerprint_content(latest_fp)
+                    ):
+                        offset = latest_offset
+                    elif verify_fd_fingerprint(new_fd, self.repeated_live_prefix):
+                        offset = self.repeated_live_prefix["offset"]
+                    self.repeated_live_prefix = None
+                self.offset = self.parsed_offset = offset
+                self.splitter.clear()
+                attached_fd, new_fd = new_fd, None
+                self._attach_open_fd(attached_fd, path)
+                if inferred:
+                    self.explicit_terminal_only = inferred_target
+                self.recovery_successors.clear()
+            finally:
+                if new_fd is not None:
+                    os.close(new_fd)
+            self.pending_reopen = path != self.live_path
+            yield from self._iter_current_fd_objects()
+
+    def wait_for_terminal(
+        self,
+        watch_state: TurnWatchState,
+        timeout_sec: float,
+        start_timeout_sec: float,
+        queued_msg_id: Optional[str] = None,
+        correlation_grace_sec: float = 30.0,
+        dispatch_phase: str = "queued",
+        on_checkpoint: Optional[Callable[[dict[str, Any]], None]] = None,
+        queue_probe: Optional[Callable[[], tuple[str, Optional[str]]]] = None,
+    ) -> str:
+        """
+        Block via macOS kqueue until terminal event, watchdog failure, or timeout.
+        Returns one of:
+          'task_complete', 'turn_aborted', 'queue_not_consumed',
+          'queue_consumed_uncorrelated', 'dispatch_outcome_unknown', 'timeout'.
+        """
+        assert self.watcher is not None
+        if watch_state.terminal_status in TERMINAL_STATUSES:
+            return watch_state.terminal_status
+        started_monotonic = time.monotonic()
+        deadline = started_monotonic + timeout_sec
+        was_busy = bool(watch_state.active_turns)
+        idle_since: Optional[float] = None if was_busy else started_monotonic
+        consumed_seen_at: Optional[float] = None
+        last_queue_check: float = 0.0
+
+        def _probe_queue() -> str:
+            nonlocal queued_msg_id, dispatch_phase
+            if queue_probe is None:
+                qstate, discovered_id = check_target_queue_state(
+                    self.codex_home, self.thread_id, queued_msg_id, watch_state.run_token,
+                )
+            else:
+                qstate, discovered_id = queue_probe()
+            if discovered_id:
+                queued_msg_id = discovered_id
+                watch_state.queued_message_id = discovered_id
+                if dispatch_phase in ("intent", "unknown"):
+                    dispatch_phase = "queued"
+            return qstate
+
+        def _persist_checkpoint_with_retry() -> None:
+            if on_checkpoint is None or watch_state.target_turn_id is None:
+                return
+            cp_off, cp_fp = self.current_checkpoint_cursor()
+            cp = watch_state.snapshot_for_checkpoint(
+                self.rollout_path,
+                cp_off,
+                cp_fp,
+            )
+            last_err: Optional[Exception] = None
+            for attempt in range(3):
+                try:
+                    on_checkpoint(cp)
+                    return
+                except (ArchivedRoundError, _DirectoryDurabilityError):
+                    raise
+                except Exception as exc:
+                    if isinstance(exc, DesktopTaskError) and exc.reason == "timeout" and _RELAY_LOCK_DEADLINE.get() is not None:
+                        raise
+                    last_err = exc
+                    delay = 0.05 * (attempt + 1)
+                    time.sleep(min(delay, _relay_wait_budget(_RELAY_LOCK_DEADLINE.get(), delay)))
+            warn = f"Checkpoint persistence failed after 3 attempts: {last_err}"
+            watch_state.checkpoint_warning = warn
+            print(f"WARNING: {warn}", file=sys.stderr)
+
+        def _drain_and_process() -> Optional[str]:
+            nonlocal was_busy, idle_since, consumed_seen_at
+            for obj in self.iter_new_objects(watch_state):
+                prev_tid = watch_state.target_turn_id
+                done_flag = process_rollout_object(obj, watch_state)
+
+                # Update busy <-> idle transitions PER EVENT so same-batch start+complete refreshes idle_since!
+                is_busy = bool(watch_state.active_turns)
+                if is_busy:
+                    was_busy = True
+                    idle_since = None
+                    consumed_seen_at = None
+                elif was_busy:
+                    was_busy = False
+                    idle_since = time.monotonic()
+                    consumed_seen_at = None
+
+                # Persist exact cursor checkpoint as soon as target_turn_id is confirmed!
+                if prev_tid is None and watch_state.target_turn_id is not None:
+                    _persist_checkpoint_with_retry()
+
+                if done_flag:
+                    return watch_state.terminal_status or "task_complete"
+            return None
+
+        # Always drain first before blocking (EV_CLEAR safety)
+        done = _drain_and_process()
+        if done:
+            return done
+
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                return "timeout"
+
+            if self.pending_reopen:
+                done = _drain_and_process()
+                if done:
+                    return done
+
+            wait_slice = min(30.0, deadline - now)
+
+            # Deadline for unresolved pending_correlation (only when NO active tentative queue turn is running)
+            if (
+                watch_state.run_token is not None
+                and watch_state.pending_correlation
+                and watch_state.target_turn_id is None
+                and watch_state.pending_since is not None
+                and (watch_state.tentative_turn_id is None or watch_state.tentative_turn_id not in watch_state.active_turns)
+            ):
+                rem_pend = correlation_grace_sec - (now - watch_state.pending_since)
+                if rem_pend <= 0:
+                    done = _drain_and_process()
+                    if done:
+                        return done
+                    if watch_state.target_turn_id is None and (
+                        watch_state.tentative_turn_id is None
+                        or watch_state.tentative_turn_id not in watch_state.active_turns
+                    ):
+                        return "queue_consumed_uncorrelated"
+                else:
+                    wait_slice = min(wait_slice, rem_pend)
+
+            # Busy-aware pre-correlation watchdog
+            if watch_state.run_token is not None and not watch_state.is_correlated and start_timeout_sec > 0:
+                if watch_state.active_turns:
+                    was_busy = True
+                    idle_since = None
+                    consumed_seen_at = None
+                else:
+                    if idle_since is None:
+                        idle_since = now
+                    idle_elapsed = now - idle_since
+                    if idle_elapsed >= start_timeout_sec:
+                        if consumed_seen_at is not None:
+                            if (now - consumed_seen_at) >= correlation_grace_sec:
+                                done = _drain_and_process()
+                                if done:
+                                    return done
+                                if not watch_state.is_correlated:
+                                    qstate_final = _probe_queue()
+                                    if qstate_final == "present":
+                                        return "queue_not_consumed"
+                                    if qstate_final == "unavailable":
+                                        consumed_seen_at = None
+                                        wait_slice = min(wait_slice, 5.0)
+                                    else:
+                                        if dispatch_phase in ("intent", "unknown") and not watch_state.saw_target_marker:
+                                            return "dispatch_outcome_unknown"
+                                        return "queue_consumed_uncorrelated"
+                            else:
+                                rem_grace = correlation_grace_sec - (now - consumed_seen_at)
+                                wait_slice = min(wait_slice, rem_grace)
+                        else:
+                            if (now - last_queue_check) >= 5.0 or last_queue_check == 0.0:
+                                last_queue_check = now
+                                qstate = _probe_queue()
+                                if qstate == "present":
+                                    return "queue_not_consumed"
+                                if qstate == "absent":
+                                    consumed_seen_at = now
+                                    wait_slice = min(wait_slice, correlation_grace_sec)
+                                else:
+                                    wait_slice = min(wait_slice, 10.0)
+                            else:
+                                wait_slice = min(wait_slice, max(1.0, 5.0 - (now - last_queue_check)))
+                    else:
+                        rem_start = start_timeout_sec - idle_elapsed
+                        wait_slice = min(wait_slice, rem_start)
+
+            if self.pending_reopen:
+                wait_slice = min(wait_slice, 0.5)
+
+            try:
+                events = self.watcher.wait(wait_slice)
+            except InterruptedError:
+                continue
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                raise
+
+            if any(event.invalidated for event in events):
+                self.pending_reopen = True
+
+            done = _drain_and_process()
+            if done:
+                return done
+
+
+# ---- Output Formatting, Single-Read Report Evaluation & Atomic Commit ----
+
+
+def evaluate_report_freshness(
+    report_path: Optional[Path],
+    report_before_meta: Optional[dict[str, Any]],
+    *, relay: Optional[dict[str, Any]] = None,
+) -> tuple[bool, Optional[bool], Optional[str], dict[str, Any]]:
+    """
+    Single-read atomic report evaluation: hash, non_empty (Unicode/BOM aware), and text preview
+    are ALL computed from the exact same `read_bytes()` snapshot!
+    """
+    if relay is None:
+        after, report_text = read_report_snapshot(report_path)
+    else:
+        after, report_text = _relay_report_snapshot(report_path, relay)
+    exists = bool(after["exists"])
+
+    if report_path is None:
+        return False, None, None, after
+
+    if not exists or not after["non_empty"]:
+        return exists, False, report_text, after
+
+    if not report_before_meta or "sha256" not in report_before_meta:
+        return exists, None, report_text, after
+
+    if not report_before_meta.get("exists"):
+        return exists, True, report_text, after
+
+    updated = after["sha256"] != report_before_meta.get("sha256")
+    return exists, updated, report_text, after
+
+
+def build_result_summary(
+    *,
+    project: str,
+    round_id: Optional[str],
+    mode: Optional[str],
+    dispatch_seq: Optional[int],
+    thread_id: str,
+    rollout_path: Path,
+    status: str,
+    watch_state: TurnWatchState,
+    task_path: Optional[Path],
+    report_path: Optional[Path],
+    report_before_meta: Optional[dict[str, Any]],
+    git_snapshot: dict[str, Any],
+    elapsed_sec: float,
+    queued_msg_id: Optional[str] = None,
+    note: Optional[str] = None,
+    relay: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    term_payload = (watch_state.terminal_event or {}).get("payload", {})
+    last_msg = term_payload.get("last_agent_message") if isinstance(term_payload, dict) else None
+
+    report_exists, report_updated, report_text, report_after_meta = evaluate_report_freshness(
+        report_path, report_before_meta, relay=relay,
+    )
+
+    note = _with_checkpoint_warning(note, watch_state.checkpoint_warning)
+
+    delivery_status = "not_applicable"
+    if status == "task_complete" and report_path is not None:
+        if report_updated is True:
+            delivery_status = "verified"
+        elif mode in ("design", "review"):
+            delivery_status = "missing_or_stale_report"
+            warn = (
+                f"WARNING: `{mode}` mode completed without creating/updating visible non-empty "
+                f"`{report_path}` (report_updated={report_updated})."
+            )
+            note = f"{note} | {warn}" if note else warn
+        elif report_updated is False:
+            delivery_status = "missing_or_stale_report"
+        else:
+            delivery_status = "unverified_legacy_baseline"
+
+    return {
+        "project": project,
+        "round_id": round_id,
+        "mode": mode,
+        "dispatch_seq": dispatch_seq,
+        "thread_id": thread_id,
+        "rollout_path": str(rollout_path),
+        "status": status,
+        "delivery_status": delivery_status,
+        "initial_delivery_status": delivery_status,
+        "completed_at": now_iso(),
+        "elapsed_sec": round(elapsed_sec, 2),
+        "queued_message_id": queued_msg_id,
+        "run_token": watch_state.run_token,
+        "turn_id": term_payload.get("turn_id") or watch_state.target_turn_id,
+        "duration_ms": term_payload.get("duration_ms"),
+        "abort_reason": term_payload.get("reason") if status == "turn_aborted" else None,
+        "compactions_during_turn": watch_state.compactions,
+        "non_object_lines_skipped": watch_state.non_object_lines_skipped,
+        "task_path": str(task_path) if task_path else None,
+        "report_path": str(report_path) if report_path else None,
+        "report_exists": report_exists,
+        "report_updated": report_updated,
+        "report_digest": report_after_meta,
+        "last_agent_message": last_msg,
+        "report_preview": report_text[:6000] if report_text else None,
+        "report_truncated": bool(report_text and len(report_text) > 6000),
+        "git": git_snapshot,
+        "note": note,
+    }
+
+
+def _with_checkpoint_warning(note: Optional[str], warning: Optional[str]) -> Optional[str]:
+    if not warning:
+        return note
+    return f"{note} | {warning}" if note else warning
+
+
+def _exit_code_for_result(result: dict[str, Any]) -> int:
+    status = result.get("status")
+    if status == "task_complete":
+        if result.get("mode") in ("design", "review"):
+            dstat = result.get("delivery_status")
+            if dstat not in (None, "verified") or result.get("report_updated") is not True:
+                return 7
+        return 0
+    if status == "queue_not_consumed":
+        return 2
+    if status == "timeout":
+        return 3
+    if status == "turn_aborted":
+        return 4
+    if status == "queue_consumed_uncorrelated":
+        return 5
+    if status == "dispatch_outcome_unknown":
+        return 6
+    return 1
+
+
+def _delivery_rank(dstat: Optional[str]) -> int:
+    return {
+        "verified": 3,
+        "unverified_legacy_baseline": 2,
+        "missing_or_stale_report": 1,
+        "not_applicable": 0,
+    }.get(dstat or "", 0)
+
+
+def commit_round_result(
+    *,
+    bridges_dir: Path,
+    project: str,
+    round_id: Optional[str],
+    rdir: Optional[Path],
+    run_token: Optional[str],
+    dispatch_seq: Optional[int],
+    result: dict[str, Any],
+    queue_status_note: Optional[Callable[[str], Optional[str]]] = None,
+) -> tuple[dict[str, Any], Optional[Path]]:
+    """
+    Atomically commit result.json, dispatch.json, and state.json under the SAME exclusive project lock.
+    Enforces:
+    1. Ownership check: stale run_token / lower dispatch_seq can NEVER overwrite a newer retry's result.json!
+    2. Terminal-wins rule: non-terminal result can NEVER overwrite a terminal result.json.
+    3. Delivery monotonicity: for the same terminal run_token, `verified` can NEVER be downgraded to
+       `missing_or_stale_report` by a slower watcher!
+    """
+    if rdir is None or round_id is None:
+        return result, None
+
+    with state_lock(bridges_dir, project):
+        state = _read_state_unlocked(bridges_dir, project)
+        rdir = _active_round_path(project_dir(bridges_dir, project), round_id, state, rdir)
+        _require_binding(state)
+        result_path = rdir / "result.json"
+        dpath = rdir / "dispatch.json"
+        dmeta = _read_runtime_json(dpath)
+        existing = _read_runtime_json(result_path)
+        _check_round_identity(dmeta, project, round_id, dpath)
+        _check_round_identity(existing, project, round_id, result_path)
+        _check_round_identity(result, project, round_id, result_path)
+        _assert_round_scope(rdir, state, dmeta, state["in_flight_rounds"].get(round_id))
+        inc_seq = int(dispatch_seq or 0)
+
+        # 1. Verify ownership against current dispatch.json
+        if dmeta and run_token is not None:
+            cur_tok = dmeta.get("run_token")
+            cur_seq = int(dmeta.get("dispatch_seq") or 0)
+            if cur_tok and cur_tok != run_token:
+                # Another newer retry owns this round directory! Refuse stale write!
+                if existing is not None:
+                    return existing, result_path
+                return result, None
+            if cur_seq > inc_seq and inc_seq > 0:
+                if existing is not None:
+                    return existing, result_path
+                return result, None
+            if dmeta.get("phase") == "rejected":
+                raise RuntimeError(f"Cannot commit a result for rejected dispatch {round_id!r}.")
+
+        queue_id = None
+        if run_token is not None:
+            indexed = state["in_flight_rounds"].get(round_id)
+            for record in (dmeta, indexed):
+                if not record or record.get("run_token") != run_token:
+                    continue
+                record_seq = int(record.get("dispatch_seq") or 0)
+                if inc_seq and record_seq and record_seq != inc_seq:
+                    continue
+                queue_id = record.get("queued_message_id")
+                if queue_id:
+                    break
+        if queue_id and queue_id != result.get("queued_message_id"):
+            result["queued_message_id"] = queue_id
+            if queue_status_note and result.get("status") in ("queue_not_consumed", "queue_consumed_uncorrelated"):
+                result["note"] = queue_status_note(queue_id)
+
+        # 2. Verify against existing result.json (terminal-wins & delivery monotonicity)
+        incoming_terminal = result.get("status") in TERMINAL_STATUSES
+        if existing:
+            ex_tok = existing.get("run_token")
+            ex_seq = int(existing.get("dispatch_seq") or 0)
+            if ex_tok and run_token and ex_tok != run_token:
+                # Different token already wrote a result: never overwrite if existing is terminal or newer!
+                if existing.get("status") in TERMINAL_STATUSES or ex_seq >= inc_seq:
+                    return existing, result_path
+            elif existing.get("status") in TERMINAL_STATUSES:
+                # Both terminal for same token: never downgrade a higher delivery_status!
+                if (
+                    not incoming_terminal or existing.get("reverified_at")
+                    or _delivery_rank(existing.get("delivery_status")) >= _delivery_rank(result.get("delivery_status"))
+                ):
+                    if queue_id and ex_tok == run_token and ex_seq in (0, inc_seq) and queue_id != existing.get("queued_message_id"):
+                        existing["queued_message_id"] = queue_id
+                        _write_json_atomic(result_path, existing)
+                    reconcile_project_state_unlocked(bridges_dir, project, state)
+                    return existing, result_path
+                # Preserve initial_delivery_status when upgrading delivery_status
+                result["initial_delivery_status"] = existing.get(
+                    "initial_delivery_status", existing.get("delivery_status")
+                )
+
+        _write_json_atomic(result_path, result)
+
+        if incoming_terminal:
+            cur = state["in_flight_rounds"].get(round_id)
+            if cur and (run_token is None or cur.get("run_token") == run_token):
+                state["in_flight_rounds"].pop(round_id, None)
+            if dmeta and (run_token is None or dmeta.get("run_token") == run_token):
+                dmeta["phase"] = "finalized"
+                if result.get("turn_id"):
+                    dmeta["target_turn_id"] = result["turn_id"]
+                _write_json_atomic(dpath, dmeta)
+            state["last_round"] = {
+                "round_id": round_id,
+                "mode": result.get("mode"),
+                "status": result["status"],
+                "delivery_status": result.get("delivery_status"),
+                "turn_id": result.get("turn_id"),
+                "completed_at": result.get("completed_at"),
+                "report_updated": result.get("report_updated"),
+                "result_path": str(result_path),
+            }
+            _write_state_unlocked(bridges_dir, project, state)
+
+    return result, result_path
+
+
+def print_result_for_agent(result: dict[str, Any], result_json_path: Optional[Path]) -> None:
+    print("=" * 72)
+    print(
+        f"CODEX BRIDGE RESULT | project={result['project']} | round={result['round_id'] or 'watch'} "
+        f"| mode={result.get('mode') or '-'} | status={result['status']} | delivery={result.get('delivery_status') or '-'}"
+    )
+    print("=" * 72)
+    print(f"- thread_id:      {result['thread_id']}")
+    print(f"- turn_id:        {result['turn_id'] or '-'}")
+    print(f"- elapsed_sec:    {result['elapsed_sec']}s (codex duration_ms={result['duration_ms']})")
+    print(f"- compactions:    {result['compactions_during_turn']}")
+    if result.get("abort_reason"):
+        print(f"- abort_reason:   {result['abort_reason']}")
+    if result.get("note"):
+        print(f"- note:           {result['note']}")
+    if result.get("task_path"):
+        print(f"- task_path:      {result['task_path']}")
+    if result.get("report_path"):
+        print(
+            f"- report_path:    {result['report_path']} "
+            f"(exists={result['report_exists']}, updated={result['report_updated']})"
+        )
+    if result_json_path:
+        print(f"- result_json:    {result_json_path}")
+
+    git_info = result.get("git") or {}
+    if git_info.get("is_git_repo"):
+        print("\n--- GIT SNAPSHOT ---")
+        print(
+            f"branch: {git_info.get('branch')} | pre_head: {(git_info.get('pre_head') or '-')[:12]} "
+            f"-> post_head: {(git_info.get('post_head') or '-')[:12]}"
+        )
+        if git_info.get("commits_added"):
+            print("commits_added:\n" + git_info["commits_added"])
+        if git_info.get("commit_diff_stat"):
+            print("commit_diff_stat:\n" + git_info["commit_diff_stat"])
+        if git_info.get("status_short"):
+            print("git_status:\n" + git_info["status_short"])
+        if git_info.get("staged_diff_stat"):
+            print("staged_diff_stat:\n" + git_info["staged_diff_stat"])
+        if git_info.get("unstaged_diff_stat"):
+            print("unstaged_diff_stat:\n" + git_info["unstaged_diff_stat"])
+
+    if result.get("last_agent_message"):
+        print("\n--- CODEX LAST AGENT MESSAGE ---")
+        msg = result["last_agent_message"]
+        if len(msg) > 4000:
+            print(msg[:4000] + "\n...[truncated, see result.json]...")
+        else:
+            print(msg)
+
+    if result.get("report_preview"):
+        print("\n--- CODEX REPORT.MD ---")
+        print(result["report_preview"])
+        if result.get("report_truncated"):
+            print(f"\n...[truncated, read full file at {result['report_path']}]...")
+
+
+# ---- CLI Command Handlers ----
+
+
+def _resolve_effective_codex_home(arg_val: Optional[str]) -> Path:
+    raw = arg_val if arg_val is not None else str(DEFAULT_CODEX_HOME)
+    return Path(raw).expanduser().resolve()
+
+
+@dataclass(frozen=True, order=True)
+class CodexVersion:
+    numbers: tuple[int, int, int]
+    stable: bool
+    prerelease_key: tuple[tuple[bool, int | str], ...]
+    text: str = field(compare=False)
+
+
+@dataclass(frozen=True)
+class CodexCapabilities:
+    version: Optional[CodexVersion]
+    queue: bool
+    app: bool
+
+
+def _probe_cli_output(binary: Path, args: tuple[str, ...], scratch: str) -> Optional[str]:
+    """Capture only a small stdout prefix from one isolated diagnostic command."""
+    env = {"HOME": scratch, "CODEX_HOME": scratch, "TMPDIR": scratch,
+           "PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C"}
+    deadline = time.monotonic() + 2.0
+    try:
+        with subprocess.Popen(
+            [str(binary), *args], cwd=scratch, env=env, start_new_session=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        ) as child:
+            complete = False
+            try:
+                descriptor = child.stdout.fileno()
+                data = bytearray()
+                limit = 64 * 1024
+                while len(data) <= limit:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not select.select([descriptor], [], [], remaining)[0]:
+                        return None
+                    block = os.read(descriptor, min(4096, limit + 1 - len(data)))
+                    if not block:
+                        exit_code = child.wait(timeout=max(0, deadline - time.monotonic()))
+                        complete = True
+                        return data.decode("utf-8", errors="replace") if exit_code == 0 else None
+                    data.extend(block)
+                return None
+            finally:
+                if not complete:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(child.pid, signal.SIGKILL)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _probe_codex_cli(binary: Path) -> CodexCapabilities:
+    try:
+        with tempfile.TemporaryDirectory(prefix="codex-bridge-cli-") as scratch:
+            version = _probe_cli_output(binary, ("--version",), scratch) or ""
+            queue = _probe_cli_output(binary, ("queue", "--help"), scratch) or ""
+            app = _probe_cli_output(binary, ("app", "--help"), scratch)
+    except OSError:
+        return CodexCapabilities(None, False, False)
+    match = re.search(r"(?m)^codex(?:-cli)?[ \t]+v?([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})(?:-([A-Za-z0-9.-]{1,64}))?\b", version)
+    parsed = None
+    if match is not None:
+        suffix = match[4]
+        numbers = (int(match[1]), int(match[2]), int(match[3]))
+        prerelease = tuple((False, int(item)) if item.isdecimal() else (True, item) for item in suffix.split(".")) if suffix else ()
+        parsed = CodexVersion(numbers, not suffix, prerelease, ".".join(map(str, numbers)) + (f"-{suffix}" if suffix else ""))
+    queue_supported = all(re.search(r"(?<![\w-])" + flag + r"(?![\w-])", queue) for flag in ("--thread", "--message"))
+    app_supported = bool(re.search(r"(?mi)^[ \t]*usage:[ \t]+codex(?:-cli)?[ \t]+app(?:[ \t]|$)", app or ""))
+    return CodexCapabilities(parsed, queue_supported, app_supported)
+
+
+def _doctor_cli_checks(add: Callable[..., None]) -> None:
+    desktop = _desktop_binaries()
+    add("desktop_bundle", "ok" if desktop else "warning", "codex",
+        "A Desktop bundle contains an executable Codex CLI." if desktop else "No eligible Desktop CLI bundle was found.",
+        "Install Codex Desktop if you intend to use live Desktop chats.")
+    probes: dict[Path, CodexCapabilities] = {}
+
+    def probe(binary: Path) -> CodexCapabilities:
+        if binary not in probes:
+            probes[binary] = _probe_codex_cli(binary)
+        return probes[binary]
+
+    try:
+        selected, source = _discover_codex_binary()
+    except FileNotFoundError as exc:
+        add("codex_cli", "error", "codex", str(exc), "Set CODEX_BIN to a verified executable.")
+        add("codex_version", "warning", "codex", "No CLI was available to probe.")
+        add("queue_capability", "error", "codex", "No CLI was available to probe.")
+        add("app_capability", "warning", "codex", "No CLI was available to probe.")
+    else:
+        legacy = source == "CODEX_BRIDGE_BIN"
+        add("codex_cli", "warning" if legacy else "ok", "codex", f"Selected the executable from {source}.",
+            "CODEX_BRIDGE_BIN is deprecated. Set CODEX_BIN instead." if legacy else "")
+        capabilities = probe(selected)
+        add("codex_version", "ok" if capabilities.version else "warning", "codex",
+            capabilities.version.text if capabilities.version else "No recognizable version was returned.")
+        add("queue_capability", "ok" if capabilities.queue else "error", "codex",
+            "Queue help exposes --thread and --message." if capabilities.queue else "The CLI lacks the required queue options.",
+            "Use CODEX_BIN to select a CLI with queue support." if not capabilities.queue else "")
+        add("app_capability", "ok" if capabilities.app else "warning", "codex",
+            "App help is available." if capabilities.app else "The CLI did not return app help.")
+
+    on_path = _path_codex_binary()
+    if on_path is None:
+        add("path_cli", "ok", "codex", "No competing executable Codex CLI was found on PATH.")
+        return
+    path_caps = probe(on_path)
+    desktop_path = desktop[0] if desktop else None
+    desktop_caps = probe(desktop_path) if desktop_path is not None else None
+    stale = desktop_caps and desktop_caps.version and path_caps.version and path_caps.version < desktop_caps.version
+    if not path_caps.queue or stale:
+        hint = (f"Use export CODEX_BIN={shlex.quote(str(desktop_path))}." if desktop_caps and desktop_caps.queue
+                else "Install a queue-capable Codex CLI and set CODEX_BIN to its executable.")
+        detail = "The PATH CLI lacks queue support." if not path_caps.queue else "The PATH CLI is older than the verified Desktop CLI."
+        add("path_cli", "warning", "codex", detail, hint)
+    else:
+        add("path_cli", "ok", "codex", "The PATH CLI exposes the required queue options.")
+
+
+def _table_columns(connection: sqlite3.Connection, name: str) -> set[str]:
+    rows = connection.execute(
+        "SELECT name FROM pragma_table_info(?) "
+        "WHERE EXISTS (SELECT 1 FROM sqlite_schema WHERE name = ? AND type = 'table')", (name, name),
+    )
+    return {row[0] for row in rows}
+
+
+class DesktopTaskError(RuntimeError):
+    def __init__(self, reason: str, detail: str, **fields: Any):
+        super().__init__(detail)
+        self.reason = reason
+        self.fields = fields
+
+
+class _RelayPendingError(DesktopTaskError):
+    def __init__(self, claim: dict[str, Any]):
+        super().__init__("relay_pending", "This bridge project has an unsettled Desktop relay.")
+        self.claim = claim
+
+
+PROJECT_COLUMNS = {"id", "name", "position"}
+PROJECT_ROOT_COLUMNS = {"project_id", "path", "position"}
+UUID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE | re.ASCII)
+NEW_REQUEST_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
+RELAY_MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*", re.ASCII)
+RELAY_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
+RELAY_REPORT_LIMIT = 4096
+
+
+def _relay_create_options(options: dict[str, Any]) -> None:
+    model, effort, title = (options.get(key) for key in ("model", "thinking", "title"))
+    if "model" in options and (not isinstance(model, str) or not RELAY_MODEL_RE.fullmatch(model)):
+        raise DesktopTaskError("invalid_options", "--model must be a model ID.")
+    if "thinking" in options and (not isinstance(effort, str) or effort not in RELAY_EFFORTS):
+        raise DesktopTaskError("invalid_options", "--thinking is not an accepted effort.")
+    if "title" in options and (not isinstance(title, str) or not title.strip() or any(
+        unicodedata.category(character) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for character in title
+    )):
+        raise DesktopTaskError("invalid_options", "--title must be a nonempty line without control characters.")
+
+
+def _validate_relay_claim(claim: Any, project: Any) -> None:
+    if not isinstance(claim, dict) or claim.keys() != {
+        "action", "request_id", "requested_at_ms", "launcher_project", "launcher_thread_id",
+        "codex_home", "launcher_round_id", "project", "target",
+    } or claim["project"] != project:
+        raise ValueError("Invalid Desktop relay claim identity.")
+    _validate_identifier(project, "relay target project")
+    _validate_identifier(claim["launcher_project"], "relay launcher project")
+    _validate_identifier(claim["launcher_round_id"], "relay launcher round")
+    if (_identifier_key(project) == _identifier_key(claim["launcher_project"])
+            or not _is_uuid(claim["launcher_thread_id"])
+            or not ROUND_NUM_RE.fullmatch(claim["launcher_round_id"])
+            or not isinstance(claim["request_id"], str) or not NEW_REQUEST_RE.fullmatch(claim["request_id"])
+            or type(claim["requested_at_ms"]) is not int or claim["requested_at_ms"] < 0
+            or not _absolute_text_path(claim["codex_home"])):
+        raise ValueError("Invalid Desktop relay claim coordinates.")
+    target = claim["target"]
+    if claim["action"] == "create" and isinstance(target, dict):
+        if (not {"root", "project_id"} <= target.keys() <= {"root", "project_id", "model", "thinking", "title"}
+                or not _absolute_text_path(target["root"])
+                or not isinstance(target["project_id"], str) or not target["project_id"]):
+            raise ValueError("Invalid Desktop relay creation target.")
+        _relay_create_options(target)
+    elif claim["action"] == "archive" and isinstance(target, dict):
+        if (target.keys() != {"thread_id"} or not _is_uuid(target["thread_id"])
+                or target["thread_id"].lower() == claim["launcher_thread_id"].lower()):
+            raise ValueError("Invalid Desktop relay archive target.")
+    else:
+        raise ValueError("Invalid Desktop relay action.")
+
+
+def _is_uuid(value: Any) -> bool:
+    return isinstance(value, str) and UUID_RE.fullmatch(value) is not None
+
+
+def _absolute_text_path(value: Any) -> bool:
+    return isinstance(value, str) and os.path.isabs(value) and "\x00" not in value
+
+
+def _relay_wait_budget(deadline: Optional[float], default: float) -> float:
+    if deadline is None:
+        return default
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise DesktopTaskError("timeout", "The Desktop relay deadline expired.")
+    return remaining
+
+
+def _strict_json(raw: str) -> Any:
+    def single_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate JSON key.")
+            result[key] = value
+        return result
+
+    def reject_constant(_: str) -> Any:
+        raise ValueError("Invalid JSON constant.")
+
+    return json.loads(raw, object_pairs_hook=single_keys, parse_constant=reject_constant)
+
+
+def _parse_relay_report(text: str, claim: dict[str, Any]) -> dict[str, Any]:
+    report = _strict_json(text)
+    keys = {"status", "request_id", "thread_id", "host_id"}
+    if (not isinstance(report, dict) or not keys <= report.keys() <= keys | {"reason"}
+            or report["request_id"] != claim["request_id"] or report["host_id"] != "local"):
+        raise ValueError("Relay report has invalid keys or owner.")
+    success = "created" if claim["action"] == "create" else "archived"
+    if report["status"] == success:
+        if not _is_uuid(report["thread_id"]) or "reason" in report:
+            raise ValueError("Relay success report has invalid fields.")
+    elif report["status"] in ("not_invoked", "uncertain"):
+        if (report["thread_id"] is not None or "reason" in report and report["reason"] not in (
+            "catalog_unavailable", "catalog_mismatch", "permission_denied", "tool_unavailable", "native_unconfirmed",
+        )):
+            raise ValueError("Relay failure report has invalid fields.")
+    else:
+        raise ValueError("Unknown relay report status.")
+    return report
+
+
+def _read_relay_report(path: Path, claim: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str]:
+    parents = path.parent, path.parent.parent, path.parent.parent.parent
+    if (len(path.parents) > 4 and parents[0].name == claim.get("launcher_round_id")
+            and parents[1].name in ("rounds", "archive") and parents[2].name == claim.get("launcher_project")
+            and path.parents[3].name == "projects"):
+        anchor = path.parents[4]
+    else:
+        anchor = path.parent
+    with _desktop_parent_fd(anchor, path) as parent:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, "rb") as stream:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > RELAY_REPORT_LIMIT:
+                raise ValueError("Unsafe or oversized Desktop relay report.")
+            raw = stream.read(RELAY_REPORT_LIMIT + 1)
+            after = os.fstat(fd)
+            current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            if (len(raw) != before.st_size or len(raw) > RELAY_REPORT_LIMIT or after.st_nlink != 1 or current.st_nlink != 1
+                    or not (_file_identity(before) == _file_identity(after) == _file_identity(current))):
+                raise ValueError("Desktop relay report changed while reading.")
+    content = raw.decode("utf-8", errors="strict")
+    report = _parse_relay_report(content, claim)
+    return report, {"exists": True, "size": len(raw), "non_empty": True, "sha256": hashlib.sha256(raw).hexdigest()}, content
+
+
+def _relay_report_snapshot(path: Optional[Path], claim: dict[str, Any]) -> tuple[dict[str, Any], Optional[str]]:
+    if path is not None:
+        try:
+            _, digest, content = _read_relay_report(path, claim)
+            return digest, content
+        except (OSError, ValueError, RecursionError):
+            pass
+    return {"exists": False, "size": 0, "non_empty": False, "sha256": None}, None
+
+
+_RELAY_WRAPPER_RESULT = r"""
+function nativeResult(result) {
+  if (result?.isError !== false || !Array.isArray(result.content) || result.content.length !== 1 ||
+      result.content[0].type !== "text" || typeof result.content[0].text !== "string") return null;
+  return JSON.parse(result.content[0].text);
+}
+function report(status, thread_id = null, reason = null) {
+  const result = {status, request_id: request.id, thread_id, host_id: "local"};
+  if (reason !== null) result.reason = reason;
+  return result;
+}
+"""
+
+_RELAY_ROOT_CHECK = """from pathlib import Path
+import json
+root_text, paths = json.loads(bytes.fromhex(encoded))
+root = Path(root_text).resolve(strict=True)
+if str(root) != root_text or not root.is_dir():
+    raise ValueError("Invalid approved root")
+matches = []
+for index, raw in enumerate(paths):
+    path = Path(raw)
+    if not path.is_absolute():
+        raise ValueError("Invalid catalog root")
+    try:
+        if path.samefile(root):
+            matches.append(index)
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+print(json.dumps(matches))
+"""
+
+_RELAY_CREATE_PROGRAM = r"""
+async function run() {
+  let selected;
+  try {
+    const catalog = nativeResult(await tools.mcp__codex_app__list_projects({}));
+    if (catalog?.schemaVersion !== 2 || !Array.isArray(catalog.projects))
+      return report("not_invoked", null, "catalog_unavailable");
+    if (catalog.projects.some(row => row === null || typeof row !== "object" ||
+        typeof row.projectKind !== "string" || (row.projectKind === "local" && typeof row.hostId !== "string")))
+      return report("not_invoked", null, "catalog_unavailable");
+    const local = catalog.projects.filter(row => row.projectKind === "local" && row.hostId === "local");
+    if (local.some(row => typeof row.projectId !== "string" || !row.projectId ||
+        typeof row.path !== "string" || !row.path.startsWith("/") || row.path.includes("\0")) ||
+        new Set(local.map(row => row.projectId)).size !== local.length)
+      return report("not_invoked", null, "catalog_unavailable");
+
+    // Pass only hexadecimal JSON data to a fixed, quoted shell script. Paths are data in Python.
+    const ascii = JSON.stringify([request.root, local.map(row => row.path)])
+        .replace(/[^\x20-\x7e]/g, char => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
+    const encoded = Array.from(ascii, char => char.charCodeAt(0).toString(16).padStart(2, "0")).join("");
+    const command = "python3 -B -I - <<'CODEX_BRIDGE_PY'\nencoded = '" + encoded + "'\n" +
+        rootCheck + "CODEX_BRIDGE_PY\n";
+    const checked = await tools.exec_command({cmd: command, max_output_tokens: 1024});
+    if (checked.exit_code !== 0) return report("not_invoked", null, "catalog_unavailable");
+    const matches = JSON.parse(checked.output);
+    if (!Array.isArray(matches) || matches.length !== 1 || !Number.isInteger(matches[0]) || !local[matches[0]])
+      return report("not_invoked", null, "catalog_mismatch");
+    selected = local[matches[0]].projectId;
+  } catch {
+    return report("not_invoked", null, "catalog_unavailable");
+  }
+  try {
+    const created = nativeResult(await tools.mcp__codex_app__create_thread({
+      target: {type: "project", projectId: selected, environment: {type: "local"}},
+      prompt: request.prompt, ...request.options
+    }));
+    if (created?.hostId === "local" && typeof created.threadId === "string" && uuid.test(created.threadId) &&
+        Object.keys(created).length === 2)
+      return report("created", created.threadId);
+  } catch {}
+  return report("uncertain", null, "native_unconfirmed");
+}
+text(JSON.stringify(await run()));
+"""
+
+_RELAY_ARCHIVE_PROGRAM = r"""
+async function run() {
+  try {
+    const result = nativeResult(await tools.mcp__codex_app__set_thread_archived({
+      threadId: request.thread, hostId: "local", source: "codex", archived: true
+    }));
+    if (result?.threadId === request.thread && result.archived === true && Object.keys(result).length === 2)
+      return report("archived", result.threadId);
+  } catch {}
+  return report("uncertain", null, "native_unconfirmed");
+}
+text(JSON.stringify(await run()));
+"""
+
+
+def _relay_child_prompt(claim: dict[str, Any]) -> str:
+    return (f"[CODEX-BRIDGE-NEW:{claim['request_id']}]\n"
+            "Please confirm that this new Desktop chat is open for Codex Desktop Bridge.")
+
+
+def _desktop_relay_program(claim: dict[str, Any]) -> str:
+    target = claim["target"]
+    if claim["action"] == "create":
+        data = {"id": claim["request_id"], "root": target["root"], "prompt": _relay_child_prompt(claim),
+                "options": {key: target[key] for key in ("model", "thinking", "title") if key in target}}
+        setup = f"const rootCheck = {json.dumps(_RELAY_ROOT_CHECK)};\nconst uuid = /^{UUID_RE.pattern}$/i;\n"
+        operation = _RELAY_CREATE_PROGRAM
+    else:
+        data = {"id": claim["request_id"], "thread": target["thread_id"]}
+        setup, operation = "", _RELAY_ARCHIVE_PROGRAM
+    return f"const request = {json.dumps(data, ensure_ascii=True)};\n" + setup + _RELAY_WRAPPER_RESULT + operation
+
+
+def _desktop_relay_task(claim: dict[str, Any], report: Path) -> str:
+    return (
+        "# Desktop relay\n\n"
+        "This task authorizes only the single Desktop operation in the fixed program below. "
+        "Call `functions.exec` with exactly this program, including its trailing newline, once. "
+        "Do not replay it, call the native operation directly, or perform other Desktop mutations. "
+        "Write the single emitted JSON object from the runtime result verbatim to the report path. "
+        "If the runtime result is missing, leave the report absent. End the turn after recording the result.\n\n"
+        f"Report path (JSON string): {json.dumps(str(report), ensure_ascii=True)}\n\n"
+        "```javascript\n" + _desktop_relay_program(claim) + "```\n"
+    )
+
+
+def _canonical_desktop_path(value: Any) -> Optional[str]:
+    if not isinstance(value, str) or not os.path.isabs(value) or "\x00" in value:
+        return None
+    try:
+        return str(Path(value).resolve())
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _is_directory(value: Optional[str]) -> bool:
+    try:
+        return value is not None and Path(value).is_dir()
+    except OSError:
+        return False
+
+
+def _desktop_projects(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+    if (not PROJECT_COLUMNS <= _table_columns(connection, "projects")
+            or not PROJECT_ROOT_COLUMNS <= _table_columns(connection, "project_roots")):
+        raise DesktopTaskError("schema_unavailable", "Codex Desktop project catalog schema is unavailable.")
+    roots: dict[str, list[dict[str, Any]]] = {}
+    for project_id, position, path in connection.execute(
+        "SELECT project_id, position, path FROM project_roots ORDER BY position, path",
+    ):
+        if not isinstance(project_id, str) or not project_id:
+            continue
+        canonical = _canonical_desktop_path(path)
+        roots.setdefault(project_id, []).append({"position": position if type(position) is int else None,
+                                                "path": path if isinstance(path, str) else None,
+                                                "canonical_path": canonical, "exists": _is_directory(canonical)})
+    projects = []
+    seen: set[str] = set()
+    for project_id, name, position in connection.execute("SELECT id, name, position FROM projects ORDER BY position, id"):
+        if (not isinstance(project_id, str) or not project_id or project_id in seen or not isinstance(name, str)
+                or (position is not None and type(position) is not int)):
+            raise DesktopTaskError("schema_unavailable", "Codex Desktop project catalog contains an invalid project identity.")
+        seen.add(project_id)
+        projects.append({"id": project_id, "name": name, "position": position, "roots": roots.get(project_id, [])})
+    return projects
+
+
+def _count_desktop_project_threads(connection: sqlite3.Connection, projects: list[dict[str, Any]]) -> None:
+    columns = _table_columns(connection, "threads")
+    if not {"id", "archived", "source", "cwd"} <= columns:
+        raise DesktopTaskError("schema_unavailable", "Codex Desktop thread membership schema is unavailable.")
+    project_expr = "project_id" if "project_id" in columns else "NULL"
+    parent_clause = " AND attached_thread_parent_id IS NULL" if "attached_thread_parent_id" in columns else ""
+    root_projects: dict[str, set[str]] = {}
+    members: dict[str, set[str]] = {project["id"]: set() for project in projects}
+    for project in projects:
+        for root in project["roots"]:
+            if root["canonical_path"] is not None:
+                root_projects.setdefault(root["canonical_path"], set()).add(project["id"])
+    rows = connection.execute(
+        f"SELECT id, {project_expr}, cwd FROM threads WHERE archived = 0 "
+        "AND source IN ('vscode', 'chatgpt', 'atlas', 'cli')" + parent_clause,
+    )
+    for thread_id, project_id, cwd in rows:
+        if not isinstance(thread_id, str) or not thread_id:
+            continue
+        if project_id is not None:
+            if project_id in members:
+                members[project_id].add(thread_id)
+        else:
+            for match in root_projects.get(_canonical_desktop_path(cwd), ()):
+                members[match].add(thread_id)
+    for project in projects:
+        project["active_thread_count"] = len(members[project["id"]])
+
+
+def cmd_projects(args: argparse.Namespace) -> int:
+    try:
+        codex_home = _resolve_effective_codex_home(args.codex_home)
+        with open_ro_sqlite_snapshot(codex_home / "state_5.sqlite") as connection:
+            projects = _desktop_projects(connection)
+            _count_desktop_project_threads(connection, projects)
+    except (DesktopTaskError, SQLiteSnapshotError, sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
+        if isinstance(exc, DesktopTaskError):
+            reason, detail = exc.reason, str(exc)
+        else:
+            reason = exc.code if isinstance(exc, SQLiteSnapshotError) else "corrupt" if isinstance(exc, sqlite3.Error) else "unreadable"
+            detail = f"Codex Desktop state snapshot: {reason}."
+        if args.json:
+            print(json.dumps({"status": "error", "reason": reason, "detail": detail}))
+        else:
+            print(f"{reason}: {detail}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(projects, ensure_ascii=False, indent=2))
+    elif not projects:
+        print("No Codex Desktop projects found.")
+    else:
+        for project in projects:
+            print(f"{project['name']} ({project['id']}), {project['active_thread_count']} active threads")
+            for root in project["roots"]:
+                print(f"  {root['path']}" + (" (unavailable)" if not root["exists"] else ""))
+    return 0
+
+
+def _doctor_sqlite_checks(raw_home: Optional[str], add: Callable[..., None]) -> bool:
+    try:
+        codex_home = _resolve_effective_codex_home(raw_home)
+    except (OSError, ValueError, RuntimeError):
+        codex_home = None
+    required_threads = {"id", "name", "title", "rollout_path", "updated_at", "originator", "source", "cwd",
+                        "first_user_message", "archived"}
+    with_state = {}
+    try:
+        if codex_home is None:
+            raise SQLiteSnapshotError("unreadable")
+        with open_ro_sqlite_snapshot(codex_home / "state_5.sqlite") as snapshot:
+            with_state = {name: _table_columns(snapshot, name) for name in ("threads", "projects", "project_roots")}
+    except SQLiteSnapshotError as exc:
+        add("state_db", "error", "sqlite", f"State snapshot: {exc.code}.", "Check the selected CODEX_HOME and retry.")
+    except sqlite3.Error:
+        add("state_db", "error", "sqlite", "State snapshot: corrupt.", "Check the selected CODEX_HOME and retry.")
+    else:
+        add("state_db", "ok", "sqlite", "A private read-only state snapshot is readable.")
+    columns = with_state.get("threads", set())
+    missing = required_threads - columns
+    add("state_threads", "error" if missing else "ok", "sqlite",
+        "Missing threads schema: " + ", ".join(sorted(missing)) + "." if missing else "The threads schema is readable.")
+    for check_id, present, label in (
+        ("state_projects", PROJECT_COLUMNS <= with_state.get("projects", set()), "projects catalog columns"),
+        ("state_project_roots", PROJECT_ROOT_COLUMNS <= with_state.get("project_roots", set()), "project_roots catalog columns"),
+        ("state_threads_project_id", "project_id" in columns, "threads.project_id column"),
+        ("state_threads_cwd", "cwd" in columns, "threads.cwd column"),
+    ):
+        add(check_id, "ok" if present else "warning", "sqlite", f"{label} {'present' if present else 'unavailable'}.")
+
+    try:
+        if codex_home is None:
+            raise SQLiteSnapshotError("unreadable")
+        with open_ro_sqlite_snapshot(codex_home / "queue_1.sqlite") as snapshot:
+            queue_columns = _table_columns(snapshot, "queued_items")
+    except SQLiteSnapshotError as exc:
+        absent = exc.code == "missing" and codex_home is not None and codex_home.is_dir()
+        add("queue_db", "warning" if absent else "error", "sqlite", f"Queue snapshot: {exc.code}.",
+            "The live queue is empty until its database is created." if absent else "Check the selected CODEX_HOME and retry.")
+        return absent
+    except sqlite3.Error:
+        add("queue_db", "error", "sqlite", "Queue snapshot: corrupt.")
+        return False
+    queue_ok = {"id", "thread_id", "queue_order", "created_at_ms", "payload_json"} <= queue_columns
+    add("queue_db", "ok" if queue_ok else "error", "sqlite",
+        "The queue is observable through a private snapshot." if queue_ok else "Missing queued_items schema or columns.")
+    return queue_ok
+
+
+def _doctor_runtime_checks(args: argparse.Namespace, add: Callable[..., None]) -> bool:
+    root = None
+    try:
+        root = _resolve_runtime_root(args.bridges_dir, args.codex_home, migration=True)
+        existing = next(path for path in (root, *root.parents) if path.is_dir())
+        if not os.access(existing, os.R_OK | os.W_OK | os.X_OK):
+            raise PermissionError("runtime directory is inaccessible")
+        info = existing.stat()
+        if existing == root and info.st_uid != os.geteuid():
+            raise PermissionError("runtime directory belongs to another user")
+        _check_migration_staging(root)
+    except (OSError, ValueError, RuntimeError):
+        add("runtime_root", "error", "storage", "Runtime root does not pass containment or permissions preflight.",
+            "Choose a private writable directory outside Git, plugin, and Codex homes and resolve any incomplete migration.")
+    else:
+        private = existing != root or not (info.st_mode & 0o077)
+        add("runtime_root", "ok" if private else "warning", "storage", "Runtime root preflight passed.",
+            "Set owner-only permissions on the runtime directory." if not private else "")
+
+    try:
+        legacy = _checkout_legacy_dir()
+        migration_required = legacy is not None and args.bridges_dir is None and root is not None and not _has_project_state(root / "projects")
+    except (OSError, ValueError, RuntimeError):
+        migration_required = True
+        add("legacy_state", "error", "storage", "Legacy state or migration progress could not be checked.",
+            "Check read permissions on the source checkout and runtime directory.")
+    else:
+        add("legacy_state", "error" if migration_required else "warning" if legacy is not None else "ok", "storage",
+            "A legacy state directory exists in the source checkout." if legacy is not None else "No checkout legacy state detected.",
+            f"Preview with codex-desktop-bridge migrate --from {shlex.quote(str(legacy))}." if legacy is not None else "")
+    legacy_skill = Path("~/.gemini/config/skills/codex-bridge").expanduser()
+    collision = os.path.lexists(legacy_skill) or any(os.path.lexists(root / "codex-bridge") for root in _antigravity_plugin_roots())
+    add("plugin_collision", "warning" if collision else "ok", "antigravity",
+        "A legacy codex-bridge installation may conflict." if collision else "No legacy bridge installation detected.",
+        "Review and retire the legacy installation manually when safe." if collision else "")
+    return not migration_required
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    checks = []
+
+    def add(check_id: str, status: str, component: str, detail: str, hint: str = "") -> None:
+        checks.append({"id": check_id, "status": status, "component": component, "detail": detail, "hint": hint})
+
+    mac = sys.platform == "darwin"
+    add("platform", "ok" if mac else "error", "runtime", "macOS is available." if mac else "Live watching requires macOS.")
+    try:
+        with contextlib.closing(select.kqueue()):
+            pass
+        kqueue = True
+    except (AttributeError, OSError):
+        kqueue = False
+    add("kqueue", "ok" if kqueue else "error", "runtime", "kqueue opened and closed." if kqueue else "kqueue is unavailable.")
+    python_ok = sys.version_info >= (3, 10)
+    add("python", "ok" if python_ok else "error", "runtime", "Python 3.10 or newer is required.")
+    _doctor_cli_checks(add)
+    queue_ok = _doctor_sqlite_checks(args.codex_home, add)
+    lsof = shutil.which("lsof") is not None
+    add("lsof", "ok" if lsof else "warning", "runtime", "lsof is available." if lsof else "Writer locks cannot be probed without lsof.")
+    migration_clear = _doctor_runtime_checks(args, add)
+    status = {check["id"]: check["status"] for check in checks}
+    runtime = status["runtime_root"] != "error" and migration_clear
+    listing = status["state_db"] == "ok" and status["state_threads"] == "ok"
+    binding = listing and runtime and status["codex_cli"] != "error"
+    watching = mac and kqueue and python_ok and runtime
+    readiness = {"list": listing, "bind": binding, "dispatch": binding and watching and queue_ok and status["queue_capability"] == "ok",
+                 "watch": watching,
+                 "projects": all(status[key] == "ok" for key in ("state_db", "state_projects", "state_project_roots")),
+                 "new_task": watching and binding and status["desktop_bundle"] == "ok" and status["state_threads_cwd"] == "ok"}
+    exit_code = int(not readiness["dispatch"])
+    if args.json:
+        print(json.dumps({"checks": checks, "ready_for": readiness, "exit_code": exit_code}, ensure_ascii=False, indent=2))
+    else:
+        for check in checks:
+            hint = f" {check['hint']}" if check["hint"] else ""
+            print(f"[{check['status']}] {check['id']} — {check['detail']}{hint}")
+        print("Ready for " + (", ".join(name for name, ready in readiness.items() if ready) or "none"))
+    return exit_code
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    codex_home = _resolve_effective_codex_home(args.codex_home)
+    threads = query_threads(
+        codex_home,
+        cwd_filter=args.cwd,
+        include_archived=args.include_archived,
+        limit=args.limit,
+    )
+    if args.json:
+        print(json.dumps(threads, ensure_ascii=False, indent=2))
+        return 0
+    if not threads:
+        print("No matching Codex threads found.")
+        return 0
+    print(f"Found {len(threads)} Codex threads (codex_bin={find_codex_binary()}):")
+    for t in threads:
+        live = (
+            "LIVE_DESKTOP"
+            if t["desktop_lock_state"] == "active"
+            else ("LOCK_PROBE_FAILED" if t["desktop_lock_state"] == "probe_failed" else "idle/unloaded")
+        )
+        name_part = f" name={t['name']!r}" if t.get("name") else ""
+        print(f"- {t['id']} [{live}] updated={t['updated_str']} orig={t['originator']}{name_part}")
+        print(f"  cwd={t['cwd']} | title={t['title']!r}")
+        print(f"  rollout={t['rollout_path']} (exists={t['rollout_exists']})")
+    return 0
+
+
+def cmd_bind(args: argparse.Namespace) -> int:
+    codex_home = _resolve_effective_codex_home(args.codex_home)
+    bridges_dir = args.bridges_dir
+    pdir = project_dir(bridges_dir, args.project)
+    repo_path = normalize_path_str(args.repo)
+    _assert_external_root(bridges_dir, repo=repo_path, codex_home=str(codex_home))
+    if args.default_profile is not None:
+        _load_profile(bridges_dir, args.default_profile)
+    cwd_hint = args.cwd or repo_path
+
+    info = resolve_thread_info(codex_home, thread_ref=args.thread, cwd_filter=cwd_hint)
+    if not info.get("rollout_path") or not os.path.exists(info["rollout_path"]):
+        raise FileNotFoundError(f"Rollout file not found for thread {info['id']}")
+
+    resolved_repo = repo_path or normalize_path_str(info.get("cwd"))
+    _assert_external_root(pdir, repo=resolved_repo, codex_home=str(codex_home))
+    with _namespace_lock(bridges_dir), state_lock(bridges_dir, args.project, create=True):
+        _assert_no_relay_activity(bridges_dir, args.project)
+        sfile = pdir / "state.json"
+        existing: dict[str, Any] = {}
+        if _check_path_type(sfile, directory=False):
+            existing = _read_state_unlocked(bridges_dir, args.project)
+            reconcile_project_state_unlocked(bridges_dir, args.project, existing)
+        saved, state = _save_binding(bridges_dir, args.project, codex_home, resolved_repo, info, existing,
+                                     args.max_auto_loops, default_profile=args.default_profile)
+    print(json.dumps({"bound": True, "state_file": str(saved), "state": state}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _save_binding(
+    root: Path, project: str, codex_home: Path, repo_path: Optional[str],
+    info: dict[str, Any], existing: dict[str, Any], max_auto_loops: Optional[int] = None,
+    *, deadline: Optional[float] = None, default_profile: Optional[str] = None,
+) -> tuple[Path, dict[str, Any]]:
+    _assert_unique_thread_binding(root, project, str(codex_home), info["id"])
+    state = {
+        "project": project,
+        "bound": True,
+        "thread_id": info["id"],
+        "thread_name": info.get("name"),
+        "thread_title": info.get("title"),
+        "rollout_path": info["rollout_path"],
+        "repo_path": repo_path,
+        "codex_home": str(codex_home),
+        "codex_bin": find_codex_binary(),
+        "bound_at": now_iso(),
+        "round_seq": existing.get("round_seq", 0),
+        "dispatch_seq": existing.get("dispatch_seq", 0),
+        "max_auto_loops": max_auto_loops if max_auto_loops is not None else int(existing.get("max_auto_loops", 3)),
+        "batch_loops": existing.get("batch_loops", {}),
+        "batch_rework_tokens": existing.get("batch_rework_tokens", {}),
+        "in_flight_rounds": existing.get("in_flight_rounds", {}),
+        "last_round": existing.get("last_round"),
+    }
+    if default_profile is not None:
+        state["default_profile"] = default_profile
+    elif "default_profile" in existing:
+        state["default_profile"] = existing["default_profile"]
+    if deadline is None:
+        return _write_state_unlocked(root, project, state), state
+    return _write_state_unlocked(root, project, state, lambda: _ensure_desktop_deadline(deadline)), state
+
+
+@dataclass(frozen=True)
+class DesktopTarget:
+    root: str
+    project_id: Optional[str] = None
+    project_name: Optional[str] = None
+    shared_root: bool = False
+    warnings: tuple[str, ...] = ()
+
+    def json_target(self) -> dict[str, Any]:
+        return {"root": self.root, "codex_project_id": self.project_id,
+                "codex_project_name": self.project_name, "shared_root": self.shared_root}
+
+
+def _requested_directory(raw: str) -> str:
+    root = _canonical_desktop_path(str(Path(raw).expanduser().absolute())) if raw and raw.strip() else None
+    if not _is_directory(root):
+        raise DesktopTaskError("root_unavailable", "Select an existing directory for the Desktop chat.")
+    return root
+
+
+def _catalog_root_owners(projects: list[dict[str, Any]], root: str) -> set[str]:
+    def matches(path: Optional[str]) -> bool:
+        if path is None:
+            return False
+        if path == root:
+            return True
+        try:
+            return Path(path).samefile(root)
+        except OSError:
+            return False
+
+    return {project["id"] for project in projects if any(matches(item["canonical_path"]) for item in project["roots"])}
+
+
+def _resolve_desktop_target(args: argparse.Namespace, codex_home: Path) -> DesktopTarget:
+    if args.cwd is not None:
+        if args.root is not None:
+            raise DesktopTaskError("invalid_options", "--root may only be used with a named or identified Codex Project.")
+        root = _requested_directory(args.cwd)
+        warning = ()
+        try:
+            with open_ro_sqlite_snapshot(codex_home / "state_5.sqlite") as conn:
+                registered = bool(_catalog_root_owners(_desktop_projects(conn), root))
+        except (DesktopTaskError, SQLiteSnapshotError, sqlite3.Error):
+            warning = ("Codex Desktop project registration could not be checked for this explicit working directory.",)
+        else:
+            if not registered:
+                warning = ("This working directory is not registered; Codex Desktop may prompt to create a project.",)
+        return DesktopTarget(root, warnings=warning)
+
+    with open_ro_sqlite_snapshot(codex_home / "state_5.sqlite") as conn:
+        projects = _desktop_projects(conn)
+    if args.codex_project_id is not None:
+        matches = [project for project in projects if project["id"] == args.codex_project_id]
+    else:
+        matches = [project for project in projects if project["name"] == args.codex_project]
+    if not matches:
+        raise DesktopTaskError("project_not_found", "No Codex Desktop project matches the supplied name or ID.")
+    if len(matches) != 1:
+        candidates = [{key: project[key] for key in ("id", "name", "roots")} for project in matches]
+        raise DesktopTaskError("ambiguous_project", "The name matches multiple projects; use --codex-project-id.",
+                               candidates=candidates)
+    project = matches[0]
+    roots = project["roots"]
+    if not roots:
+        raise DesktopTaskError("root_unavailable", "This Codex Desktop project has no registered roots.")
+    if args.root is None:
+        if len(roots) != 1:
+            raise DesktopTaskError("root_required", "This project has multiple registered roots; select one with --root.", roots=roots)
+        root = roots[0]["canonical_path"]
+        if not roots[0]["exists"]:
+            raise DesktopTaskError("root_unavailable", "The project's registered directory is unavailable.")
+    else:
+        root = _requested_directory(args.root)
+        if not any(entry["canonical_path"] == root for entry in roots):
+            raise DesktopTaskError("root_mismatch", "--root does not match a directory registered to this Codex Desktop project.")
+    shared = len(_catalog_root_owners(projects, root)) > 1
+    warning = ("This root is shared by multiple projects; a thread without project_id will require manual binding.",) if shared else ()
+    return DesktopTarget(root, project["id"], project["name"], shared, warning)
+
+
+def _epoch_ms() -> int:
+    return time.time_ns() // 1_000_000
+
+
+def _watch_dates() -> tuple[dt.date, ...]:
+    now = dt.datetime.now().astimezone()
+    return tuple(dict.fromkeys((now.date(), now.astimezone(dt.timezone.utc).date())))
+
+
+def _until_date_boundary() -> float:
+    now = time.time()
+    tomorrow = dt.date.fromtimestamp(now) + dt.timedelta(days=1)
+    local_midnight = dt.datetime.combine(tomorrow, dt.time()).timestamp()
+    utc_midnight = (int(now // 86400) + 1) * 86400
+    return max(0.001, min(local_midnight, utc_midnight) - now)
+
+
+def _ensure_desktop_deadline(deadline: Optional[float]) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise DesktopTaskError("timeout", "No unique Desktop chat was proven within the wait deadline.")
+
+
+def _first_line(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    head, separator, _ = value.partition("\n")
+    return head.removesuffix("\r") if separator else head
+
+
+_ENV_VALUES = {"cwd", "status", "error", "shell", "network", "filesystem"}
+_ENV_CHILDREN = {
+    "environment_context": _ENV_VALUES | {"environments", "shell_version", "current_date", "current_date_utc", "timezone"},
+    "environments": {"environment"},
+    "environment": _ENV_VALUES,
+    "network": {"allowed", "denied"},
+    "filesystem": {"workspace_roots", "permission_profile"},
+    "workspace_roots": {"root"},
+    "permission_profile": {"file_system"},
+    "file_system": {"entry"},
+    "entry": {"path", "glob", "special"},
+}
+_ENV_ATTRIBUTES = {
+    "environment": {"id", "primary", "status"}, "network": {"enabled", "access"},
+    "permission_profile": {"type"}, "file_system": {"type", "glob_scan_max_depth"},
+    "entry": {"access", "escalatable"}, "shell_version": {"status"},
+    "current_date": {"status"}, "current_date_utc": {"status"},
+}
+
+
+def _environment_preamble(text: str, cwd: str) -> bool:
+    """Match the native wrapper and its known XML fields for this working directory."""
+    text = text.strip()
+    if not text.startswith("<environment_context>") or "<!" in text or "<?" in text or "[CODEX-BRIDGE-NEW:" in text:
+        return False
+    try:
+        wrapper = ET.fromstring(text)
+    except (ET.ParseError, UnicodeError):
+        return False
+    for node in wrapper.iter():
+        if (node.tail or "").strip() or not node.attrib.keys() <= _ENV_ATTRIBUTES.get(node.tag, set()):
+            return False
+        expected = _ENV_CHILDREN.get(node.tag)
+        value = node.text or ""
+        if expected is None:
+            if len(node):
+                return False
+            if node.tag == "status" and value not in ("starting", "failed"):
+                return False
+            if node.tag in ("shell", "shell_version", "timezone") and value and not re.fullmatch(r"[A-Za-z0-9_+/.:\-]+", value):
+                return False
+            if node.tag in ("current_date", "current_date_utc") and value and not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+                return False
+        elif value.strip() or any(child.tag not in expected for child in node):
+            return False
+        if node.tag in ("environment", "environment_context") and node.find("error") is not None and node.findtext("status") != "failed":
+            return False
+    direct = wrapper.findall("cwd")
+    nested = wrapper.findall("environments")
+    if direct:
+        return len(direct) == 1 and not nested and _canonical_desktop_path(direct[0].text) == cwd
+    if len(nested) != 1:
+        return False
+    environments = nested[0].findall("environment")
+    if any(not env.get("id") or env.get("primary") not in (None, "true", "false") for env in environments):
+        return False
+    primary = [env for env in environments if env.get("primary") == "true"]
+    selected = primary or [env for env in environments if env.get("status") != "unavailable"]
+    if len(selected) != 1:
+        return False
+    locations = selected[0].findall("cwd")
+    return len(locations) == 1 and _canonical_desktop_path(locations[0].text) == cwd
+
+
+def _rollout_in_sessions(codex_home: Path, value: Any) -> Optional[Path]:
+    if not isinstance(value, str) or not os.path.isabs(value) or "\x00" in value:
+        return None
+    path = _platform_path(Path(value))
+    sessions = codex_home / "sessions"
+    if ".." in path.parts or sessions not in path.parents or path.suffix != ".jsonl":
+        return None
+    for part in (path, *path.parents):
+        if part == codex_home:
+            return path
+        if part.is_symlink():
+            return None
+    return None
+
+
+def _relay_delegation(payload: dict[str, Any], claim: dict[str, Any]) -> bool:
+    item_id = payload.get("id")
+    output = payload.get("output")
+    if (payload.get("type") != "function_call_output" or payload.get("name") != "create_thread"
+            or payload.get("namespace") != "codex_app" or not isinstance(item_id, str)
+            or not item_id.startswith("fco_") or not _is_uuid(item_id[4:])
+            or not isinstance(output, str) or "<!" in output or "<?" in output):
+        return False
+    try:
+        node = ET.fromstring(output)
+    except (ET.ParseError, UnicodeError):
+        return False
+    return (node.tag == "codex_delegation" and not node.attrib and not (node.text or "").strip()
+            and [child.tag for child in node] == ["source_thread_id", "input"]
+            and all(not child.attrib and len(child) == 0 and not (child.tail or "").strip() for child in node)
+            and node[0].text == claim["launcher_thread_id"] and node[1].text == _relay_child_prompt(claim))
+
+
+def _relay_event_matches(
+    payload: dict[str, Any], item: dict[str, Any], thread_id: str, turn_id: str, requested_at: int,
+) -> bool:
+    started, completed = payload.get("started_at_ms"), payload.get("completed_at_ms")
+    return (payload.get("type") == "item_completed" and payload.get("thread_id") == thread_id
+            and payload.get("turn_id") == turn_id and type(started) is int and type(completed) is int
+            and requested_at <= started <= completed and payload.get("item") == {
+                "type": "FunctionCallOutput", "id": item["id"], "name": "create_thread",
+                "namespace": "codex_app", "output": item["output"],
+            })
+
+
+def _relay_time(value: Any, requested_at: int) -> bool:
+    return type(value) in (float, int) and requested_at <= value * 1000 <= 10**15
+
+
+def _rollout_first_nonce(
+    stream: BinaryIO, thread_id: str, marker: str, cwd: str, *, relay: Optional[dict[str, Any]] = None,
+) -> str:
+    """Read complete initial JSONL records and never search past the first real input."""
+    limit = 4 * 1024 * 1024
+    remaining = 16 * 1024 * 1024
+    seen_meta = False
+    first_turn = None
+    unidentified_start = False
+    identified_start = False
+    delegation = None
+    while remaining > 0:
+        line = stream.readline(min(limit, remaining) + 1)
+        if len(line) > min(limit, remaining):
+            return "rejected"
+        if not line.endswith(b"\n"):
+            return "pending"
+        remaining -= len(line)
+        try:
+            record = _strict_json(line.decode("utf-8")) if relay is not None else json.loads(line)
+        except (UnicodeError, ValueError, RecursionError):
+            return "rejected"
+        if not isinstance(record, dict) or not isinstance(record.get("payload"), dict):
+            return "rejected"
+        kind, payload = record.get("type"), record["payload"]
+        if not seen_meta:
+            if kind != "session_meta" or payload.get("id") != thread_id:
+                return "rejected"
+            if relay is not None and (
+                payload.get("source") != "vscode" or payload.get("originator") != "Codex Desktop"
+                or payload.get("thread_source") != "agent_created_thread"
+                or _canonical_desktop_path(payload.get("cwd")) != cwd
+            ):
+                return "rejected"
+            seen_meta = True
+            continue
+        if delegation is not None:
+            return ("proven" if kind == "event_msg" and _relay_event_matches(
+                payload, delegation, thread_id, first_turn, relay["requested_at_ms"],
+            ) else "rejected")
+        member = payload.get("type")
+        observed_turn = None
+        content_kinds = None
+        if kind in ("turn_context", "event_msg"):
+            observed_turn = payload.get("turn_id")
+        elif kind == "response_item":
+            metadata = payload.get("internal_chat_message_metadata_passthrough")
+            if metadata is not None and not isinstance(metadata, dict):
+                return "rejected"
+            if isinstance(metadata, dict):
+                observed_turn = metadata.get("turn_id")
+                content_kinds = metadata.get("content_item_kinds")
+        if observed_turn is not None:
+            if not isinstance(observed_turn, str) or not observed_turn or (first_turn is not None and first_turn != observed_turn):
+                return "rejected"
+            first_turn = observed_turn
+        if kind == "event_msg":
+            # A fresh rollout may contain startup metadata before its first durable user input.
+            if member not in ("task_started", "turn_started", "thread_settings_applied", "token_count", "user_message"):
+                return "rejected"
+            if member in ("task_started", "turn_started"):
+                if unidentified_start or (observed_turn is None and first_turn is not None):
+                    return "rejected"
+                unidentified_start = observed_turn is None
+                identified_start = identified_start or observed_turn is not None
+            if member == "user_message":
+                return "proven" if relay is None and _first_line(payload.get("message")) == marker else "rejected"
+            continue
+        if kind == "response_item":
+            if relay is not None and member == "function_call_output":
+                if (not identified_start or observed_turn is None or not _relay_delegation(payload, relay)
+                        or not _relay_time(metadata.get("create_time"), relay["requested_at_ms"])):
+                    return "rejected"
+                delegation = payload
+                continue
+            if member == "additional_tools":
+                if payload.get("role") != "developer" or not isinstance(payload.get("tools"), list):
+                    return "rejected"
+                continue
+            if member != "message" or payload.get("role") not in ("developer", "system", "user"):
+                return "rejected"
+            if payload["role"] == "user":
+                content = payload.get("content")
+                if not isinstance(content, list) or not content or any(
+                    not isinstance(item, dict) or item.get("type") != "input_text" or not isinstance(item.get("text"), str)
+                    for item in content
+                ):
+                    return "rejected"
+                provenance_types = None
+                if isinstance(metadata, dict) and "content_item_metadata" in metadata:
+                    item_metadata = metadata["content_item_metadata"]
+                    if not isinstance(item_metadata, list) or len(item_metadata) != len(content) or any(
+                        not isinstance(entry, dict) or not isinstance(entry.get("provenance"), dict)
+                        for entry in item_metadata
+                    ):
+                        return "rejected"
+                    provenance_types = [entry["provenance"].get("type") for entry in item_metadata]
+
+                environment_kind = "environments.environment_context"
+                agents_kind = "agents_md.instructions"
+                legacy_kinds = content_kinds in (None, [])
+                startup_kinds = content_kinds
+                if legacy_kinds:
+                    # Legacy messages can only imply a singleton XML environment.
+                    startup_kinds = [environment_kind] if len(content) == 1 else []
+                if (isinstance(startup_kinds, list) and len(startup_kinds) == len(content)
+                        and all(item_kind in (environment_kind, agents_kind) for item_kind in startup_kinds)):
+                    for index, (item, item_kind) in enumerate(zip(content, startup_kinds)):
+                        provenance = provenance_types[index] if provenance_types is not None else None
+                        if item.get("kind") not in (None, item_kind):
+                            break
+                        if item_kind == environment_kind:
+                            if ((provenance_types is not None and provenance != "harness")
+                                    or not _environment_preamble(item["text"], cwd)):
+                                break
+                        elif (provenance != "agents_md" or "[CODEX-BRIDGE-NEW:" in item["text"]
+                                or marker in item["text"]):
+                            break
+                    else:
+                        continue
+
+                if relay is not None:
+                    return "rejected"
+                if (not legacy_kinds and content_kinds != ["user.text"] * len(content)) or any(
+                    item.get("kind") is not None for item in content
+                ):
+                    return "rejected"
+                if provenance_types is not None and provenance_types != ["user"] * len(content):
+                    return "rejected"
+                return "proven" if _first_line(content[0]["text"]) == marker else "rejected"
+        elif kind not in ("turn_context", "world_state"):
+            return "rejected"
+    return "rejected"
+
+
+@contextlib.contextmanager
+def _desktop_parent_fd(codex_home: Path, path: Path) -> Iterator[int]:
+    relative = path.relative_to(codex_home)
+    if not relative.parts or ".." in relative.parts:
+        raise ValueError("Desktop descriptor path must be beneath CODEX_HOME.")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with contextlib.ExitStack() as closer:
+        fd = os.open(codex_home, flags)
+        closer.callback(os.close, fd)
+        for component in relative.parts[:-1]:
+            fd = os.open(component, flags, dir_fd=fd)
+            closer.callback(os.close, fd)
+        yield fd
+
+
+def _prove_rollout_nonce(
+    codex_home: Path, path: Path, thread_id: str, marker: str, cwd: str, *, relay: Optional[dict[str, Any]] = None,
+) -> str:
+    try:
+        with _desktop_parent_fd(codex_home, path) as parent:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            with os.fdopen(fd, "rb") as stream:
+                before = os.fstat(fd)
+                if not stat.S_ISREG(before.st_mode):
+                    return "rejected"
+                observed = _rollout_first_nonce(stream, thread_id, marker, cwd, relay=relay)
+                if _file_identity(before) != _file_identity(os.fstat(fd)):
+                    return "pending"
+                with _desktop_parent_fd(codex_home, path) as current_parent:
+                    current = os.stat(path.name, dir_fd=current_parent, follow_symlinks=False)
+                    if _file_identity(before) != _file_identity(current):
+                        return "pending"
+                return observed
+    except FileNotFoundError:
+        return "pending"
+    except OSError:
+        return "rejected"
+
+
+def _prove_relay_child(codex_home: Path, path: Path, thread_id: str, claim: dict[str, Any]) -> str:
+    return _prove_rollout_nonce(codex_home, path, thread_id, _first_line(_relay_child_prompt(claim)),
+                               claim["target"]["root"], relay=claim)
+
+
+@dataclass
+class DesktopCandidates:
+    proven: list[dict[str, Any]] = field(default_factory=list)
+    rollouts: set[Path] = field(default_factory=set)
+    pending: bool = False
+    shared: bool = False
+
+
+def _desktop_candidate_columns(connection: sqlite3.Connection, target: DesktopTarget, attach: bool) -> set[str]:
+    columns = _table_columns(connection, "threads")
+    required = {"id", "cwd", "source", "originator", "archived", "rollout_path", "first_user_message"}
+    if attach:
+        required.add("created_at_ms")
+    if target.project_id is not None:
+        required.add("project_id")
+    if not required <= columns:
+        hint = " Try explicit --cwd if threads.project_id is missing." if target.project_id is not None else ""
+        raise DesktopTaskError("schema_unavailable", "The state schema cannot establish Desktop chat ownership." + hint)
+    return columns
+
+
+def _recheck_desktop_target(connection: sqlite3.Connection, target: DesktopTarget) -> set[str]:
+    if not _is_directory(target.root):
+        raise DesktopTaskError("root_unavailable", "The selected Desktop directory is no longer available.")
+    if target.project_id is None:
+        return set()
+    owners = _catalog_root_owners(_desktop_projects(connection), target.root)
+    if target.project_id not in owners:
+        raise DesktopTaskError("root_mismatch", "The selected root is no longer registered to the requested Codex Desktop project.")
+    return owners
+
+
+def _desktop_baseline(codex_home: Path, target: DesktopTarget) -> set[str]:
+    with open_ro_sqlite_snapshot(codex_home / "state_5.sqlite") as connection:
+        _desktop_candidate_columns(connection, target, attach=False)
+        _recheck_desktop_target(connection, target)
+        return {row[0] for row in connection.execute("SELECT id FROM threads")
+                if isinstance(row[0], str) and UUID_RE.fullmatch(row[0])}
+
+
+def _scan_desktop_candidates(
+    codex_home: Path, target: DesktopTarget, marker: str, baseline: set[str],
+    attach_thread: Optional[str], created_after: int,
+) -> DesktopCandidates:
+    scan = DesktopCandidates()
+    rows = []
+    with open_ro_sqlite_snapshot(codex_home / "state_5.sqlite") as connection:
+        columns = _desktop_candidate_columns(connection, target, attach=attach_thread is not None)
+        owners = _recheck_desktop_target(connection, target)
+        names = ("id", "name", "title", "rollout_path", "cwd", "first_user_message", "project_id", "created_at_ms")
+        projection = ", ".join(name if name in columns else f"NULL AS {name}" for name in names)
+        where = ("archived = 0 AND typeof(archived) = 'integer' "
+                 "AND source COLLATE BINARY = 'vscode' AND originator COLLATE BINARY = 'Codex Desktop'")
+        params: tuple = ()
+        if "attached_thread_parent_id" in columns:
+            where += " AND attached_thread_parent_id IS NULL"
+        if attach_thread is not None:
+            where += " AND id COLLATE BINARY = ?"
+            params = (attach_thread,)
+        for row in connection.execute(f"SELECT {projection} FROM threads WHERE {where} ORDER BY id", params):
+            thread = dict(zip(names, row))
+            thread_id = thread["id"]
+            if not isinstance(thread_id, str) or not UUID_RE.fullmatch(thread_id) or thread_id in baseline:
+                continue
+            if attach_thread is not None and (thread_id != attach_thread or type(thread["created_at_ms"]) is not int
+                                              or thread["created_at_ms"] < created_after):
+                continue
+            if _canonical_desktop_path(thread["cwd"]) != target.root or _first_line(thread["first_user_message"]) != marker:
+                continue
+            membership = thread["project_id"]
+            if target.project_id is not None and membership is not None and membership != target.project_id:
+                continue
+            rows.append((thread, membership is None and len(owners) > 1))
+
+    for thread, shared in rows:
+        raw = thread["rollout_path"]
+        if raw is None or raw == "":
+            scan.pending = True
+            continue
+        rollout = _rollout_in_sessions(codex_home, raw)
+        if rollout is None:
+            continue
+        scan.rollouts.add(rollout)
+        proof = _prove_rollout_nonce(codex_home, rollout, thread["id"], marker, target.root)
+        if proof == "pending":
+            scan.pending = True
+        elif proof == "proven":
+            if shared:
+                scan.shared = True
+            else:
+                thread["rollout_path"] = str(rollout)
+                for field_name in ("name", "title"):
+                    if not isinstance(thread[field_name], str):
+                        thread[field_name] = None
+                scan.proven.append(thread)
+    return scan
+
+
+def _relay_target_owner(connection: sqlite3.Connection, target: DesktopTarget) -> None:
+    projects = _desktop_projects(connection)
+    selected = next((entry for entry in projects if entry["id"] == target.project_id), None)
+    if (selected is None or len(selected["roots"]) != 1 or not _is_directory(target.root)
+            or selected["roots"][0]["canonical_path"] != target.root
+            or _catalog_root_owners(projects, target.root) != {target.project_id}):
+        raise DesktopTaskError("relay_root_mismatch", "Relay requires a saved Desktop project with one uniquely owned local root.")
+
+
+def _relay_candidate_projection(connection: sqlite3.Connection, settings: dict[str, Any]) -> tuple[tuple[str, ...], str]:
+    required = {"id", "cwd", "rollout_path", "source", "originator", "archived", "created_at_ms", "project_id",
+                "attached_thread_parent_id", "thread_source", "name"}
+    names = ("id", "name", "title", "rollout_path", "cwd", "project_id", "created_at_ms", "model", "reasoning_effort")
+    required.update(column for option, column in (("model", "model"), ("thinking", "reasoning_effort"))
+                    if option in settings)
+    columns = _table_columns(connection, "threads")
+    if not required <= columns:
+        raise DesktopTaskError("schema_unavailable", "The state schema cannot establish native relay chat ownership.")
+    return names, ", ".join(name if name in columns else f"NULL AS {name}" for name in names)
+
+
+def _scan_relay_candidates(codex_home: Path, target: DesktopTarget, claim: dict[str, Any]) -> DesktopCandidates:
+    scan = DesktopCandidates()
+    with open_ro_sqlite_snapshot(codex_home / "state_5.sqlite") as connection:
+        _relay_target_owner(connection, target)
+        names, projection = _relay_candidate_projection(connection, claim["target"])
+        rows = connection.execute(
+            f"SELECT {projection} FROM threads WHERE archived = 0 AND typeof(archived) = 'integer' "
+            "AND source COLLATE BINARY = 'vscode' AND originator COLLATE BINARY = 'Codex Desktop' "
+            "AND thread_source COLLATE BINARY = 'agent_created_thread' AND attached_thread_parent_id IS NULL "
+            "AND created_at_ms >= ? AND typeof(created_at_ms) = 'integer' ORDER BY id",
+            (claim["requested_at_ms"],),
+        ).fetchall()
+    for row in rows:
+        thread = dict(zip(names, row))
+        if (not _is_uuid(thread["id"]) or _canonical_desktop_path(thread["cwd"]) != target.root
+                or thread["project_id"] not in (None, target.project_id)):
+            continue
+        if thread["rollout_path"] in (None, ""):
+            scan.pending = True
+            continue
+        rollout = _rollout_in_sessions(codex_home, thread["rollout_path"])
+        if rollout is None:
+            continue
+        scan.rollouts.add(rollout)
+        proof = _prove_relay_child(codex_home, rollout, thread["id"], claim)
+        if proof == "pending":
+            scan.pending = True
+        elif proof == "proven":
+            thread["rollout_path"] = str(rollout)
+            for name in ("name", "title"):
+                if not isinstance(thread[name], str):
+                    thread[name] = None
+            scan.proven.append(thread)
+    return scan
+
+
+def _verify_relay_settings(thread: dict[str, Any], claim: dict[str, Any]) -> None:
+    for option, column in (("model", "model"), ("thinking", "reasoning_effort"), ("title", "name")):
+        target = claim["target"]
+        if option in target and thread[column] != target[option]:
+            title_fields = {"requested_title": target[option], "effective_title": thread[column]} if option == "title" else {}
+            raise DesktopTaskError("settings_mismatch", f"The selected Desktop chat did not verify the requested {option}.",
+                                   **title_fields)
+
+
+_EXEC_COMPLETE_HEADER = re.compile(r"Script completed\nWall time [0-9]{1,9}(?:\.[0-9]{1,9})? seconds\nOutput:\n")
+
+
+def _relay_machine_projection(payload: dict[str, Any], claim: dict[str, Any]) -> Optional[dict[str, Any]]:
+    blocks = payload.get("output")
+    if not isinstance(blocks, list) or len(blocks) != 2 or any(
+        not isinstance(block, dict) or block.keys() != {"type", "text"} or block["type"] != "input_text"
+        or not isinstance(block["text"], str) for block in blocks
+    ):
+        return None
+    header, output = (block["text"] for block in blocks)
+    if not _EXEC_COMPLETE_HEADER.fullmatch(header):
+        return None
+    try:
+        if len(output.encode("utf-8")) <= RELAY_REPORT_LIMIT:
+            return _parse_relay_report(output, claim)
+    except (ValueError, RecursionError):
+        pass
+    return None
+
+
+def _relay_rollout_result(stream: BinaryIO, dispatch: dict[str, Any], claim: dict[str, Any]) -> Optional[dict[str, Any]]:
+    expected_turn = dispatch.get("target_turn_id")
+    if not isinstance(expected_turn, str) or not expected_turn:
+        return None
+    remaining = 64 * 1024 * 1024
+    marker_seen = False
+    call_id, call_time, projection = None, None, None
+    program = _desktop_relay_program(claim)
+    while remaining > 0:
+        limit = min(4 * 1024 * 1024, remaining)
+        line = stream.readline(limit + 1)
+        if len(line) > limit or not line.endswith(b"\n"):
+            return None
+        remaining -= len(line)
+        try:
+            record = _strict_json(line.decode("utf-8"))
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(record, dict) or not isinstance(record.get("payload"), dict):
+            return None
+        kind, payload = record.get("type"), record["payload"]
+        member = payload.get("type")
+        if kind == "event_msg" and payload.get("turn_id") == expected_turn and member in TERMINAL_STATUSES:
+            return projection if marker_seen and member == "task_complete" else None
+        if kind != "response_item":
+            continue
+        metadata = payload.get("internal_chat_message_metadata_passthrough")
+        turn = metadata.get("turn_id") if isinstance(metadata, dict) else None
+        if member == "message" and payload.get("role") == "user":
+            header = extract_bridge_header_token(extract_message_text(payload), dispatch["run_token"])
+            if header == dispatch["run_token"]:
+                if marker_seen or turn != expected_turn:
+                    return None
+                marker_seen = True
+            continue
+        if turn != expected_turn:
+            if call_id is not None and payload.get("call_id") == call_id:
+                return None
+            continue
+        if member in ("function_call", "custom_tool_call"):
+            if payload.get("name") in ("create_thread", "set_thread_archived",
+                                       "mcp__codex_app__create_thread", "mcp__codex_app__set_thread_archived"):
+                return None
+            script = payload.get("input")
+            if not isinstance(script, str) or not any(
+                name in script for name in ("mcp__codex_app__create_thread", "mcp__codex_app__set_thread_archived")
+            ):
+                continue
+            identifier, created = payload.get("call_id"), metadata.get("create_time")
+            if (not marker_seen or call_id is not None or member != "custom_tool_call" or payload.get("name") != "exec"
+                    or payload.get("status") != "completed" or "namespace" in payload or script != program
+                    or not _runtime_item_id(payload.get("id"), "ctc_") or not _runtime_item_id(identifier, "call_")
+                    or not _relay_time(created, claim["requested_at_ms"])):
+                return None
+            call_id, call_time = identifier, created
+        elif call_id is not None and payload.get("call_id") == call_id:
+            created = metadata.get("create_time")
+            if (projection is not None or member != "custom_tool_call_output" or "namespace" in payload
+                    or not _runtime_item_id(payload.get("id"), "ctco_")
+                    or not _relay_time(created, claim["requested_at_ms"]) or created < call_time):
+                return None
+            projection = _relay_machine_projection(payload, claim)
+            if projection is None:
+                return None
+    return None
+
+
+def _runtime_item_id(value: Any, prefix: str) -> bool:
+    return isinstance(value, str) and value.startswith(prefix) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value[len(prefix):]) is not None
+
+
+def _prove_relay_launch(codex_home: Path, dispatch: dict[str, Any], claim: dict[str, Any]) -> Optional[dict[str, Any]]:
+    path = _rollout_in_sessions(codex_home, dispatch.get("rollout_path"))
+    fingerprint = dispatch.get("start_fingerprint")
+    offset = dispatch.get("start_offset")
+    if (path is None or not isinstance(fingerprint, dict) or type(offset) is not int or offset <= 0
+            or fingerprint.get("offset") != offset):
+        return None
+    try:
+        with _desktop_parent_fd(codex_home, path) as parent:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            with os.fdopen(fd, "rb") as stream:
+                before = os.fstat(fd)
+                if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or not verify_fd_fingerprint(fd, fingerprint):
+                    return None
+                initial = stream.readline(4 * 1024 * 1024 + 1)
+                first = _strict_json(initial.decode("utf-8"))
+                if (not isinstance(first, dict) or first.get("type") != "session_meta"
+                        or not isinstance(first.get("payload"), dict) or first["payload"].get("id") != claim["launcher_thread_id"]):
+                    return None
+                if os.pread(fd, 1, offset - 1) != b"\n":
+                    return None
+                stream.seek(offset)
+                result = _relay_rollout_result(stream, dispatch, claim)
+                current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                if current.st_nlink == 1 and _file_identity(before) == _file_identity(os.fstat(fd)) == _file_identity(current):
+                    return result
+    except (OSError, KeyError, ValueError, RecursionError):
+        pass
+    return None
+
+
+def _desktop_candidate(scan: DesktopCandidates) -> Optional[dict[str, Any]]:
+    if len(scan.proven) > 1:
+        raise DesktopTaskError("ambiguous_candidates", "Multiple new Desktop chats proved the same request.",
+                               candidates=[thread["id"] for thread in scan.proven])
+    if scan.shared:
+        raise DesktopTaskError("shared_project_root", "A chat with NULL project_id could belong to more than one project.")
+    return scan.proven[0] if scan.proven and not scan.pending else None
+
+
+def _binding_slot(
+    root: Path, project: str, codex_home: Path, target: DesktopTarget, thread_id: Optional[str],
+    *, allow: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    _assert_no_relay_activity(root, project, allow=allow)
+    pdir = project_dir(root, project)
+    if not _check_path_type(pdir / "state.json", directory=False):
+        if any(os.path.lexists(pdir / name) for name in ("rounds", "archive")):
+            raise DesktopTaskError("binding_conflict", "Round history exists without a valid bridge project state.")
+        return {}
+    state = _read_state_unlocked(root, project)
+    if state["in_flight_rounds"]:
+        raise DesktopTaskError("in_flight", "This bridge project has an in-flight round.")
+    if state["bound"] and (
+        thread_id is None or state["thread_id"] != thread_id
+        or _canonical_desktop_path(state.get("codex_home")) != str(codex_home)
+        or _canonical_desktop_path(state.get("repo_path")) != target.root
+    ):
+        raise DesktopTaskError("binding_conflict", "This bridge project is already bound to a different chat or location.")
+    try:
+        _validate_round_snapshot(pdir, state, settled=True)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise DesktopTaskError("binding_conflict", "The existing bridge project has unresolved or inconsistent round history.") from exc
+    return state
+
+
+def _preflight_binding(root: Path, project: str, codex_home: Path, target: DesktopTarget, thread_id: Optional[str]) -> None:
+    pdir = project_dir(root, project)
+    _assert_external_root(root, repo=target.root, codex_home=str(codex_home))
+    _assert_external_root(pdir, repo=target.root, codex_home=str(codex_home))
+    _check_migration_staging(root)
+    if _check_path_type(pdir / ".state.lock", directory=False):
+        try:
+            with _file_lock(pdir / ".state.lock", shared=True, nonblocking=True):
+                _binding_slot(root, project, codex_home, target, thread_id)
+        except BlockingIOError as exc:
+            _assert_no_relay_activity(root, project)
+            raise DesktopTaskError("binding_busy", "Retry after the bridge binding lock is released.") from exc
+    elif os.path.lexists(pdir / "state.json"):
+        raise DesktopTaskError("binding_conflict", "The existing bridge project has no safe state lock.")
+    else:
+        _binding_slot(root, project, codex_home, target, thread_id)
+
+
+def _commit_new_desktop_binding(
+    root: Path, project: str, codex_home: Path, target: DesktopTarget, thread_id: str,
+    rescan: Callable[[], DesktopCandidates], *, deadline: Optional[float] = None,
+) -> Optional[Path]:
+    try:
+        with _namespace_lock(root, nonblocking=True):
+            _ensure_desktop_deadline(deadline)
+            with state_lock(root, project, create=True, nonblocking=True):
+                _assert_external_root(project_dir(root, project), repo=target.root, codex_home=str(codex_home))
+                existing = _binding_slot(root, project, codex_home, target, thread_id)
+                scan = rescan()
+                _ensure_desktop_deadline(deadline)
+                thread = _desktop_candidate(scan)
+                if thread is None or thread["id"] != thread_id:
+                    return None
+                if existing.get("bound"):
+                    _assert_unique_thread_binding(root, project, str(codex_home), thread_id)
+                    state_path = project_dir(root, project) / "state.json"
+                    with _confirm_directory_durability(state_path):
+                        _sync_directory_chain(state_path.parent)
+                    return state_path
+                saved, _ = _save_binding(root, project, codex_home, target.root, thread, existing, deadline=deadline)
+                return saved
+    except BlockingIOError as exc:
+        _ensure_desktop_deadline(deadline)
+        _assert_no_relay_activity(root, project)
+        raise DesktopTaskError("binding_busy", "Retry after the bridge binding lock is released.") from exc
+
+
+def _desktop_watch_paths(codex_home: Path, rollouts: set[Path]) -> set[Path]:
+    db = codex_home / "state_5.sqlite"
+    sessions = codex_home / "sessions"
+    paths = {codex_home, sessions, db, db.with_name(db.name + "-wal"), *rollouts}
+    leaves = {*rollouts, *(sessions / day.strftime("%Y/%m/%d") for day in _watch_dates())}
+    for leaf in leaves:
+        paths.add(leaf)
+        for parent in leaf.parents:
+            if parent == codex_home:
+                break
+            paths.add(parent)
+    if not codex_home.is_dir():
+        for parent in codex_home.parents:
+            paths.add(parent)
+            if parent.is_dir():
+                break
+    return paths
+
+
+def _refresh_desktop_watches(
+    watcher: FileWatcher, watched: dict[Path, tuple[int, int, int]], paths: set[Path],
+    invalidated: set[int], codex_home: Path,
+) -> bool:
+    changed = False
+    for path, (fd, device, inode) in list(watched.items()):
+        try:
+            st = path.lstat()
+            current = (st.st_dev, st.st_ino)
+        except (FileNotFoundError, NotADirectoryError):
+            current = None
+        if path not in paths or fd in invalidated or current != (device, inode):
+            watcher.unwatch_fd(fd)
+            os.close(fd)
+            del watched[path]
+            changed = True
+    for path in sorted(paths - watched.keys()):
+        try:
+            st = path.lstat()
+            if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+                continue
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            if codex_home in path.parents:
+                with _desktop_parent_fd(codex_home, path) as parent:
+                    fd = os.open(path.name, flags, dir_fd=parent)
+            else:
+                fd = os.open(path, flags)
+        except OSError as exc:
+            if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                raise
+            continue
+        try:
+            opened = os.fstat(fd)
+            if (opened.st_dev, opened.st_ino) != (st.st_dev, st.st_ino):
+                os.close(fd)
+                continue
+            watcher.watch_fd(fd)
+        except BaseException:
+            os.close(fd)
+            raise
+        watched[path] = (fd, opened.st_dev, opened.st_ino)
+        changed = True
+    return changed
+
+
+def _wait_for_new_desktop_thread(
+    args: argparse.Namespace, root: Path, codex_home: Path, target: DesktopTarget, marker: str,
+    timeout: float, launch: Callable[[], None],
+) -> tuple[str, Path]:
+    watcher = KqueueWatcher()
+    watched: dict[Path, tuple[int, int, int]] = {}
+    deadline = time.monotonic() + timeout
+    retries = 0
+    rollouts: set[Path] = set()
+    baseline: Optional[set[str]] = None
+
+    def rescan() -> DesktopCandidates:
+        assert baseline is not None
+        return _scan_desktop_candidates(codex_home, target, marker, baseline, None, 0)
+
+    try:
+        _refresh_desktop_watches(watcher, watched, _desktop_watch_paths(codex_home, rollouts), set(), codex_home)
+        while True:
+            try:
+                baseline = _desktop_baseline(codex_home, target)
+                break
+            except SQLiteSnapshotError as exc:
+                remaining = deadline - time.monotonic()
+                _ensure_desktop_deadline(deadline)
+                if exc.code != "snapshot_busy" or retries >= 3:
+                    raise
+                retries += 1
+                events = watcher.wait(min(remaining, 0.05))
+                _refresh_desktop_watches(watcher, watched, _desktop_watch_paths(codex_home, rollouts),
+                                         {event.fd for event in events if event.invalidated}, codex_home)
+        _preflight_binding(root, args.project, codex_home, target, None)
+        _ensure_desktop_deadline(deadline)
+        launch()
+        retries = 0
+        invalidated: set[int] = set()
+        while True:
+            _ensure_desktop_deadline(deadline)
+            _refresh_desktop_watches(watcher, watched, _desktop_watch_paths(codex_home, rollouts), invalidated, codex_home)
+            busy = False
+            try:
+                while True:
+                    scan = rescan()
+                    rollouts = scan.rollouts
+                    changed = _refresh_desktop_watches(watcher, watched, _desktop_watch_paths(codex_home, rollouts), set(), codex_home)
+                    _ensure_desktop_deadline(deadline)
+                    if not changed:
+                        break
+                    # New descriptors may already contain the bytes that triggered registration.
+                thread = _desktop_candidate(scan)
+                if thread is not None:
+                    saved = _commit_new_desktop_binding(root, args.project, codex_home, target, thread["id"],
+                                                       rescan, deadline=deadline)
+                    if saved is not None:
+                        return thread["id"], saved
+            except SQLiteSnapshotError as exc:
+                if exc.code != "snapshot_busy":
+                    raise
+                busy = True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _ensure_desktop_deadline(deadline)
+            wait = min(remaining, _until_date_boundary())
+            if busy and retries < 3:
+                retries += 1
+                wait = min(wait, 0.05)
+            elif not busy:
+                retries = 0
+            try:
+                events = watcher.wait(wait)
+            except InterruptedError:
+                continue
+            invalidated = {event.fd for event in events if event.invalidated}
+            if events:
+                retries = 0
+    except DesktopTaskError as exc:
+        if exc.reason == "timeout" and baseline is not None:
+            with contextlib.suppress(DesktopTaskError, SQLiteSnapshotError, sqlite3.Error, OSError, ValueError):
+                scan = rescan()
+                exc.fields["observed_candidates"] = [thread["id"] for thread in scan.proven]
+        raise
+    finally:
+        for fd, _, _ in watched.values():
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        watcher.close()
+
+
+def _new_task_options(args: argparse.Namespace) -> tuple[str, int, float]:
+    if args.attach_thread is not None:
+        if (not UUID_RE.fullmatch(args.attach_thread) or not args.request_id
+                or not NEW_REQUEST_RE.fullmatch(args.request_id) or args.created_after is None
+                or args.wait or args.open or args.timeout is not None):
+            raise DesktopTaskError("invalid_options", "Attach with a UUID, a lowercase 32-hex request ID and --created-after only.")
+        try:
+            requested_at = int(args.created_after)
+        except ValueError as exc:
+            raise DesktopTaskError("invalid_options", "--created-after requires epoch milliseconds.") from exc
+        if requested_at < 0:
+            raise DesktopTaskError("invalid_options", "--created-after must be nonnegative epoch milliseconds.")
+        return args.request_id, requested_at, 0
+    if args.request_id is not None or args.created_after is not None or (args.timeout is not None and not args.wait):
+        raise DesktopTaskError("invalid_options", "--timeout requires --wait; request proof options require --attach-thread.")
+    try:
+        timeout = float(args.timeout) if args.timeout is not None else 180.0
+    except ValueError as exc:
+        raise DesktopTaskError("invalid_options", "--timeout must be a finite positive duration.") from exc
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise DesktopTaskError("invalid_options", "--timeout must be a finite positive duration.")
+    return secrets.token_hex(16), _epoch_ms(), timeout
+
+
+def _new_task_recovery(
+    root: Path, project: str, codex_home: Path, target: DesktopTarget, request_id: str, requested_at: int,
+) -> dict[str, str]:
+    base = [sys.executable, "-B", str(SOURCE_FILE), "--codex-home", str(codex_home), "--bridges-dir", str(root)]
+    selector = (["--codex-project-id", target.project_id, "--root", target.root]
+                if target.project_id is not None else ["--cwd", target.root])
+    attach = [*base, "new-task", *selector, "--project", project, "--attach-thread", "THREAD_UUID",
+              "--request-id", request_id, "--created-after", str(requested_at)]
+    bind = [*base, "bind", "--project", project, "--thread", "THREAD_UUID", "--repo", target.root]
+    return {"attach_thread": shlex.join(attach), "manual_bind": shlex.join(bind)}
+
+
+def _verified_desktop_launcher(codex_home: Path) -> Path:
+    if codex_home != (Path.home() / ".codex").resolve():
+        raise DesktopTaskError("codex_home_mismatch", "Open the URL manually in Desktop with the selected CODEX_HOME.")
+    bundles = _desktop_bundle_clis()
+    if not bundles:
+        raise DesktopTaskError("desktop_unavailable", "No verified Desktop app bundle was found. Open the URL manually.")
+    return bundles[0][0]
+
+
+def _launch_desktop(bundle: Path, url: str) -> None:
+    try:
+        result = subprocess.run(["/usr/bin/open", "-a", str(bundle), url], timeout=5, check=False,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise DesktopTaskError("launch_failed", "Desktop could not be opened. Open the URL manually.") from exc
+    if result.returncode != 0:
+        raise DesktopTaskError("launch_failed", "Desktop rejected the launch. Open the URL manually.")
+
+
+def _empty_binding(project: str) -> dict[str, Any]:
+    return _normalize_state({"project": project, "bound": False, "round_seq": 0})
+
+
+_UNBOUND_FIELDS = dict(bound=False, thread_id=None, thread_name=None, thread_title=None, rollout_path=None)
+
+
+@contextlib.contextmanager
+def _relay_locks(root: Path, project: str, launcher: str) -> Iterator[None]:
+    if _identifier_key(project) == _identifier_key(launcher):
+        raise DesktopTaskError("self_relay", "The target and launcher must be distinct bridge projects.")
+    with _namespace_lock(root, nonblocking=True), contextlib.ExitStack() as locks:
+        for key in sorted((project, launcher), key=_identifier_key):
+            locks.enter_context(state_lock(root, key, create=key == project, nonblocking=True))
+        yield
+
+
+def _relay_home(args: argparse.Namespace) -> Path:
+    home = _resolve_effective_codex_home(args.codex_home)
+    if home != (Path.home() / ".codex").resolve():
+        raise DesktopTaskError("codex_home_mismatch", "Desktop relay requires the default local Desktop CODEX_HOME.")
+    return home
+
+
+def _relay_options(args: argparse.Namespace, action: str, attach: bool) -> tuple[float, dict[str, Any]]:
+    settings = {}
+    if action == "create":
+        settings = {key: getattr(args, key) for key in ("model", "thinking", "title") if getattr(args, key) is not None}
+        if args.cwd is not None or args.open or args.wait:
+            raise DesktopTaskError("invalid_options", "Desktop relay requires a saved project and excludes --cwd, --open and --wait.")
+        if attach:
+            _new_task_options(args)
+        elif args.attach_thread is not None or args.request_id is not None or args.created_after is not None:
+            raise DesktopTaskError("invalid_options", "Relay does not accept attach proof options with --via.")
+        if (args.resume_relay or attach) and settings:
+            raise DesktopTaskError("invalid_options", "Relay recovery uses the originally reserved create options.")
+        _relay_create_options(settings)
+    try:
+        timeout = float(args.timeout) if args.timeout is not None else 180.0
+    except ValueError as exc:
+        raise DesktopTaskError("invalid_options", "--timeout must be a finite positive duration.") from exc
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise DesktopTaskError("invalid_options", "--timeout must be a finite positive duration.")
+    return timeout, settings
+
+
+def _pending_relay(root: Path, project: str) -> Optional[dict[str, Any]]:
+    if _check_path_type(project_dir(root, project) / "state.json", directory=False):
+        return _read_state_unlocked(root, project).get("desktop_relay")
+    return None
+
+
+def _relay_thread_row(home: Path, state: dict[str, Any]) -> tuple[int, str]:
+    thread = state.get("thread_id")
+    if not _is_uuid(thread) or _canonical_desktop_path(state.get("codex_home")) != str(home):
+        raise DesktopTaskError("binding_mismatch", "Relay requires an exact local Desktop UUID binding.")
+    with open_ro_sqlite_snapshot(home / "state_5.sqlite") as connection:
+        columns = _table_columns(connection, "threads")
+        required = {"id", "archived", "source", "originator", "cwd", "rollout_path", "attached_thread_parent_id"}
+        if not required <= columns:
+            raise DesktopTaskError("schema_unavailable", "The state schema cannot verify the bound Desktop chat.")
+        rows = connection.execute(
+            "SELECT archived, cwd, rollout_path FROM threads WHERE id COLLATE BINARY = ? "
+            "AND typeof(archived) = 'integer' AND archived IN (0, 1) AND source COLLATE BINARY = 'vscode' "
+            "AND originator COLLATE BINARY = 'Codex Desktop' AND attached_thread_parent_id IS NULL", (thread,),
+        ).fetchall()
+    if len(rows) != 1 or not _absolute_text_path(rows[0][1]) or not _absolute_text_path(rows[0][2]):
+        raise DesktopTaskError("binding_mismatch", "The bound UUID does not identify one local Desktop chat.")
+    archived, cwd, rollout = rows[0]
+    if _canonical_desktop_path(cwd) != _canonical_desktop_path(state.get("repo_path")):
+        raise DesktopTaskError("binding_mismatch", "The bound Desktop chat moved to another workspace.")
+    if archived == 0 and _canonical_desktop_path(rollout) != _canonical_desktop_path(state.get("rollout_path")):
+        raise DesktopTaskError("binding_mismatch", "The bound Desktop rollout no longer matches the binding.")
+    return archived, rollout
+
+
+def _require_empty_relay_queue(home: Path, thread: str) -> None:
+    queue_path = home / "queue_1.sqlite"
+    if not _check_path_type(queue_path, directory=False):
+        raise DesktopTaskError("queue_unavailable", "A readable Desktop queue is required for relay.")
+    readable, items = get_queued_items_for_thread(home, thread)
+    if not readable or not _check_path_type(queue_path, directory=False):
+        raise DesktopTaskError("queue_unavailable", "The Desktop queue could not be verified.")
+    if items:
+        raise DesktopTaskError("queue_busy", "The Desktop chat already has queued work.")
+
+
+def _relay_archive_readback(root: Path, home: Path, state: dict[str, Any], victim: str) -> int:
+    _assert_unique_thread_binding(root, state["project"], str(home), victim)
+    archived, _ = _relay_thread_row(home, state)
+    if writer_lock_state(home, victim) != "idle":
+        raise DesktopTaskError("target_busy", "The archive target must have an idle writer.")
+    _require_empty_relay_queue(home, victim)
+    return archived
+
+
+def _relay_target_state(root: Path, project: str) -> dict[str, Any]:
+    pdir = project_dir(root, project)
+    if _check_path_type(pdir / "state.json", directory=False):
+        return _read_state_unlocked(root, project)
+    if any(os.path.lexists(pdir / name) for name in ("rounds", "archive")):
+        raise DesktopTaskError("binding_conflict", "The target has round history without a valid bridge state.")
+    return _empty_binding(project)
+
+
+def _relay_dispatch_args(root: Path, claim: dict[str, Any], task: str, timeout: float) -> argparse.Namespace:
+    return argparse.Namespace(
+        bridges_dir=root, project=claim["launcher_project"], round_id=claim["launcher_round_id"],
+        codex_home=claim["codex_home"], task_text=task, task_file=None, report_file=None,
+        mode="custom", batch_id=None, profile=None, raw_message=None, allow_repo_mismatch=False,
+        rework=False, allow_resume=False, no_wait=False, timeout=timeout, start_timeout=120.0,
+        correlation_grace=30.0, json=True,
+    )
+
+
+def _relay_release_claim(root: Path, state: dict[str, Any], *, deadline: Optional[float] = None) -> Path:
+    state.pop("desktop_relay", None)
+    before_publish = None if deadline is None else lambda: _relay_wait_budget(deadline, 0.0)
+    return _write_state_unlocked(root, state["project"], state, before_publish)
+
+
+def _relay_target_state_digest(state: dict[str, Any]) -> str:
+    predecessor = {key: value for key, value in state.items() if key != "desktop_relay"}
+    encoded = json.dumps(predecessor, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _reserve_desktop_relay(
+    root: Path, home: Path, project: str, launcher: str, target: Optional[DesktopTarget], settings: dict[str, Any],
+    deadline: float, receipt: dict[str, Any],
+) -> Optional[tuple[argparse.Namespace, DispatchPlan, dict[str, Any], str]]:
+    pdir, launcher_dir = project_dir(root, project), project_dir(root, launcher)
+    _relay_wait_budget(deadline, 0.0)
+    with _relay_locks(root, project, launcher):
+        _assert_no_relay_activity(root, project)
+        _assert_no_relay_activity(root, launcher)
+        target_state = _relay_target_state(root, project)
+        launcher_state = _read_state_unlocked(root, launcher)
+        _require_binding(launcher_state)
+        _assert_unique_thread_binding(root, launcher, str(home), launcher_state.get("thread_id"))
+        launcher_archived, rollout = _relay_thread_row(home, launcher_state)
+        for directory, state in ((pdir, target_state), (launcher_dir, launcher_state)):
+            _validate_round_snapshot(directory, state, settled=True)
+
+        direct_archive = False
+        if target is None:
+            _require_binding(target_state)
+            victim = target_state["thread_id"]
+            if _is_uuid(victim) and victim.lower() == launcher_state["thread_id"].lower():
+                raise DesktopTaskError("self_archive", "The launcher cannot archive its own Desktop chat.")
+            direct_archive = _relay_archive_readback(root, home, target_state, victim) == 1
+            action, parameters = "archive", {"thread_id": victim}
+        else:
+            _assert_external_root(root, repo=target.root, codex_home=str(home))
+            if target_state["bound"]:
+                raise DesktopTaskError("binding_conflict", "The target project already has a Desktop chat binding.")
+            with open_ro_sqlite_snapshot(home / "state_5.sqlite") as connection:
+                _relay_target_owner(connection, target)
+                _relay_candidate_projection(connection, settings)
+            action, parameters = "create", {"root": target.root, "project_id": target.project_id, **settings}
+
+        if not direct_archive:
+            if launcher_archived or writer_lock_state(home, launcher_state["thread_id"]) != "active":
+                raise DesktopTaskError("launcher_unavailable", "The launcher must be a live, unarchived Desktop chat.")
+            if _rollout_in_sessions(home, rollout) is None:
+                raise DesktopTaskError("launcher_unavailable", "The launcher lacks a safe Desktop rollout.")
+            _require_empty_relay_queue(home, launcher_state["thread_id"])
+        round_id = _allocate_free_round_id_unlocked(launcher_dir, launcher_state)
+        rdir = _active_round_path(launcher_dir, round_id, launcher_state)
+        claim = {
+            "action": action, "request_id": secrets.token_hex(16), "requested_at_ms": _epoch_ms(),
+            "project": project, "launcher_project": launcher, "launcher_thread_id": launcher_state["thread_id"],
+            "launcher_round_id": round_id, "codex_home": str(home), "target": parameters,
+        }
+        _validate_relay_claim(claim, project)
+        profile = _profile_pin(DEFAULT_PROFILE, b"")
+        metadata = {"project": launcher, "round_id": round_id, "mode": "custom", "batch_id": None,
+                    "repo_path": launcher_state.get("repo_path"), "thread_id": launcher_state["thread_id"],
+                    "task_path": str(rdir / "task.md"), "report_path": str(rdir / "report.md"),
+                    "dispatch_pinned": True, "profile": profile, "desktop_relay": claim,
+                    "desktop_relay_target_state_sha256": _relay_target_state_digest(target_state)}
+        if direct_archive:
+            metadata["desktop_relay_direct_archive"] = True
+        else:
+            task = _desktop_relay_task(claim, rdir / "report.md")
+            dispatch_args = _relay_dispatch_args(root, claim, task, _relay_wait_budget(deadline, 0.0))
+            plan = _plan_dispatch(dispatch_args, launcher_dir, launcher_state, rdir, metadata, profile)
+            if plan.rollout_path != _rollout_in_sessions(home, rollout):
+                raise DesktopTaskError("launcher_unavailable", "The launcher rollout changed before reservation.")
+        _relay_wait_budget(deadline, 0.0)
+        receipt["claim"] = claim
+        _write_json_atomic(rdir / "round_meta.json", metadata)
+        target_state["desktop_relay"] = claim
+        _write_state_unlocked(root, project, target_state)
+        if direct_archive:
+            _complete_direct_archive(root, home, target_state, claim, deadline, receipt)
+            return None
+        dispatch, binary = _reserve_dispatch(dispatch_args, plan, launcher_state, metadata, deadline=deadline)
+        return dispatch_args, plan, dispatch, binary
+
+
+def _relay_round_receipts(
+    root: Path, launcher_state: dict[str, Any], claim: dict[str, Any],
+) -> tuple[Path, Optional[dict[str, Any]], Optional[dict[str, Any]], bool, Optional[str]]:
+    launcher, rid = claim["launcher_project"], claim["launcher_round_id"]
+    pdir = project_dir(root, launcher)
+    active_path = _round_parent(pdir, "rounds") / rid
+    archived_path = _round_parent(pdir, "archive") / rid
+    for path in (active_path, archived_path):
+        _reject_identifier_alias(path.parent, rid)
+    paths = [path for path in (active_path, archived_path) if _check_path_type(path, directory=True)]
+    if len(paths) != 1:
+        raise DesktopTaskError("relay_round_missing", "The reserved launcher round does not have one exact location.")
+    rdir = paths[0]
+    meta, dispatch, result = _read_round_sidecars(rdir, launcher)
+    if (launcher_state.get("thread_id") != claim["launcher_thread_id"]
+            or _canonical_desktop_path(launcher_state.get("codex_home")) != claim["codex_home"]
+            or not meta or meta.get("desktop_relay") != claim or meta.get("dispatch_pinned") is not True
+            or meta.get("profile") != _profile_pin(DEFAULT_PROFILE, b"") or meta.get("batch_id") is not None):
+        raise DesktopTaskError("relay_owner_mismatch", "The reserved launcher identity or metadata has changed.")
+    _assert_round_scope(rdir, launcher_state, meta, dispatch, result, {"codex_home": claim["codex_home"]})
+    for record in (meta, dispatch, result):
+        if record is None:
+            continue
+        if (record.get("project") != launcher or record.get("round_id") != rid or record.get("mode") != "custom"
+                or record.get("thread_id") != claim["launcher_thread_id"]
+                or record.get("report_path") not in (str(active_path / "report.md"), str(rdir / "report.md"))
+                or record.get("task_path") not in (str(active_path / "task.md"), str(rdir / "task.md"))):
+            raise DesktopTaskError("relay_owner_mismatch", "Relay receipts do not match the exact reserved round.")
+    indexed = launcher_state["in_flight_rounds"].get(rid)
+    direct_archive = "desktop_relay_direct_archive" in meta
+    if direct_archive and (meta["desktop_relay_direct_archive"] is not True or claim["action"] != "archive"
+                           or any(record is not None for record in (dispatch, result, indexed))):
+        raise DesktopTaskError("relay_owner_mismatch", "Direct archive metadata cannot own a dispatch.")
+    if (dispatch is None and (result is not None or indexed is not None)
+            or dispatch is not None and (
+                _receipt_owner(dispatch, rid) is None or dispatch.get("codex_home") != claim["codex_home"]
+                or indexed is not None and _receipt_owner(indexed, rid) != _receipt_owner(dispatch, rid)
+            )):
+        raise DesktopTaskError("relay_owner_mismatch", "Relay dispatch sidecars do not match the reservation.")
+    predecessor_digest = meta.get("desktop_relay_target_state_sha256")
+    return rdir, dispatch, result, direct_archive, predecessor_digest if isinstance(predecessor_digest, str) else None
+
+
+def _relay_report_matches(
+    rdir: Path, dispatch: dict[str, Any], result: Optional[dict[str, Any]],
+    claim: dict[str, Any], projection: dict[str, Any],
+) -> bool:
+    if (not _relay_terminal_owned(rdir, dispatch, result) or result.get("status") != "task_complete"
+            or result.get("delivery_status") != "verified" or result.get("initial_delivery_status") != "verified"
+            or result.get("report_updated") is not True or result.get("reverified_at") is not None):
+        return False
+    try:
+        report, digest, _ = _read_relay_report(rdir / "report.md", claim)
+    except (OSError, ValueError, RecursionError):
+        return False
+    return report == projection and digest == result.get("report_digest")
+
+
+def _require_dispatched_archive_proof(
+    home: Path, rdir: Path, dispatch: dict[str, Any], result: Optional[dict[str, Any]], claim: dict[str, Any],
+) -> None:
+    projection = _prove_relay_launch(home, dispatch, claim)
+    if (not projection or projection["status"] != "archived"
+            or projection["thread_id"] != claim["target"]["thread_id"]):
+        raise DesktopTaskError("native_result_unproven", "The reserved launcher turn did not prove the exact native archive.")
+    if not _relay_report_matches(rdir, dispatch, result, claim, projection):
+        raise DesktopTaskError("relay_report_unverified", "The original launcher report did not verify the native archive.")
+
+
+def _relay_terminal_owned(rdir: Path, dispatch: dict[str, Any], result: Optional[dict[str, Any]]) -> bool:
+    return (result is not None and _settlement_issue(rdir, dispatch, result, require_sequence=True) is None
+            and isinstance(result.get("turn_id"), str) and bool(result["turn_id"])
+            and result["turn_id"] == dispatch.get("target_turn_id"))
+
+
+def _relay_not_dispatched(
+    rdir: Path, launcher_state: dict[str, Any], dispatch: Optional[dict[str, Any]], result: Optional[dict[str, Any]],
+) -> bool:
+    return (result is None and rdir.name not in launcher_state["in_flight_rounds"] and (
+        dispatch is None or (dispatch.get("phase") == "rejected" and dispatch.get("queued_message_id") is None
+                             and dispatch.get("target_turn_id") is None)
+    ))
+
+
+def _relay_catalog_refusal_reason(
+    rdir: Path, dispatch: dict[str, Any], result: Optional[dict[str, Any]], claim: dict[str, Any],
+    projection: Optional[dict[str, Any]], scan: DesktopCandidates,
+) -> Optional[str]:
+    if (claim["action"] == "create" and projection and projection["status"] == "not_invoked"
+            and projection.get("reason") in ("catalog_mismatch", "catalog_unavailable")
+            and not scan.proven and not scan.pending and _relay_report_matches(rdir, dispatch, result, claim, projection)):
+        return projection["reason"]
+    return None
+
+
+def _relay_record_refusal(receipt: dict[str, Any], reason: str) -> None:
+    detail = ("The reserved launcher round was never queued. Start a new request explicitly." if reason == "not_dispatched"
+              else "The launcher catalog check declined the request before native creation.")
+    receipt.update(status="rejected", reason=reason, detail=detail)
+
+
+def _discard_unstarted_relay(root: Path, claim: dict[str, Any]) -> bool:
+    project, launcher, rid = claim["project"], claim["launcher_project"], claim["launcher_round_id"]
+    with _relay_locks(root, project, launcher):
+        state = _relay_target_state(root, project)
+        launcher_state = _read_state_unlocked(root, launcher)
+        pending = state.get("desktop_relay")
+        if pending is not None and pending != claim:
+            return False
+        pdir = project_dir(root, launcher)
+        if pending is None and rid not in launcher_state["in_flight_rounds"] and not any(
+            os.path.lexists(_round_parent(pdir, tree) / rid) for tree in ("rounds", "archive")
+        ):
+            return True
+        _, dispatch, _, direct_archive, _ = _relay_round_receipts(root, launcher_state, claim)
+        if direct_archive:
+            # A retained claim or a visible unbound state can both require direct archive recovery.
+            return pending is None and state["bound"]
+        if dispatch is not None:
+            return False
+        if pending is not None:
+            _relay_release_claim(root, state)
+        return True
+
+
+def _relay_resume_dispatch(
+    root: Path, home: Path, claim: dict[str, Any], deadline: float,
+) -> Optional[int]:
+    launcher, rid = claim["launcher_project"], claim["launcher_round_id"]
+    with _relay_locks(root, claim["project"], launcher):
+        launcher_state = _read_state_unlocked(root, launcher)
+        if _pending_relay(root, claim["project"]) != claim:
+            return None
+        rdir, dispatch, _, _, _ = _relay_round_receipts(root, launcher_state, claim)
+        if (rdir.parent.name != "rounds" or not dispatch or dispatch.get("phase") not in (
+            "intent", "unknown", "queued", "queued_after_nonzero_exit",
+        )):
+            return None
+    watch_args = argparse.Namespace(bridges_dir=root, project=launcher, resume_inflight=True, round_id=rid,
+                                    reverify_report=False, from_offset=None, report_file=None, codex_home=str(home),
+                                    timeout=_relay_wait_budget(deadline, 0.0), start_timeout=120.0,
+                                    correlation_grace=30.0, json=True)
+    return cmd_watch(watch_args, deadline=deadline)
+
+
+def _wait_for_relay_child(
+    root: Path, home: Path, claim: dict[str, Any], target: DesktopTarget, deadline: float,
+    receipt: dict[str, Any],
+) -> None:
+    with _relay_locks(root, claim["project"], claim["launcher_project"]):
+        launcher_state = _read_state_unlocked(root, claim["launcher_project"])
+        if _pending_relay(root, claim["project"]) != claim:
+            return
+        rdir, dispatch, result, _, _ = _relay_round_receipts(root, launcher_state, claim)
+        if not dispatch or dispatch.get("phase") != "finalized":
+            return
+        projection = _prove_relay_launch(home, dispatch, claim)
+        if not projection or projection["status"] != "created":
+            return
+        receipt["thread_id"] = projection["thread_id"]
+        if not _relay_report_matches(rdir, dispatch, result, claim, projection):
+            return
+
+    watcher: Optional[KqueueWatcher] = None
+    watched: dict[Path, tuple[int, int, int]] = {}
+    invalidated: set[int] = set()
+    try:
+        while True:
+            _relay_wait_budget(deadline, 0.0)
+            busy = False
+            rollouts: set[Path] = set()
+            try:
+                scan = _scan_relay_candidates(home, target, claim)
+                rollouts = scan.rollouts
+                receipt["observed_candidates"] = [child["id"] for child in scan.proven]
+                if _desktop_candidate(scan) is not None:
+                    return
+            except SQLiteSnapshotError as exc:
+                if exc.code != "snapshot_busy":
+                    raise
+                busy = True
+            if watcher is None:
+                watcher = KqueueWatcher()
+            changed = _refresh_desktop_watches(watcher, watched, _desktop_watch_paths(home, rollouts), invalidated, home)
+            invalidated.clear()
+            if changed:
+                continue  # A file may already have changed before its descriptor was registered.
+            wait = min(_relay_wait_budget(deadline, 0.0), _until_date_boundary())
+            if busy:
+                wait = min(wait, 0.05)
+            try:
+                invalidated = {event.fd for event in watcher.wait(wait) if event.invalidated}
+            except InterruptedError:
+                continue
+    finally:
+        if watcher is not None:
+            watcher.close()
+        for fd, _, _ in watched.values():
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _complete_direct_archive(
+    root: Path, home: Path, state: dict[str, Any], claim: dict[str, Any], deadline: float, receipt: dict[str, Any],
+) -> None:
+    victim = claim["target"]["thread_id"]
+    if state.get("thread_id") != victim:
+        raise DesktopTaskError("binding_mismatch", "The direct archive target binding changed.")
+    _validate_round_snapshot(project_dir(root, claim["project"]), state, settled=True)
+    if _relay_archive_readback(root, home, state, victim) != 1:
+        raise DesktopTaskError("archive_unconfirmed", "Desktop has not confirmed archived=1 for the exact victim.")
+    state.update(_UNBOUND_FIELDS)
+    saved = _relay_release_claim(root, state, deadline=deadline)
+    receipt.update(status="archived", thread_id=victim, state_file=str(saved))
+
+
+def _finish_desktop_relay(
+    root: Path, home: Path, claim: dict[str, Any], target: Optional[DesktopTarget], deadline: float,
+    receipt: dict[str, Any], *, attach_thread: Optional[str] = None,
+) -> None:
+    project, launcher = claim["project"], claim["launcher_project"]
+    with _relay_locks(root, project, launcher):
+        target_state = _relay_target_state(root, project)
+        if target_state.get("desktop_relay") != claim:
+            raise DesktopTaskError("relay_changed", "The original relay claim is no longer current.")
+        launcher_state = _read_state_unlocked(root, launcher)
+        _assert_no_relay_activity(root, project, allow=claim)
+        _assert_no_relay_activity(root, launcher, allow=claim)
+        _assert_unique_thread_binding(root, launcher, str(home), claim["launcher_thread_id"])
+        rdir, dispatch, result, direct_archive, _ = _relay_round_receipts(root, launcher_state, claim)
+        if direct_archive:
+            _complete_direct_archive(root, home, target_state, claim, deadline, receipt)
+            return
+        if _relay_not_dispatched(rdir, launcher_state, dispatch, result):
+            _relay_release_claim(root, target_state)
+            _relay_record_refusal(receipt, "not_dispatched")
+            return
+        _relay_wait_budget(deadline, 0.0)
+        if dispatch is None or dispatch.get("phase") != "finalized":
+            raise DesktopTaskError("launcher_pending", "The original launcher round has no finalized outcome.")
+        _validate_round_snapshot(project_dir(root, project), target_state, settled=True)
+
+        if target is None:
+            victim = claim["target"]["thread_id"]
+            if target_state.get("thread_id") != victim:
+                raise DesktopTaskError("binding_mismatch", "The archive target binding changed.")
+            if _relay_archive_readback(root, home, target_state, victim) != 1:
+                raise DesktopTaskError("archive_unconfirmed", "Desktop has not confirmed archived=1 for the exact victim.")
+            receipt["thread_id"] = victim
+            _require_dispatched_archive_proof(home, rdir, dispatch, result, claim)
+            target_state.update(_UNBOUND_FIELDS)
+            saved = _relay_release_claim(root, target_state, deadline=deadline)
+            receipt.update(status="archived", state_file=str(saved))
+            return
+
+        if target_state["bound"]:
+            raise DesktopTaskError("binding_mismatch", "The creation target acquired a different binding.")
+        scan = _scan_relay_candidates(home, target, claim)
+        receipt["observed_candidates"] = [thread["id"] for thread in scan.proven]
+        child = _desktop_candidate(scan)
+        projection = _prove_relay_launch(home, dispatch, claim)
+        refusal = _relay_catalog_refusal_reason(rdir, dispatch, result, claim, projection, scan)
+        if refusal is not None:
+            _relay_release_claim(root, target_state, deadline=deadline)
+            _relay_record_refusal(receipt, refusal)
+            return
+        if (not projection or projection["status"] != "created"
+                or (attach_thread is not None and projection["thread_id"] != attach_thread)):
+            raise DesktopTaskError("native_result_unproven", "The reserved launcher turn did not prove the expected native operation.")
+        thread_id = projection["thread_id"]
+        receipt["thread_id"] = thread_id
+        if attach_thread is None and not _relay_report_matches(rdir, dispatch, result, claim, projection):
+            raise DesktopTaskError("relay_report_unverified", "The original launcher report did not verify the native result.")
+        if child is None or child["id"] != thread_id:
+            raise DesktopTaskError("child_unproven", "No unique native child proves the original relay request.")
+        _verify_relay_settings(child, claim)
+        saved, _ = _save_binding(root, project, home, target.root, child, target_state, deadline=deadline)
+        if "title" in claim["target"]:
+            receipt.update(requested_title=claim["target"]["title"], effective_title=child["name"])
+        receipt.update(status="bound", state_file=str(saved))
+
+
+def _relay_recovery_commands(root: Path, claim: dict[str, Any], child: Optional[str]) -> dict[str, str]:
+    base = [sys.executable, "-B", str(SOURCE_FILE), "--bridges-dir", str(root), "--codex-home", claim["codex_home"]]
+    project = ["--project", claim["project"]]
+    via = ["--via", claim["launcher_project"], "--resume-relay", "--json"]
+    if claim["action"] == "archive":
+        return {"resume_relay": shlex.join([*base, "archive", *project, *via])}
+    target = claim["target"]
+    selector = ["--codex-project-id", target["project_id"], "--root", target["root"]]
+    new_task = [*base, "new-task", *selector, *project]
+    commands = {"resume_relay": shlex.join([*new_task, *via])}
+    if _is_uuid(child):
+        commands["attach_thread"] = shlex.join([
+            *new_task, "--attach-thread", child, "--request-id", claim["request_id"],
+            "--created-after", str(claim["requested_at_ms"]), "--json",
+        ])
+    return commands
+
+
+def _confirm_relay_state_directory(state_path: Path, deadline: float) -> None:
+    _relay_wait_budget(deadline, 0.0)
+    with _confirm_directory_durability(state_path):
+        _sync_directory_chain(state_path.parent)
+
+
+def _recover_published_relay(
+    root: Path, home: Path, project: str, launcher: str, action: str, target: Optional[DesktopTarget],
+    deadline: float, receipt: dict[str, Any],
+) -> None:
+    """Read back a visible atomic publish even when the caller lost its success reply."""
+    with _relay_locks(root, project, launcher):
+        target_state = _relay_target_state(root, project)
+        launcher_state = _read_state_unlocked(root, launcher)
+        _assert_no_relay_activity(root, project)
+        _assert_no_relay_activity(root, launcher)
+        _assert_unique_thread_binding(root, launcher, str(home), launcher_state.get("thread_id"))
+        launcher_dir = project_dir(root, launcher)
+        candidates = []
+        for tree in ("rounds", "archive"):
+            for rdir in _round_tree(launcher_dir, tree):
+                meta = _read_runtime_json(rdir / "round_meta.json") or {}
+                claim = meta.get("desktop_relay")
+                if isinstance(claim, dict) and claim.get("project") == project:
+                    _validate_relay_claim(claim, project)
+                    candidates.append(claim)
+        if not candidates:
+            raise DesktopTaskError("no_relay_claim", "No reserved relay exists for this project.")
+        claim = max(candidates, key=lambda entry: int(ROUND_NUM_RE.fullmatch(entry["launcher_round_id"])[1]))
+        if (claim["action"] != action or claim["codex_home"] != str(home)
+                or claim["launcher_project"] != launcher or target is not None and (
+                    target.root != claim["target"]["root"] or target.project_id != claim["target"]["project_id"]
+                )):
+            raise DesktopTaskError("relay_request_mismatch", "Recovery must match the last reserved relay.")
+        rdir, dispatch, result, direct_archive, predecessor_digest = _relay_round_receipts(root, launcher_state, claim)
+        state_path = project_dir(root, project) / "state.json"
+        refusal = None
+        if not direct_archive:
+            if _relay_not_dispatched(rdir, launcher_state, dispatch, result):
+                refusal = "not_dispatched"
+            elif not dispatch or dispatch.get("phase") != "finalized":
+                raise DesktopTaskError("no_relay_claim", "The last reserved relay has no published result.")
+            elif target is not None:
+                scan = _scan_relay_candidates(home, target, claim)
+                projection = _prove_relay_launch(home, dispatch, claim)
+                refusal = _relay_catalog_refusal_reason(rdir, dispatch, result, claim, projection, scan)
+        if refusal is not None:
+            if (not _check_path_type(state_path, directory=False)
+                    or predecessor_digest != _relay_target_state_digest(target_state)):
+                raise DesktopTaskError("binding_mismatch", "The current target state does not match the reserved relay predecessor.")
+            _validate_round_snapshot(state_path.parent, target_state, settled=True)
+            if target is None:
+                victim = claim["target"]["thread_id"]
+                if target_state.get("thread_id") != victim or _relay_archive_readback(root, home, target_state, victim) != 0:
+                    raise DesktopTaskError("binding_mismatch", "The refused archive target is not the same bound, unarchived chat.")
+            elif any(target_state.get(key) != value for key, value in _UNBOUND_FIELDS.items()):
+                raise DesktopTaskError("binding_mismatch", "The refused creation target is no longer unbound.")
+            receipt["claim"] = claim
+            _confirm_relay_state_directory(state_path, deadline)
+            _relay_record_refusal(receipt, refusal)
+            return
+        if target is None:
+            if (not _check_path_type(state_path, directory=False)
+                    or any(target_state.get(key) != value for key, value in _UNBOUND_FIELDS.items())):
+                raise DesktopTaskError("binding_mismatch", "The archive target is not already unbound.")
+            thread_id = claim["target"]["thread_id"]
+            receipt.update(claim=claim, thread_id=thread_id)
+            _validate_round_snapshot(state_path.parent, target_state, settled=True)
+            restored = {**target_state, "thread_id": thread_id}
+            if _relay_archive_readback(root, home, restored, thread_id) != 1:
+                raise DesktopTaskError("archive_unconfirmed", "Desktop has not confirmed archived=1 for the exact victim.")
+            if not direct_archive:
+                _require_dispatched_archive_proof(home, rdir, dispatch, result, claim)
+        else:
+            thread_id = target_state.get("thread_id")
+            child = _desktop_candidate(scan)
+            if (not child or not projection or projection["status"] != "created" or child["id"] != thread_id
+                    or projection["thread_id"] != thread_id
+                    or _canonical_desktop_path(target_state.get("repo_path")) != target.root
+                    or _canonical_desktop_path(target_state.get("codex_home")) != str(home)
+                    or child["rollout_path"] != target_state.get("rollout_path")):
+                raise DesktopTaskError("binding_mismatch", "The published binding does not prove the last relay.")
+            _verify_relay_settings(child, claim)
+            _assert_unique_thread_binding(root, project, str(home), thread_id)
+        receipt.update(claim=claim, thread_id=thread_id)
+        _confirm_relay_state_directory(state_path, deadline)
+        receipt.update(status="archived" if target is None else "bound", state_file=str(state_path))
+
+
+def _cmd_desktop_relay(args: argparse.Namespace, action: str, *, attach: bool = False) -> int:
+    receipt: dict[str, Any] = {"status": "rejected", "project": args.project}
+    root = None
+    lock_scope = None
+    try:
+        timeout, options = _relay_options(args, action, attach)
+        deadline = time.monotonic() + timeout
+        lock_scope = _RELAY_LOCK_DEADLINE.set(deadline)
+        home = _relay_home(args)
+        root = _resolve_runtime_root(args.bridges_dir, args.codex_home, migration=False)
+        _validate_identifier(args.project, "project name")
+        target = _resolve_desktop_target(args, home) if action == "create" else None
+        if target is not None:
+            receipt["target"] = target.json_target()
+        if attach or args.resume_relay:
+            claim = _pending_relay(root, args.project)
+            if claim is None:
+                if attach:
+                    raise DesktopTaskError("no_relay_claim", "No reserved relay exists for this project.")
+                _recover_published_relay(root, home, args.project, args.via, action, target, deadline, receipt)
+            else:
+                if (claim["action"] != action or claim["codex_home"] != str(home)
+                        or not attach and args.via != claim["launcher_project"] or target is not None and (
+                            target.project_id != claim["target"]["project_id"] or target.root != claim["target"]["root"]
+                        ) or attach and (args.request_id != claim["request_id"]
+                                         or int(args.created_after) != claim["requested_at_ms"])):
+                    raise DesktopTaskError("relay_request_mismatch", "Recovery must match the originally reserved relay.")
+                receipt["claim"] = claim
+                if args.resume_relay:
+                    _relay_resume_dispatch(root, home, claim, deadline)
+                if target is not None and not attach:
+                    _wait_for_relay_child(root, home, claim, target, deadline, receipt)
+                _finish_desktop_relay(root, home, claim, target, deadline, receipt,
+                                      attach_thread=args.attach_thread if attach else None)
+        else:
+            _validate_identifier(args.via, "launcher project")
+            reservation = _reserve_desktop_relay(root, home, args.project, args.via, target, options, deadline, receipt)
+            if reservation is not None:
+                dispatch_args, plan, dispatch, binary = reservation
+                claim = receipt["claim"]
+                try:
+                    _run_dispatch(dispatch_args, plan, dispatch, binary, deadline=deadline, relay=claim)
+                except RuntimeError:
+                    # A persisted strong transport rejection can release the claim. Other phases remain fenced.
+                    pass
+                if target is not None:
+                    _wait_for_relay_child(root, home, claim, target, deadline, receipt)
+                _finish_desktop_relay(root, home, claim, target, deadline, receipt)
+    except (DesktopTaskError, SQLiteSnapshotError, sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
+        claim = receipt.get("claim")
+        reason = getattr(exc, "reason", getattr(exc, "code", "unsafe_or_unavailable"))
+        if claim is not None and root is not None and not (attach or args.resume_relay):
+            # A reservation failure before any dispatch intent may safely close the exact claim.
+            with contextlib.suppress(OSError, ValueError, RuntimeError):
+                if _discard_unstarted_relay(root, claim):
+                    receipt.pop("claim", None)
+                    claim = None
+        status = "timeout" if reason == "timeout" else "recovery_required" if claim is not None else "rejected"
+        receipt.update(status=status, reason=reason, detail=str(exc), **getattr(exc, "fields", {}))
+    finally:
+        if lock_scope is not None:
+            _RELAY_LOCK_DEADLINE.reset(lock_scope)
+    claim = receipt.pop("claim", None)
+    if claim is not None:
+        receipt.update(request_id=claim["request_id"], requested_at_ms=claim["requested_at_ms"],
+                       launcher_round_id=claim["launcher_round_id"])
+        if receipt["status"] in ("timeout", "recovery_required"):
+            receipt["recovery"] = _relay_recovery_commands(root, claim, receipt.get("thread_id"))
+    if args.json:
+        print(json.dumps(receipt, ensure_ascii=False, indent=2))
+    else:
+        print(receipt.get("detail", f"Desktop relay {receipt['status']}."))
+        for command in receipt.get("recovery", {}).values():
+            print(command)
+    return {"bound": 0, "archived": 0, "rejected": 1, "timeout": 3, "recovery_required": 6}[receipt["status"]]
+
+
+def cmd_archive(args: argparse.Namespace) -> int:
+    return _cmd_desktop_relay(args, "archive")
+
+
+def cmd_new_task(args: argparse.Namespace) -> int:
+    if args.via is not None:
+        return _cmd_desktop_relay(args, "create")
+    response: dict[str, Any] = {"prompt": None, "url": None, "request_id": None, "requested_at_ms": None,
+                                "target": None, "recovery": None}
+    code = 0
+    target = None
+    try:
+        if args.resume_relay or any(getattr(args, key) is not None for key in ("model", "thinking", "title")):
+            raise DesktopTaskError("invalid_options", "Relay options require --via.")
+        codex_home = _resolve_effective_codex_home(args.codex_home)
+        root = _resolve_runtime_root(args.bridges_dir, args.codex_home, migration=False)
+        _validate_identifier(args.project, "project name")
+        if args.attach_thread is not None and _pending_relay(root, args.project) is not None:
+            return _cmd_desktop_relay(args, "create", attach=True)
+        target = _resolve_desktop_target(args, codex_home)
+        _assert_no_relay_activity(root, args.project)
+        request_id, requested_at, timeout = _new_task_options(args)
+        response.update(request_id=request_id, requested_at_ms=requested_at)
+        marker = f"[CODEX-BRIDGE-NEW:{request_id}]"
+        prompt = marker + "\nPlease confirm that this new Desktop chat is open for Codex Desktop Bridge."
+        url = "codex://threads/new?" + urlencode({"path": target.root, "prompt": prompt}, quote_via=quote)
+        response.update(prompt=prompt, url=url, target=target.json_target(), warnings=list(target.warnings),
+                        recovery=_new_task_recovery(root, args.project, codex_home, target, request_id, requested_at))
+        _preflight_binding(root, args.project, codex_home, target, args.attach_thread)
+        if args.attach_thread is not None:
+            def rescan() -> DesktopCandidates:
+                return _scan_desktop_candidates(codex_home, target, marker, set(), args.attach_thread, requested_at)
+
+            thread = _desktop_candidate(rescan())
+            if thread is None:
+                raise DesktopTaskError("insufficient_evidence", "The supplied UUID did not prove this new Desktop request.")
+            saved = _commit_new_desktop_binding(root, args.project, codex_home, target, thread["id"], rescan)
+            if saved is None:
+                raise DesktopTaskError("insufficient_evidence", "The Desktop chat could not be confirmed again under the binding lock.")
+            response.update(status="bound", thread_id=thread["id"], state_file=str(saved))
+        else:
+            bundle = _verified_desktop_launcher(codex_home) if args.open else None
+
+            def launch() -> None:
+                _assert_no_relay_activity(root, args.project)
+                if args.wait:
+                    print(f"Open or confirm this new Desktop chat: {url}", file=sys.stderr, flush=True)
+                if bundle is not None:
+                    _launch_desktop(bundle, url)
+
+            if args.wait:
+                thread_id, saved = _wait_for_new_desktop_thread(args, root, codex_home, target, marker, timeout, launch)
+                response.update(status="bound", thread_id=thread_id, state_file=str(saved))
+            else:
+                launch()
+                response.update(status="awaiting_user")
+    except DesktopTaskError as exc:
+        code = 3 if exc.reason == "timeout" else 1
+        response.update(status="needs_manual_bind", reason=exc.reason, detail=str(exc), **exc.fields)
+        if exc.reason in ("relay_pending", "binding_busy"):
+            response.update(status="rejected", prompt=None, url=None, request_id=None, requested_at_ms=None,
+                            target=None, recovery=None, warnings=[])
+            if isinstance(exc, _RelayPendingError):
+                claim = exc.claim
+                coordinates = claim["target"]
+                if (claim["project"] == args.project and claim["codex_home"] == str(codex_home)
+                        and (claim["action"] == "archive" or target is not None and (
+                            target.root == coordinates["root"] and target.project_id == coordinates["project_id"]
+                        ))):
+                    response.update(request_id=claim["request_id"], requested_at_ms=claim["requested_at_ms"],
+                                    launcher_round_id=claim["launcher_round_id"],
+                                    recovery=_relay_recovery_commands(root, claim, None))
+                    if claim["action"] == "create":
+                        response["target"] = target.json_target()
+    except SQLiteSnapshotError as exc:
+        code = 1
+        response.update(status="needs_manual_bind", reason=exc.code, detail=f"Codex Desktop state snapshot: {exc.code}.")
+    except sqlite3.Error:
+        code = 1
+        response.update(status="needs_manual_bind", reason="corrupt", detail="Codex Desktop state could not be queried safely.")
+    except (OSError, RuntimeError, ValueError, AttributeError) as exc:
+        code = 1
+        response.update(status="needs_manual_bind", reason="unsafe_or_unavailable", detail=str(exc))
+    if args.json:
+        print(json.dumps(response, ensure_ascii=False, indent=2))
+    else:
+        print(response["detail"] if code else f"Desktop request {response['status']}.")
+        if response["url"] and response["status"] != "bound":
+            print(response["url"])
+        if response["status"] != "bound":
+            for command in (response["recovery"] or {}).values():
+                print(command)
+        for warning in response.get("warnings", ()):
+            print(warning)
+    return code
+
+
+def _require_binding(state: dict[str, Any]) -> None:
+    if not state["bound"]:
+        raise RuntimeError(f"Project {state['project']!r} is unbound; run `bridge.py bind` first.")
+
+
+def _status_summary(state: dict[str, Any], codex_home_arg: Optional[str], *, live: bool) -> dict[str, Any]:
+    codex_home = _resolve_effective_codex_home(codex_home_arg or state.get("codex_home"))
+    tid = state.get("thread_id")
+    raw_rollout = state.get("rollout_path")
+    rpath = Path(raw_rollout) if raw_rollout and live else None
+    q_ok, q_items = get_queued_items_for_thread(codex_home, tid) if tid and live else (False, [])
+    lock_st = writer_lock_state(codex_home, tid) if state["bound"] else None
+    return {
+        "project": state["project"],
+        "bound": state["bound"],
+        "thread_id": tid,
+        "repo_path": state.get("repo_path"),
+        "codex_home": str(codex_home),
+        "rollout_path": raw_rollout,
+        "rollout_exists": bool(rpath and rpath.exists()) if live else None,
+        "rollout_size_bytes": rpath.stat().st_size if rpath and rpath.exists() else None,
+        "desktop_lock_state": lock_st,
+        "desktop_lock_active": lock_st == "active" if live or lock_st in ("idle", "active") else None,
+        "queue_db_available": q_ok if live else None,
+        "pending_queue_items": [{"id": x["id"], "queue_order": x["queue_order"]} for x in q_items] if live else None,
+        "round_seq": state.get("round_seq", 0),
+        "dispatch_seq": state.get("dispatch_seq", 0),
+        "max_auto_loops": state.get("max_auto_loops", 3),
+        "batch_loops": state.get("batch_loops", {}),
+        "in_flight_rounds": state.get("in_flight_rounds", {}),
+        "last_round": state.get("last_round"),
+        **({"desktop_relay": state["desktop_relay"]} if "desktop_relay" in state else {}),
+    }
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    if args.all:
+        return _status_all(args)
+    state = load_state(args.bridges_dir, args.project, reconcile=True)
+    out = _status_summary(state, args.codex_home, live=True)
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _project_paths(root: Path, project: Optional[str]) -> list[Path]:
+    if project is not None:
+        return [project_dir(root, project)]
+    directory = root / "projects"
+    return sorted(directory.iterdir()) if _check_path_type(directory, directory=True) else []
+
+
+def _check_round_identity(record: Optional[dict[str, Any]], project: str, round_id: str, path: Path) -> None:
+    if record is not None and (record.get("project", project) != project or record.get("round_id", round_id) != round_id):
+        raise ValueError(f"Round project or ID mismatch at {path}")
+
+
+def _read_round_sidecars(
+    rdir: Path, project: str,
+) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+    _validate_identifier(rdir.name, "round ID")
+    _check_round_paths(rdir)
+    records = []
+    for name in ("round_meta.json", "dispatch.json", "result.json"):
+        path = rdir / name
+        record = _read_runtime_json(path)
+        _check_round_identity(record, project, rdir.name, path)
+        records.append(record)
+    return records[0], records[1], records[2]
+
+
+def _receipt_owner(
+    receipt: dict[str, Any], round_id: str, *, require_sequence: bool = True,
+) -> Optional[tuple[str, Optional[int]]]:
+    token, sequence = receipt.get("run_token"), receipt.get("dispatch_seq")
+    valid_sequence = (sequence is None and not require_sequence) or (type(sequence) is int and sequence > 0)
+    if (receipt.get("round_id") == round_id and isinstance(token, str) and token
+            and valid_sequence):
+        return token, sequence
+    return None
+
+
+def _terminal_receipt(receipt: dict[str, Any]) -> bool:
+    status = receipt.get("status")
+    return isinstance(status, str) and status in TERMINAL_STATUSES
+
+
+def _settlement_issue(
+    rdir: Path, dispatch: Optional[dict[str, Any]], result: Optional[dict[str, Any]], *, require_sequence: bool = False,
+) -> Optional[str]:
+    if dispatch is None:
+        return "result has no owning dispatch" if result is not None else None
+    owner = _receipt_owner(dispatch, rdir.name, require_sequence=require_sequence)
+    if owner is None:
+        return "dispatch has invalid round, token or sequence"
+    phase = dispatch.get("phase")
+    if phase == "rejected" and not (dispatch.get("queued_message_id") or dispatch.get("target_turn_id")):
+        return "rejected dispatch has a result" if result is not None else None
+    if phase != "finalized":
+        return f"unsettled dispatch phase {phase!r}"
+    result_owner = _receipt_owner(result, rdir.name, require_sequence=require_sequence) if result else None
+    if (not result or not _terminal_receipt(result) or result_owner is None or result_owner[0] != owner[0]
+            or (None not in (owner[1], result_owner[1]) and owner[1] != result_owner[1])):
+        return "finalized dispatch has no matching terminal result"
+    return None
+
+
+def _round_tree(pdir: Path, tree: str) -> list[Path]:
+    directory = _round_parent(pdir, tree)
+    return sorted(directory.iterdir()) if directory.exists() else []
+
+
+def _check_last_round(
+    last: dict[str, Any], rdir: Path, dispatch: Optional[dict[str, Any]], result: Optional[dict[str, Any]],
+) -> None:
+    if not dispatch or dispatch.get("phase") != "finalized" or not result or _settlement_issue(rdir, dispatch, result):
+        raise ValueError(f"last_round has no matching terminal dispatch and result at {rdir}")
+    if "status" in last and last["status"] != result.get("status"):
+        raise ValueError(f"last_round status does not match its terminal result at {rdir}")
+    pointer = last.get("result_path")
+    if pointer is not None and (not isinstance(pointer, str) or not Path(pointer).is_absolute()
+                                or Path(pointer).resolve() != (rdir / "result.json").resolve()):
+        raise ValueError(f"last_round has an invalid result_path at {rdir}")
+
+
+def _validate_round_snapshot(
+    pdir: Path, state: dict[str, Any], *, settled: bool, destination: Optional[Path] = None,
+) -> None:
+    inflight = state["in_flight_rounds"]
+    if settled and inflight:
+        raise ValueError(f"Project has in-flight rounds: {', '.join(inflight)}")
+    occupied: set[str] = set()
+    active: set[str] = set()
+    last = state.get("last_round") or {}
+    for tree in ("rounds", "archive"):
+        for rdir in _round_tree(pdir, tree):
+            key = _identifier_key(rdir.name)
+            if key in occupied:
+                raise ValueError(f"Round identifier collision at {rdir}")
+            occupied.add(key)
+            if tree == "rounds":
+                active.add(rdir.name)
+            meta, dispatch, result = _read_round_sidecars(rdir, state["project"])
+            target = destination / tree / rdir.name if destination is not None else rdir
+            locked_repo = {"repo_path": _prepared_repo_path(meta, rdir / "task.md")}
+            _assert_round_scope(target, state, meta, dispatch, result, locked_repo)
+            if tree == "rounds" and rdir.name == last.get("round_id"):
+                _check_last_round(last, rdir, dispatch, result)
+            indexed = inflight.get(rdir.name) if tree == "rounds" else None
+            if indexed is not None:
+                owner = _receipt_owner(indexed, rdir.name)
+                if (owner is None or dispatch is None or _receipt_owner(dispatch, rdir.name) != owner
+                        or dispatch.get("phase") not in ("intent", "unknown", "queued", "queued_after_nonzero_exit")
+                        or (result is not None and (_receipt_owner(result, rdir.name) != owner
+                                                   or _terminal_receipt(result)))):
+                    raise ValueError(f"Inconsistent in-flight receipts at {rdir}")
+            else:
+                issue = _settlement_issue(rdir, dispatch, result)
+                if issue:
+                    raise ValueError(f"{rdir}: {issue}")
+    if not inflight.keys() <= active:
+        raise ValueError("An in-flight index points outside the active round tree.")
+    if last.get("round_id") and last["round_id"] not in active:
+        raise ValueError("last_round points outside the active round tree.")
+
+
+def _print_rows(rows: list[dict[str, Any]], key: str, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps({key: rows}, ensure_ascii=False, indent=2))
+        return
+    if not rows:
+        print(f"No {key} found.")
+    for row in rows:
+        name = row.get("round_id") or row["project"]
+        reason = row.get("reason")
+        if "source" in row and "target" in row:
+            name = f"{name} ({row['source']} → {row['target']})"
+        if "bound" in row:
+            binding = "bound" if row["bound"] else "unbound"
+            reason = f"{binding}, {len(row['in_flight_rounds'])} in flight"
+            if row["desktop_lock_state"] is not None:
+                reason += f", writer lock {row['desktop_lock_state']}"
+        detail = f" ({reason})" if reason else ""
+        print(f"{name}: {row['status']}{detail}")
+
+
+def _status_all(args: argparse.Namespace) -> int:
+    root = args.bridges_dir
+    rows = []
+    for pdir in _project_paths(root, None):
+        try:
+            pdir = project_dir(root, pdir.name)
+            with _file_lock(pdir / ".state.lock", shared=True, nonblocking=True):
+                state = _read_state_unlocked(root, pdir.name)
+                _validate_round_snapshot(pdir, state, settled=False)
+                summary = _status_summary(state, args.codex_home, live=False)
+                rows.append({**summary, "status": "ok"})
+        except BlockingIOError:
+            rows.append({"project": pdir.name, "status": "busy", "reason": "project lock is held"})
+        except (OSError, ValueError, RuntimeError) as exc:
+            rows.append({"project": pdir.name, "status": "inconsistent", "reason": str(exc)})
+    _print_rows(rows, "projects", args.json)
+    return int(any(row["status"] != "ok" for row in rows))
+
+
+def cmd_unbind(args: argparse.Namespace) -> int:
+    root = args.bridges_dir
+    pdir = project_dir(root, args.project)
+    with state_lock(root, args.project):
+        state = _read_state_unlocked(root, args.project)
+        _assert_no_relay_activity(root, args.project)
+        reconcile_project_state_unlocked(root, args.project, state)
+        _validate_round_snapshot(pdir, state, settled=True)
+        if any(state.get(key) != value for key, value in _UNBOUND_FIELDS.items()):
+            state.update(_UNBOUND_FIELDS)
+            _write_state_unlocked(root, args.project, state)
+        else:
+            with _confirm_directory_durability(pdir / "state.json"):
+                _sync_directory_chain(pdir)
+    if args.json:
+        print(json.dumps({"project": args.project, "bound": False}, ensure_ascii=False))
+    else:
+        print(f"Project {args.project!r} is unbound.")
+    return 0
+
+
+def _archive_skip_reason(
+    rdir: Path, state: dict[str, Any], dest: Path, archived: set[str], inflight: set[str],
+    last_round: Optional[str], cutoff: dt.datetime,
+) -> Optional[str]:
+    round_id = rdir.name
+    key = _identifier_key(round_id)
+    if key in archived:
+        return "archive entry already exists"
+    if key in inflight:
+        return "in flight"
+    if key == last_round:
+        return "last_round"
+    project = state["project"]
+    meta, dispatch, result = _read_round_sidecars(rdir, project)
+    mode = meta.get("mode") if meta else None
+    if not meta or meta.get("round_id") != round_id or not isinstance(mode, str) or mode not in MODE_TEMPLATES:
+        return "unprepared round"
+    if not dispatch:
+        return "missing dispatch receipt"
+    if dispatch.get("phase") == "rejected":
+        return "rejected dispatch"
+    issue = _settlement_issue(rdir, dispatch, result, require_sequence=True)
+    if issue:
+        return issue
+    if any(record.get("project") != project for record in (meta, dispatch, result)):
+        return "missing project ownership in round receipts"
+    if result.get("delivery_status") != "verified" or result.get("report_updated") is not True:
+        return "unverified report"
+    try:
+        completed_at = dt.datetime.fromisoformat(result["completed_at"].replace("Z", "+00:00"))
+        if completed_at.utcoffset() is None:
+            return "invalid completion timestamp"
+    except (KeyError, ValueError, AttributeError, OverflowError):
+        return "invalid completion timestamp"
+    if completed_at >= cutoff:
+        return "completion is newer than cutoff"
+    locked_repo = {"repo_path": _prepared_repo_path(meta, rdir / "task.md")}
+    for path in (rdir, dest):
+        _assert_round_scope(path, state, meta, dispatch, result, locked_repo)
+    return None
+
+
+def _gc_project(pdir: Path, state: dict[str, Any], cutoff: dt.datetime, apply: bool) -> list[dict[str, Any]]:
+    archive = _round_parent(pdir, "archive")
+    archived = {_identifier_key(entry.name) for entry in _round_tree(pdir, "archive")}
+    rounds = _round_tree(pdir, "rounds")
+    round_keys: dict[str, int] = {}
+    for entry in rounds:
+        key = _identifier_key(entry.name)
+        round_keys[key] = round_keys.get(key, 0) + 1
+    inflight = {_identifier_key(rid) for rid in state["in_flight_rounds"]}
+    last = state.get("last_round") or {}
+    last_round = _identifier_key(last.get("round_id", ""))
+    if last_round:
+        matches = [entry for entry in rounds if _identifier_key(entry.name) == last_round]
+        if len(matches) != 1:
+            raise ValueError("last_round does not identify one active round.")
+        _, dispatch, result = _read_round_sidecars(matches[0], state["project"])
+        _check_last_round(last, matches[0], dispatch, result)
+    rows = []
+    for rdir in rounds:
+        key = _identifier_key(rdir.name)
+        dest = archive / rdir.name
+        row = {"project": pdir.name, "round_id": rdir.name, "source": str(rdir), "target": str(dest)}
+        try:
+            if round_keys[key] != 1:
+                raise ValueError("round ID has a case/Unicode collision")
+            reason = _archive_skip_reason(rdir, state, dest, archived, inflight, last_round, cutoff)
+            if reason is not None:
+                status = "blocked" if key in archived else "skipped"
+                rows.append({**row, "status": status, "reason": reason})
+                continue
+            for _ in _safe_tree_members(rdir):
+                pass
+            if apply:
+                if not archive.is_dir():
+                    archive.mkdir(mode=0o700, exist_ok=True)
+                if os.path.lexists(dest):
+                    raise FileExistsError(f"Archive entry already exists: {dest}")
+                rdir.rename(dest)
+                with _confirm_directory_durability(dest):
+                    _sync_directory(archive)
+                    _sync_directory(rdir.parent)
+                    _sync_directory_chain(pdir)
+            rows.append({**row, "status": "archived" if apply else "candidate"})
+        except _DirectoryDurabilityError as exc:
+            rows.append({**row, "status": "blocked", "reason": str(exc)})
+            break
+        except (OSError, ValueError, RuntimeError) as exc:
+            rows.append({**row, "status": "blocked", "reason": str(exc)})
+    return rows
+
+
+def cmd_gc(args: argparse.Namespace) -> int:
+    root = args.bridges_dir
+    if args.older_than_days < 0:
+        raise ValueError("--older-than-days must be nonnegative.")
+    if args.apply and not (args.project or args.all):
+        raise ValueError("gc --apply requires --project NAME or --all.")
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=args.older_than_days)
+    rows = []
+    for pdir in _project_paths(root, args.project):
+        try:
+            pdir = project_dir(root, pdir.name)
+            with _file_lock(pdir / ".state.lock", shared=not args.apply, nonblocking=True):
+                if args.apply:
+                    _check_migration_staging(root)
+                state = _read_state_unlocked(root, pdir.name)
+                _assert_no_relay_activity(root, pdir.name)
+                rows.extend(_gc_project(pdir, state, cutoff, args.apply))
+        except BlockingIOError:
+            rows.append({"project": pdir.name, "status": "busy", "reason": "project lock is held"})
+        except (OSError, ValueError, RuntimeError) as exc:
+            rows.append({"project": pdir.name, "status": "blocked", "reason": str(exc)})
+    _print_rows(rows, "rounds", args.json)
+    return int(any(row["status"] in ("busy", "blocked") for row in rows))
+
+
+def _safe_tree_members(directory: Path) -> Iterator[tuple[Path, bool]]:
+    """Walk a managed tree without following links or special files."""
+    for entry in sorted(directory.iterdir()):
+        if _identifier_key(entry.name) in (".git", "plugin.json"):
+            raise ValueError(f"Unsafe runtime tree includes a Git or plugin root marker: {entry}")
+        info = entry.lstat()
+        is_directory = stat.S_ISDIR(info.st_mode)
+        _check_path_type(entry, directory=is_directory, content=_is_content_path(entry))
+        yield entry, is_directory
+        if is_directory:
+            yield from _safe_tree_members(entry)
+
+
+def _managed_migration_pointer(value: Any, source: Path, target: Path) -> Any:
+    if isinstance(value, str) and Path(value).is_absolute():
+        path = _platform_path(Path(value))
+        if _path_within(path, source):
+            resolved = path.resolve()
+            if _path_within(resolved, source):
+                return str(target / resolved.relative_to(source))
+    return value
+
+
+def _remap_migration_record(data: dict[str, Any], source: Path, target: Path, fields: tuple[str, ...]) -> bool:
+    changed = False
+    for field in fields:
+        if field in data:
+            value = _managed_migration_pointer(data[field], source, target)
+            if value != data[field]:
+                data[field] = value
+                changed = True
+    return changed
+
+
+def _migration_json(entry: Path, source: Path, target: Path) -> Optional[dict[str, Any]]:
+    parts = entry.relative_to(source).parts
+    handoff_fields = ("task_path", "report_path")
+    if len(parts) == 3 and parts[0] in ("rounds", "archive") and parts[-1] in (
+        "round_meta.json", "dispatch.json", "result.json",
+    ):
+        data = _read_runtime_json(entry)
+        if data is not None and _remap_migration_record(data, source, target, handoff_fields):
+            return data
+    elif parts == ("state.json",):
+        data = _read_project_state(source, legacy=True)
+        changed = False
+        last = data.get("last_round")
+        if last:
+            changed = _remap_migration_record(last, source, target, (*handoff_fields, "result_path"))
+        inflight_records = list((data.get("in_flight_rounds") or {}).values())
+        if data.get("in_flight"):
+            inflight_records.append(data["in_flight"])
+        for record in inflight_records:
+            changed = _remap_migration_record(record, source, target, handoff_fields) or changed
+        if changed:
+            return data
+    return None
+
+
+def _check_migration_project(source: Path, target: Path, state: dict[str, Any]) -> None:
+    if "desktop_relay" in state:
+        raise ValueError(f"Unsettled Desktop relay in legacy project: {source}")
+    _reject_identifier_alias(target.parent, target.name)
+    if os.path.lexists(target):
+        raise FileExistsError(f"Destination project already exists: {target}")
+    if os.path.lexists(source / ".git") or os.path.lexists(source / "plugin.json"):
+        raise ValueError(f"Legacy project includes a Git or plugin root marker: {source}")
+    _assert_external_root(target, repo=state.get("repo_path"), codex_home=state.get("codex_home"))
+    _validate_round_snapshot(source, state, settled=True, destination=target)
+    for _ in _safe_tree_members(source):
+        pass
+    for rdir in _round_tree(source, "rounds"):
+        task = rdir / "task.md"
+        dispatch = _read_runtime_json(rdir / "dispatch.json")
+        if task.exists() and (dispatch is None or dispatch.get("phase") == "rejected"):
+            text = unicodedata.normalize("NFC", task.read_text(encoding="utf-8-sig"))
+            aliases = (str(source), str(source).removeprefix("/private"))
+            for prefix in aliases:
+                if unicodedata.normalize("NFC", prefix + "/") in text:
+                    raise ValueError(
+                        f"Task {task} still refers to a legacy handoff path. Update the pending task's "
+                        "instructions to use the report path from the dispatch prompt, then rerun migrate."
+                    )
+
+
+def _sha256_file(path: Path) -> bytes:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.digest()
+
+
+def _sync_directory(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _sync_directory_chain(directory: Path) -> None:
+    """Sync directory entries through this filesystem's root, including existing ancestors."""
+    directory = _platform_path(directory.absolute())
+    device = directory.lstat().st_dev
+    while True:
+        _sync_directory(directory)
+        parent = directory.parent
+        if parent == directory or parent.lstat().st_dev != device:
+            break
+        directory = parent
+
+
+def _stage_migration_project(source: Path, staged: Path, target: Path) -> None:
+    staged.mkdir(mode=0o700)
+    directories = [staged]
+    for entry, is_directory in _safe_tree_members(source):
+        output = staged / entry.relative_to(source)
+        if is_directory:
+            output.mkdir(mode=0o700)
+            directories.append(output)
+            continue
+        data = _migration_json(entry, source, target)
+        fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            if data is None:
+                with entry.open("rb") as content:
+                    shutil.copyfileobj(content, stream)
+                expected = _sha256_file(entry)
+            else:
+                payload = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+                stream.write(payload)
+                expected = hashlib.sha256(payload).digest()
+            stream.flush()
+            os.fsync(stream.fileno())
+        if _sha256_file(output) != expected:
+            raise OSError(f"Staged file digest mismatch: {entry}")
+    for directory in reversed(directories):
+        _sync_directory(directory)
+
+
+def _publish_migration(root: Path, rows: list[dict[str, Any]]) -> None:
+    projects = root / "projects"
+    stage = Path(tempfile.mkdtemp(prefix=".migrate-staging-", dir=root))
+    published = []
+    try:
+        for row in rows:
+            source, target = Path(row["source"]), Path(row["target"])
+            _stage_migration_project(source, stage / target.name, target)
+        _sync_directory(stage)
+        _sync_directory(root)
+        projects.mkdir(mode=0o700, exist_ok=True)
+        for row in rows:
+            target = Path(row["target"])
+            _reject_identifier_alias(projects, target.name)
+            if os.path.lexists(target):
+                raise FileExistsError(f"Destination project already exists: {target}")
+            (stage / target.name).rename(target)
+            published.append(target.name)
+            _sync_directory(projects)
+            _sync_directory(stage)
+        stage.rmdir()
+        _sync_directory_chain(root)
+    except Exception as exc:
+        if published:
+            raise RuntimeError(
+                f"Migration stopped after publishing {', '.join(published)}. "
+                f"Inspect {stage} and {projects} before continuing: {exc}"
+            ) from exc
+        shutil.rmtree(stage)
+        raise
+
+
+def cmd_migrate(args: argparse.Namespace) -> int:
+    root = args.bridges_dir
+    legacy = _checked_root_path(args.source, "--from")
+    if _within_existing_path(root, legacy) or _within_existing_path(legacy, root):
+        raise ValueError("Legacy source and external destination must be separate directories.")
+    _check_migration_staging(root)
+    sources = sorted(path for path in legacy.iterdir() if path.is_dir() or path.is_symlink())
+    rows = []
+    projects: dict[str, list[dict[str, Any]]] = {}
+    bindings: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    with contextlib.ExitStack() as locks:
+        for source in sources:
+            target = root / "projects" / source.name
+            row = {"project": source.name, "source": str(source), "target": str(target), "status": "candidate"}
+            try:
+                _validate_identifier(source.name, "project name")
+                _check_path_type(source, directory=True)
+                locks.enter_context(_file_lock(source / ".state.lock", shared=not args.apply, nonblocking=True))
+                state = _normalize_state(_read_project_state(source, legacy=True))
+                slug = state["project"]
+                target = root / "projects" / slug
+                row.update(project=slug, target=str(target))
+                projects.setdefault(_identifier_key(slug), []).append(row)
+                _check_migration_project(source, target, state)
+                _assert_unique_thread_binding(root, slug, state.get("codex_home"), state.get("thread_id"))
+                identity = _binding_identity(state.get("codex_home"), state.get("thread_id"))
+                if identity is not None:
+                    bindings.setdefault(identity, []).append(row)
+            except BlockingIOError:
+                row.update(status="busy", reason="legacy project lock is held")
+            except (OSError, ValueError, RuntimeError) as exc:
+                row.update(status="blocked", reason=str(exc))
+            rows.append(row)
+        for matches in projects.values():
+            if len(matches) > 1:
+                for row in matches:
+                    row.update(status="blocked", reason="legacy projects have a case/Unicode identifier collision")
+        for matches in bindings.values():
+            if len(matches) > 1:
+                for row in matches:
+                    row.update(status="blocked", reason="legacy projects bind the same Codex home and thread UUID")
+        if args.apply and rows and all(row["status"] == "candidate" for row in rows):
+            with _namespace_lock(root):
+                # A concurrent bind can create a project while legacy locks are obtained.
+                for row in rows:
+                    source, target = Path(row["source"]), Path(row["target"])
+                    state = _normalize_state(_read_project_state(source, legacy=True))
+                    _check_migration_project(source, target, state)
+                    _assert_unique_thread_binding(root, state["project"], state.get("codex_home"), state.get("thread_id"))
+                _publish_migration(root, rows)
+            for row in rows:
+                row["status"] = "migrated"
+    _print_rows(rows, "projects", args.json)
+    return int(any(row["status"] in ("busy", "blocked") for row in rows))
+
+
+def _prepared_repo_path(meta: Optional[dict[str, Any]], task_path: Path) -> Optional[str]:
+    repo_path = normalize_path_str(meta.get("repo_path")) if meta else None
+    if repo_path is not None:
+        return repo_path
+    # Older generated tasks recorded the target in their Markdown header only.
+    try:
+        with task_path.open("rb") as stream:
+            header = stream.read(8192).decode("utf-8-sig", errors="replace").split("\n## ", 1)[0]
+    except OSError:
+        return None
+    match = re.search(r"^- \*\*目标仓库\*\*[：:]\s*`([^`\r\n]+)`\s*$", header, re.MULTILINE)
+    if match and os.path.isabs(match.group(1)):
+        return normalize_path_str(match.group(1))
+    return None
+
+
+def cmd_prepare_round(args: argparse.Namespace) -> int:
+    bridges_dir = args.bridges_dir
+    pdir = project_dir(bridges_dir, args.project)
+    with state_lock(bridges_dir, args.project):
+        state = _read_state_unlocked(bridges_dir, args.project)
+        _assert_no_relay_activity(bridges_dir, args.project)
+        rdir = _active_round_path(pdir, args.round_id, state) if args.round_id is not None else None
+        existing_meta = _read_runtime_json(rdir / "round_meta.json") if rdir is not None else None
+        if existing_meta is not None and "desktop_relay" in existing_meta:
+            raise DesktopTaskError("reserved_round", "A dedicated Desktop relay round cannot be re-prepared.")
+        profile = _round_profile(bridges_dir, state, args.profile, existing_meta)
+        reconcile_project_state_unlocked(bridges_dir, args.project, state)
+        locked_batch_id = args.batch_id
+        if rdir is not None:
+            round_id = args.round_id
+            existing_dispatch = _read_runtime_json(rdir / "dispatch.json")
+            if existing_dispatch is not None or round_id in state["in_flight_rounds"]:
+                raise RuntimeError(
+                    f"Round {round_id!r} has already been dispatched and cannot be re-prepared."
+                )
+            if existing_meta is not None:
+                prev_mode = existing_meta.get("mode")
+                if prev_mode and prev_mode != args.mode:
+                    raise RuntimeError(
+                        f"Round {round_id!r} is already prepared with locked mode {prev_mode!r}; "
+                        f"refusing to overwrite with mode {args.mode!r}. Allocate a new round instead."
+                    )
+                prev_batch = existing_meta.get("batch_id")
+                if prev_batch is not None:
+                    if args.batch_id is not None and args.batch_id != prev_batch:
+                        raise RuntimeError(
+                            f"Round {round_id!r} is already prepared with locked batch_id {prev_batch!r}; "
+                            f"refusing conflicting --batch-id {args.batch_id!r}."
+                        )
+                    locked_batch_id = prev_batch
+                prev_repo = _prepared_repo_path(existing_meta, rdir / "task.md")
+                cur_repo = normalize_path_str(state.get("repo_path"))
+                if prev_repo and prev_repo != cur_repo:
+                    raise RuntimeError(
+                        f"Round {round_id!r} was prepared for repo {prev_repo!r}, "
+                        f"which conflicts with currently bound repo {cur_repo!r}."
+                    )
+            elif rdir.exists() and any(rdir.iterdir()):
+                raise RuntimeError(
+                    f"Round directory {rdir} already exists without round_meta.json; choose a new round id."
+                )
+            _sync_round_seq_from_explicit_id(state, round_id)
+        else:
+            round_id = _allocate_free_round_id_unlocked(pdir, state)
+            rdir = _active_round_path(pdir, round_id, state)
+
+        task_path = rdir / "task.md"
+        report_path = rdir / "report.md"
+
+        if args.task_file:
+            _write_task_atomic(task_path, Path(args.task_file).expanduser())
+        elif args.task_text is not None:
+            _write_task_atomic(task_path, args.task_text)
+        elif not task_path.exists():
+            tpl_name = MODE_TEMPLATES[args.mode]
+            tpl = TEMPLATES_DIR / tpl_name
+            if tpl.exists():
+                content = tpl.read_text(encoding="utf-8")
+                content = (
+                    content.replace("{{PROJECT}}", args.project)
+                    .replace("{{ROUND_ID}}", round_id)
+                    .replace("{{REPO_PATH}}", str(state.get("repo_path") or ""))
+                    .replace("{{REPORT_PATH}}", str(report_path))
+                )
+                _write_task_atomic(task_path, content)
+            else:
+                _write_task_atomic(task_path, f"# Task {round_id}\n\n")
+
+        round_meta = {
+            "project": args.project,
+            "round_id": round_id,
+            "mode": args.mode,
+            "batch_id": locked_batch_id,
+            "repo_path": normalize_path_str(state.get("repo_path")),
+            "thread_id": state.get("thread_id"),
+            "prepared_at": now_iso(),
+            "task_path": str(task_path),
+            "report_path": str(report_path),
+            "profile": profile,
+        }
+        _write_json_atomic(rdir / "round_meta.json", round_meta)
+        _write_state_unlocked(bridges_dir, args.project, state)
+
+    print(
+        json.dumps(
+            {
+                "project": args.project,
+                "round_id": round_id,
+                "mode": args.mode,
+                "batch_id": locked_batch_id,
+                "repo_path": round_meta["repo_path"],
+                "round_dir": str(rdir),
+                "task_path": str(task_path),
+                "report_path": str(report_path),
+                "profile": profile,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _resolve_rollout_path(codex_home: Path, thread_id: str, recorded_path: str, allow_missing: bool = False) -> Path:
+    rpath = Path(recorded_path)
+    if rpath.exists():
+        return rpath
+    found = find_rollout_by_glob(codex_home, thread_id)
+    if found and os.path.exists(found):
+        return Path(found)
+    if allow_missing:
+        return rpath
+    raise FileNotFoundError(f"Rollout file missing for thread {thread_id}: {rpath}")
+
+
+def _readable_dispatch_rollout(codex_home: Path, thread_id: str, recorded_path: str) -> Path:
+    path = _resolve_rollout_path(codex_home, thread_id, recorded_path)
+    error = f"Rollout must be a readable regular file for thread {thread_id}: {path}"
+    try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise ValueError(error)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(error)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise ValueError(error) from exc
+    return path
+
+
+def _make_checkpoint_callback(
+    bridges_dir: Path,
+    project: str,
+    round_id: str,
+    rdir: Path,
+    run_token: str,
+) -> Callable[[dict[str, Any]], None]:
+    def _on_checkpoint(cp: dict[str, Any]) -> None:
+        tid = cp.get("target_turn_id")
+        with state_lock(bridges_dir, project):
+            state = _read_state_unlocked(bridges_dir, project)
+            active = _active_round_path(project_dir(bridges_dir, project), round_id, state, rdir)
+            dpath = active / "dispatch.json"
+            dmeta = _read_runtime_json(dpath)
+            _check_round_identity(dmeta, project, round_id, dpath)
+            cur = state["in_flight_rounds"].get(round_id)
+            _assert_round_scope(active, state, dmeta, cur)
+            if dmeta and dmeta.get("run_token") == run_token and dmeta.get("phase") != "finalized":
+                dmeta["target_turn_id"] = tid
+                dmeta["checkpoint"] = cp
+                if dmeta.get("phase") in ("intent", "unknown"):
+                    dmeta["phase"] = "queued"
+                _write_json_atomic(dpath, dmeta)
+            if cur and cur.get("run_token") == run_token:
+                cur["target_turn_id"] = tid
+                cur["checkpoint"] = cp
+                if cur.get("phase") in ("intent", "unknown"):
+                    cur["phase"] = "queued"
+                _write_state_unlocked(bridges_dir, project, state)
+
+    return _on_checkpoint
+
+
+def _capture_rollout_boundary(
+    path: Path, raw_offset: Optional[int] = None,
+) -> tuple[int, dict[str, Any], set[str], list[tuple[dict[str, Any], set[str]]]]:
+    """Capture the cursor and the state preceding it from the same log generation."""
+    with path.open("rb") as stream:
+        fd = stream.fileno()
+        end = os.fstat(fd).st_size if raw_offset is None else raw_offset
+        offset = _line_boundary_on_fd(fd, end)
+        fingerprint = compute_fd_fingerprint(fd, offset)
+        active, pending = scan_history_state_before_offset(path, offset, fd=fd)
+        return offset, fingerprint, active, pending
+
+
+def _queue_command_rejected(result: subprocess.CompletedProcess[str], thread_id: str) -> bool:
+    """Recognize deterministic refusals from a failed Codex queue subprocess."""
+    if result.returncode <= 0 or (result.stdout or "").strip():
+        return False
+    diagnostic = (result.stderr or "").strip()
+    if re.match(r"^(?:error:\s*)?(?:(?:codex )?queue )?rejected\b", diagnostic, re.I):
+        return True
+    if result.returncode == 1:
+        return diagnostic == (
+            "Error: failed to queue session message: thread/queue/add failed: failed to read thread: "
+            f"invalid thread-store request: no rollout found for thread id {thread_id} (code -32603)"
+        )
+    if result.returncode != 2 or not diagnostic:
+        return False
+
+    heading, *details = diagnostic.splitlines()
+    required = heading == "error: the following required arguments were not provided:"
+    bad_argument = re.fullmatch(r"error: unexpected argument '.+' found", heading)
+    bad_value = re.fullmatch(
+        r"error: invalid value '.*' for '--[a-z][a-z0-9-]*(?:[ \t]+[^']+)?'(?::[ \t]+(?P<reason>.*))?",
+        heading,
+    )
+    if not (required or bad_argument or bad_value):
+        return False
+    if bad_value and bad_value["reason"] not in (
+        None,
+        "expected a WebSocket URL",
+        "relative URL without a base",
+        "invalid UUID",
+        "invalid UUID format",
+        "invalid digit found in string",
+        "cannot parse integer from empty string",
+        "number too large to fit in target type",
+        "number too small to fit in target type",
+    ):
+        return False
+
+    detail_pattern = (
+        r"  --(?:thread <THREAD>|message <(?:TEXT|MESSAGE)>)"
+        if required else
+        r"  (?:tip: (?:a similar argument exists: '.+'|to pass '.+' as a value, use '.+')|\[possible values: .+\])"
+    )
+    for index, line in enumerate(details):
+        if re.fullmatch(
+            r"Usage: codex queue(?: \[OPTIONS\])?"
+            r"(?: --thread <THREAD> --message <(?:TEXT|MESSAGE)>"
+            r"(?: --resume(?: --remote <ADDR>)?| --remote <ADDR>(?: --resume)?)?)?",
+            line,
+        ):
+            return (
+                all(not detail.strip() or re.fullmatch(detail_pattern, detail) for detail in details[:index])
+                and all(not detail.strip() or detail == "For more information, try '--help'."
+                        for detail in details[index + 1:])
+            )
+    return False
+
+
+def _runtime_output_path(root: Path, raw: str, round_dir: Path, option: str) -> Path:
+    if not raw or not raw.strip():
+        raise ValueError(f"Empty {option} path.")
+    supplied = Path(raw).expanduser().absolute()
+    _validate_identifier(supplied.name, "output filename")
+    path = _checked_root_path(str(supplied.parent), option) / supplied.name
+    if not _path_within(path, root):
+        raise ValueError(f"{option} must be inside the runtime root {root}: {path}")
+    parts = tuple(_identifier_key(part) for part in path.relative_to(root).parts)
+    control_names = {"state.json", "round_meta.json", "dispatch.json", "result.json", "plugin.json"}
+    control_names.add("task.md" if option == "--report-file" else "report.md")
+    if (any(part.startswith(".") for part in parts) or parts[0] == "profiles"
+            or parts[-1] in control_names
+            or (parts[0] == "projects" and not _path_within(path, round_dir))):
+        raise ValueError(f"{option} would use a reserved runtime path: {path}")
+    _check_path_type(path, directory=False, content=_is_content_path(path))
+    return path
+
+
+@dataclass(frozen=True)
+class DispatchPlan:
+    round_id: str
+    round_dir: Path
+    round_seq: int
+    mode: str
+    batch_id: Optional[str]
+    thread_id: str
+    repo_path: Optional[str]
+    prepared_repo: Optional[str]
+    codex_home: Path
+    rollout_path: Path
+    task_path: Path
+    report_path: Path
+    has_task: bool
+    profile: dict[str, str]
+    rework_batch_key: Optional[str]
+    run_token: str
+    message: str
+
+
+def _plan_dispatch(
+    args: argparse.Namespace, pdir: Path, state: dict[str, Any], rdir: Optional[Path],
+    metadata: Optional[dict[str, Any]], profile: dict[str, str],
+) -> DispatchPlan:
+    """Validate and render one attempt without changing persistent state or starting live observers."""
+    codex_home = _resolve_effective_codex_home(args.codex_home if args.codex_home is not None else state.get("codex_home"))
+    thread_id, repo_path = state["thread_id"], normalize_path_str(state.get("repo_path"))
+    allocation = {"round_seq": state.get("round_seq", 0), "in_flight_rounds": state["in_flight_rounds"]}
+    if rdir is not None:
+        round_id = args.round_id
+        if round_id in state["in_flight_rounds"]:
+            raise RuntimeError(
+                f"Round {round_id!r} already has an in-flight dispatch "
+                f"(token={state['in_flight_rounds'][round_id].get('run_token')}). "
+                "Use `watch --resume-inflight` or allocate a new round id."
+            )
+        existing_res = _read_runtime_json(rdir / "result.json")
+        if existing_res and existing_res.get("status") in TERMINAL_STATUSES:
+            raise RuntimeError(
+                f"Round {round_id!r} is already finalized with status={existing_res.get('status')!r}. "
+                "Allocate a new round id instead of re-dispatching."
+            )
+        existing_disp = _read_runtime_json(rdir / "dispatch.json")
+        if existing_disp and existing_disp.get("phase") in ("intent", "queued", "unknown", "queued_after_nonzero_exit", "finalized"):
+            raise RuntimeError(
+                f"Round {round_id!r} already has dispatch.json with phase={existing_disp.get('phase')!r} "
+                "and cannot be re-dispatched. Allocate a new round id or reconcile via `watch --resume-inflight`."
+            )
+        _sync_round_seq_from_explicit_id(allocation, round_id)
+    else:
+        round_id = _allocate_free_round_id_unlocked(pdir, allocation)
+        rdir = _active_round_path(pdir, round_id, state)
+
+    root = args.bridges_dir
+    task_path = Path(args.task_file).expanduser().absolute() if args.task_file else (rdir / "task.md")
+    if args.task_text is not None and args.task_file is not None:
+        task_path = _runtime_output_path(root, args.task_file, rdir, "--task-file")
+    report_path = (_runtime_output_path(root, args.report_file, rdir, "--report-file")
+                   if args.report_file is not None else rdir / "report.md")
+
+    prepared_repo = _prepared_repo_path(metadata, rdir / "task.md")
+    _assert_external_root(rdir, repo=prepared_repo, codex_home=str(codex_home))
+    for output in (report_path, *([task_path] if args.task_text is not None else [])):
+        _assert_external_root(output.parent, repo=repo_path, codex_home=str(codex_home))
+        if prepared_repo and prepared_repo != repo_path:
+            _assert_external_root(output.parent, repo=prepared_repo)
+    if _identifier_key(str(task_path.resolve())) == _identifier_key(str(report_path.resolve())):
+        raise ValueError("Task and report must use distinct files.")
+    if prepared_repo and prepared_repo != repo_path and not args.allow_repo_mismatch:
+        raise RuntimeError(
+            f"Round {round_id!r} was prepared for repo {prepared_repo!r}, but project {args.project!r} is now "
+            f"bound to repo {repo_path!r}. Rebind to the original repo, prepare a new round, or pass --allow-repo-mismatch."
+        )
+
+    if profile["name"] != DEFAULT_PROFILE and args.raw_message is not None:
+        raise RuntimeError("--raw-message is incompatible with a non-default workflow profile.")
+    locked = metadata or {}
+    dispatch_pinned = locked.get("dispatch_pinned") is True and "prepared_at" not in locked
+    task_exists = _check_path_type(task_path, directory=False, content=_is_content_path(task_path))
+    if locked.get("mode"):
+        mode = locked["mode"]
+        if args.mode is not None and args.mode != mode:
+            raise RuntimeError(f"Round {round_id!r} was prepared with locked mode {mode!r}, refusing conflicting `--mode {args.mode}`.")
+        if args.raw_message and mode in ("design", "review") and not dispatch_pinned:
+            raise RuntimeError(
+                f"Refusing `--raw-message` on prepared read-only `{mode}` round {round_id!r} "
+                "because it would bypass read-only & report-path prompt guardrails."
+            )
+    elif args.mode is not None:
+        mode = args.mode
+    elif args.round_id is not None and task_exists:
+        raise RuntimeError(
+            f"Legacy round {round_id!r} has {task_path.name} but no round_meta.json; "
+            "pass an explicit `--mode design|impl|review|custom` so read-only tasks are never silently misrouted."
+        )
+    else:
+        mode = "custom" if args.raw_message else "impl"
+    if not isinstance(mode, str) or mode not in MODE_PROMPTS:
+        raise ValueError(f"Invalid locked dispatch mode: {mode!r}.")
+
+    batch_id = locked.get("batch_id")
+    if batch_id is not None:
+        if args.batch_id is not None and args.batch_id != batch_id:
+            raise RuntimeError(
+                f"Round {round_id!r} was prepared with locked batch_id {batch_id!r}, "
+                f"refusing conflicting `--batch-id {args.batch_id}`."
+            )
+    else:
+        batch_id = args.batch_id
+
+    if args.task_text is not None:
+        try:
+            args.task_text.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("--task-text must be valid UTF-8.") from exc
+    has_task = task_exists or args.task_text is not None
+    if not has_task and not args.raw_message:
+        raise FileNotFoundError(
+            f"Task file does not exist: {task_path}. Provide --task-file, --task-text, --raw-message, or run prepare-round first."
+        )
+    rework_batch_key = (batch_id or "default") if args.rework else None
+    if rework_batch_key is not None:
+        max_loops = int(state.get("max_auto_loops", 3))
+        count = len(state["batch_rework_tokens"].get(rework_batch_key, []))
+        if count >= max_loops:
+            raise RuntimeError(
+                f"Auto-rework circuit breaker tripped for batch {rework_batch_key!r}: "
+                f"{count}/{max_loops} rework loops already reserved/used. Escalate to the user."
+            )
+    if args.allow_resume:
+        lock_state = writer_lock_state(codex_home, thread_id)
+        if lock_state != "idle":
+            raise RuntimeError(
+                f"Refusing `--allow-resume` because writer lock state for thread {thread_id} is `{lock_state}` "
+                "(must be confirmed `idle`). Drop `--allow-resume` when Codex Desktop is running."
+            )
+
+    rollout_path = _readable_dispatch_rollout(codex_home, thread_id, state["rollout_path"])
+    nonce = uuid.uuid4().hex[:8]
+    run_token = f"{quote(args.project, safe='')}:{quote(round_id, safe='')}:{nonce}"
+    body = args.raw_message or MODE_PROMPTS[mode].format(task_path=task_path, report_path=report_path)
+    if profile["name"] != DEFAULT_PROFILE:
+        body += (f"\n\nRead the workflow profile pinned in `{rdir / 'round_meta.json'}` at `profile.text`. "
+                 "Apply it within the mode and task instructions above.")
+    message = f"{format_run_marker(run_token)}\n{body}"
+    return DispatchPlan(round_id=round_id, round_dir=rdir, round_seq=allocation["round_seq"], mode=mode, batch_id=batch_id,
+                        thread_id=thread_id, repo_path=repo_path, prepared_repo=prepared_repo, codex_home=codex_home,
+                        rollout_path=rollout_path, task_path=task_path, report_path=report_path, has_task=has_task,
+                        profile=profile, rework_batch_key=rework_batch_key, run_token=run_token, message=message)
+
+
+def _print_dispatch_preview(args: argparse.Namespace, plan: DispatchPlan) -> None:
+    if args.json:
+        print(json.dumps({
+            "dry_run": True, "project": args.project, "round_id": plan.round_id,
+            "round_provisional": args.round_id is None, "run_token_provisional": True,
+            "mode": plan.mode, "batch_id": plan.batch_id, "thread_id": plan.thread_id, "repo_path": plan.repo_path,
+            "task_path": str(plan.task_path) if plan.has_task else None, "report_path": str(plan.report_path),
+            "profile": plan.profile, "rework": args.rework, "message": plan.message,
+        }, ensure_ascii=False, indent=2))
+    else:
+        round_note = " (provisional round ID)" if args.round_id is None else ""
+        print(f"Dry run for {args.project}/{plan.round_id}{round_note}, mode {plan.mode}, profile {plan.profile['name']}.")
+        print("Run token is provisional.")
+        print(plan.message)
+
+
+def cmd_dispatch(args: argparse.Namespace) -> int:
+    bridges_dir = args.bridges_dir
+    pdir = project_dir(bridges_dir, args.project)
+    lock = (state_lock(bridges_dir, args.project, shared=True, nonblocking=True) if args.dry_run
+            else state_lock(bridges_dir, args.project))
+    with lock:
+        state = _read_state_unlocked(bridges_dir, args.project)
+        _require_binding(state)
+        _assert_no_relay_activity(bridges_dir, args.project)
+        selected = _active_round_path(pdir, args.round_id, state) if args.round_id is not None else None
+        metadata = _read_runtime_json(selected / "round_meta.json") if selected is not None else None
+        if metadata is not None and "desktop_relay" in metadata:
+            raise DesktopTaskError("reserved_round", "A dedicated Desktop relay round cannot be dispatched again.")
+        profile_metadata = metadata
+        if selected is not None and metadata is None:
+            receipt_path = selected / "dispatch.json"
+            receipt = _read_runtime_json(receipt_path)
+            if receipt is not None:
+                _check_round_identity(receipt, args.project, selected.name, receipt_path)
+                if _receipt_owner(receipt, selected.name, require_sequence=False) is None:
+                    raise ValueError(f"Cannot verify ownership of the legacy dispatch receipt for round {selected.name!r}.")
+                # Earlier bridge versions dispatched some rounds without round metadata.
+                profile_metadata = {}
+        profile = _round_profile(bridges_dir, state, args.profile, profile_metadata)
+        if args.dry_run:
+            if reconcile_project_state_unlocked(bridges_dir, args.project, state, write=False):
+                raise RuntimeError("Project state needs reconciliation; run status before previewing dispatch.")
+        else:
+            reconcile_project_state_unlocked(bridges_dir, args.project, state)
+        plan = _plan_dispatch(args, pdir, state, selected, metadata, profile)
+        if args.dry_run:
+            _print_dispatch_preview(args, plan)
+            return 0
+
+        dispatch_meta, codex_bin = _reserve_dispatch(args, plan, state, metadata)
+    return _run_dispatch(args, plan, dispatch_meta, codex_bin)
+
+
+def _reserve_dispatch(
+    args: argparse.Namespace, plan: DispatchPlan, state: dict[str, Any],
+    metadata: Optional[dict[str, Any]], *, deadline: Optional[float] = None,
+) -> tuple[dict[str, Any], str]:
+    bridges_dir = args.bridges_dir
+    round_id, rdir = plan.round_id, plan.round_dir
+    effective_mode, effective_batch_id = plan.mode, plan.batch_id
+    codex_home, thread_id, repo_path = plan.codex_home, plan.thread_id, plan.repo_path
+    task_path, report_path = plan.task_path, plan.report_path
+    run_token = plan.run_token
+    rework_batch_key = plan.rework_batch_key
+    codex_bin = find_codex_binary()
+    rollout_path = plan.rollout_path
+    state["rollout_path"] = str(rollout_path)
+
+    pre_head = capture_git_head(repo_path)
+    relay = (metadata or {}).get("desktop_relay")
+    if relay is not None and os.path.lexists(report_path):
+        raise DesktopTaskError("report_exists", "A dedicated relay round must start without a report.")
+    report_before_meta = ({"exists": False, "size": 0, "non_empty": False, "sha256": None}
+                          if relay is not None else stat_file_digest(report_path))
+    start_offset, start_fp, pre_active_set, pre_pending_aborts = _capture_rollout_boundary(rollout_path)
+    if relay is not None and (pre_active_set or pre_pending_aborts):
+        raise DesktopTaskError("launcher_busy", "The Desktop launcher rollout has an active or unresolved turn.")
+    pre_active_turns = sorted(pre_active_set)
+    pre_pending_aborts_ser = serialize_pending_null_aborts(pre_pending_aborts)
+    if metadata is None:
+        _write_json_atomic(rdir / "round_meta.json", {
+            "project": args.project, "round_id": round_id, "mode": effective_mode, "batch_id": effective_batch_id,
+            "repo_path": plan.prepared_repo or repo_path, "thread_id": thread_id,
+            "task_path": str(task_path) if plan.has_task else None, "report_path": str(report_path),
+            "dispatch_pinned": True, "profile": plan.profile,
+        })
+    if args.task_text is not None:
+        _write_task_atomic(task_path, args.task_text)
+    if rework_batch_key is not None:
+        tokens = state["batch_rework_tokens"].setdefault(rework_batch_key, [])
+        tokens.append(run_token)
+        state["batch_loops"][rework_batch_key] = len(tokens)
+    state["round_seq"] = plan.round_seq
+
+    state["dispatch_seq"] = int(state.get("dispatch_seq", 0)) + 1
+    dispatch_seq = state["dispatch_seq"]
+
+    dispatch_meta: dict[str, Any] = {
+        "phase": "intent",
+        "dispatch_seq": dispatch_seq,
+        "project": args.project,
+        "round_id": round_id,
+        "mode": effective_mode,
+        "batch_id": effective_batch_id,
+        "rework_batch_key": rework_batch_key,
+        "thread_id": thread_id,
+        "rollout_path": str(rollout_path),
+        "repo_path": repo_path,
+        "codex_home": str(codex_home),
+        "start_offset": start_offset,
+        "start_fingerprint": start_fp,
+        "pre_active_turns": pre_active_turns,
+        "pre_pending_null_aborts": pre_pending_aborts_ser,
+        "run_token": run_token,
+        "target_turn_id": None,
+        "checkpoint": None,
+        "queued_message_id": None,
+        "pre_head": pre_head,
+        "report_before_meta": report_before_meta,
+        "task_path": str(task_path) if task_path.exists() else None,
+        "report_path": str(report_path),
+        "dispatched_at": now_iso(),
+        "queue_stdout": None,
+    }
+    _ensure_desktop_deadline(deadline)
+    _write_json_atomic(rdir / "dispatch.json", dispatch_meta)
+    state["in_flight_rounds"][round_id] = dispatch_meta
+    _write_state_unlocked(bridges_dir, args.project, state)
+
+    return dispatch_meta, codex_bin
+
+
+def _run_dispatch(
+    args: argparse.Namespace, plan: DispatchPlan, dispatch_meta: dict[str, Any], codex_bin: str,
+    *, deadline: Optional[float] = None, relay: Optional[dict[str, Any]] = None,
+) -> int:
+    bridges_dir = args.bridges_dir
+    pdir = project_dir(bridges_dir, args.project)
+    round_id, rdir = plan.round_id, plan.round_dir
+    effective_mode = plan.mode
+    codex_home, thread_id, repo_path = plan.codex_home, plan.thread_id, plan.repo_path
+    task_path, report_path = plan.task_path, plan.report_path
+    rollout_path, run_token, trigger_msg = plan.rollout_path, plan.run_token, plan.message
+    rework_batch_key = plan.rework_batch_key
+    start_offset, start_fp = dispatch_meta["start_offset"], dispatch_meta["start_fingerprint"]
+    pre_active_turns = dispatch_meta["pre_active_turns"]
+    pre_pending_aborts = deserialize_pending_null_aborts(dispatch_meta["pre_pending_null_aborts"])
+    pre_head, report_before_meta = dispatch_meta["pre_head"], dispatch_meta["report_before_meta"]
+    dispatch_seq = dispatch_meta["dispatch_seq"]
+    # Attach kqueue BEFORE queuing message (zero race condition)
+    follower = RolloutFollower(
+        rollout_path,
+        start_offset,
+        codex_home,
+        thread_id,
+        expected_fingerprint=start_fp,
+    )
+    follower.open()
+    t0 = time.monotonic()
+    queued_msg_id: Optional[str] = None
+    effective_phase = "intent"
+
+    def _handle_sigterm(signum: int, _frame: Any) -> None:
+        follower.close()
+        sys.exit(128 + signum)
+
+    previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+
+    try:
+        cmd = [codex_bin, "queue", "--thread", thread_id, "--message", trigger_msg]
+        if args.allow_resume:
+            cmd.append("--resume")
+
+        sub_env = dict(os.environ)
+        sub_env["CODEX_HOME"] = str(codex_home)
+
+        qres: Optional[subprocess.CompletedProcess[str]] = None
+        queue_exc: Optional[Exception] = None
+        remaining = deadline - time.monotonic() if deadline is not None else 30.0
+        expired_before_queue = remaining <= 0
+        if expired_before_queue:
+            queue_exc = DesktopTaskError("timeout", "The Desktop relay deadline expired before queuing.")
+        else:
+            try:
+                qres = subprocess.run(cmd, capture_output=True, text=True, timeout=min(remaining, 30.0), env=sub_env)
+            except Exception as exc:
+                queue_exc = exc
+
+        output = qres.stdout if qres is not None else getattr(queue_exc, "output", "")
+        if isinstance(output, bytes):
+            output = output.decode("utf-8", errors="replace")
+        receipt = QUEUED_ID_RE.search(output or "")
+        if receipt and receipt.group(2).rstrip(".,") == thread_id:
+            queued_msg_id = receipt.group(1)
+
+        queue_failed = queue_exc is not None or (qres is not None and qres.returncode != 0)
+        probe = TurnWatchState(run_token=run_token)
+        qstate = "unavailable"
+        if queue_failed and not queued_msg_id:
+            qstate, queued_msg_id = _observe_round_queue(
+                bridges_dir, args.project, round_id, rdir, codex_home, thread_id, run_token
+            )
+            if not queued_msg_id:
+                segments = find_all_rollout_segments_chronological(codex_home, thread_id, rollout_path)
+                for segment in segments:
+                    offset = start_offset if verify_file_fingerprint(segment, start_fp) else 0
+                    replay_segment_into_state(segment, probe, start_offset=offset)
+                    if probe.saw_target_marker:
+                        break
+
+        with state_lock(bridges_dir, args.project):
+            current_state = _read_state_unlocked(bridges_dir, args.project)
+            rdir = _active_round_path(pdir, round_id, current_state, rdir)
+            reconcile_project_state_unlocked(bridges_dir, args.project, current_state)
+            disk = _read_runtime_json(rdir / "dispatch.json")
+            current = _merge_dispatch_records(current_state["in_flight_rounds"].get(round_id), disk)
+            if not current or current.get("run_token") != run_token:
+                raise RuntimeError(f"Dispatch attempt for {round_id!r} is no longer current.")
+            _assert_round_scope(rdir, current_state, current)
+
+            effective_phase = current["phase"]
+            if effective_phase not in ("finalized", "rejected"):
+                queued_msg_id = queued_msg_id or current.get("queued_message_id")
+                if queue_failed and not queued_msg_id and not probe.saw_target_marker:
+                    qstate, queued_msg_id = check_target_queue_state(codex_home, thread_id, None, run_token)
+                accepted = (
+                    not queue_failed or queued_msg_id or probe.saw_target_marker
+                    or probe.target_turn_id or current.get("target_turn_id")
+                    or effective_phase in ("queued", "queued_after_nonzero_exit")
+                )
+                if accepted:
+                    effective_phase = "queued_after_nonzero_exit" if queue_failed else "queued"
+                else:
+                    # A missing queue row can also mean the item was consumed. Release
+                    # its reservation only for a pre-exec failure or an explicit refusal.
+                    launch_failed = expired_before_queue or isinstance(queue_exc, (FileNotFoundError, PermissionError))
+                    refused = qres is not None and _queue_command_rejected(qres, thread_id)
+                    effective_phase = "rejected" if qstate == "absent" and (launch_failed or refused) else "unknown"
+
+                current["phase"] = effective_phase
+                current["queued_message_id"] = queued_msg_id
+                if probe.target_turn_id and not current.get("target_turn_id"):
+                    current["target_turn_id"] = probe.target_turn_id
+                if output:
+                    current["queue_stdout"] = output.strip()
+                if queue_failed:
+                    if queue_exc is not None:
+                        current["queue_error"] = str(queue_exc)
+                    else:
+                        assert qres is not None
+                        current["queue_error"] = f"exit={qres.returncode}: {(qres.stderr or '').strip()}"
+                _write_json_atomic(rdir / "dispatch.json", current)
+                if effective_phase == "rejected":
+                    current_state["in_flight_rounds"].pop(round_id, None)
+                    _release_rework_token_unlocked(current_state, rework_batch_key, run_token)
+                else:
+                    current_state["in_flight_rounds"][round_id] = current
+                _write_state_unlocked(bridges_dir, args.project, current_state)
+            dispatch_meta = current
+
+        if effective_phase == "rejected":
+            raise RuntimeError(f"Queue rejected {round_id!r}: {current.get('queue_error', '')}")
+        if effective_phase == "unknown":
+            print(
+                f"Queue outcome unknown for {round_id!r}. Reservation retained. "
+                f"Resume with watch --resume-inflight --round-id {round_id}.",
+                file=sys.stderr,
+            )
+            return 6
+
+        if args.no_wait:
+            print(json.dumps({"dispatched": True, "waiting": False, "dispatch": dispatch_meta}, ensure_ascii=False, indent=2))
+            return 0
+
+        watch_state = TurnWatchState(
+            run_token=run_token,
+            active_turns=set(pre_active_turns) if follower.boundary_verified else set(),
+            pending_null_aborts=pre_pending_aborts if follower.boundary_verified else [],
+        )
+        on_cp = _make_checkpoint_callback(bridges_dir, args.project, round_id, rdir, run_token)
+        status = follower.wait_for_terminal(
+            watch_state=watch_state,
+            timeout_sec=_relay_wait_budget(deadline, args.timeout),
+            start_timeout_sec=args.start_timeout,
+            queued_msg_id=queued_msg_id,
+            correlation_grace_sec=args.correlation_grace,
+            dispatch_phase=effective_phase,
+            on_checkpoint=on_cp,
+            queue_probe=lambda: _observe_round_queue(
+                bridges_dir, args.project, round_id, rdir, codex_home, thread_id, run_token, queued_msg_id
+            ),
+        )
+        queued_msg_id = watch_state.queued_message_id or queued_msg_id
+        elapsed = time.monotonic() - t0
+        git_snap = capture_git_snapshot(repo_path, pre_head=pre_head)
+        note_for_queue_id = functools.partial(
+            _interpret_status_note,
+            status=status,
+            project=args.project,
+            round_id=round_id,
+            timeout_sec=args.timeout,
+            start_timeout_sec=args.start_timeout,
+            correlation_grace_sec=args.correlation_grace,
+        )
+
+        result = build_result_summary(
+            project=args.project,
+            round_id=round_id,
+            mode=effective_mode,
+            dispatch_seq=dispatch_seq,
+            thread_id=thread_id,
+            rollout_path=follower.rollout_path,
+            status=status,
+            watch_state=watch_state,
+            task_path=task_path if task_path.exists() else None,
+            report_path=report_path,
+            report_before_meta=report_before_meta,
+            relay=relay,
+            git_snapshot=git_snap,
+            elapsed_sec=elapsed,
+            queued_msg_id=queued_msg_id,
+            note=note_for_queue_id(queued_msg_id=queued_msg_id),
+        )
+        final_result, result_path = commit_round_result(
+            bridges_dir=bridges_dir,
+            project=args.project,
+            round_id=round_id,
+            rdir=rdir,
+            run_token=run_token,
+            dispatch_seq=dispatch_seq,
+            result=result,
+            queue_status_note=lambda queue_id: _with_checkpoint_warning(
+                note_for_queue_id(queued_msg_id=queue_id), watch_state.checkpoint_warning,
+            ),
+        )
+
+        if deadline is not None:
+            return _exit_code_for_result(final_result)
+        if args.json:
+            print(json.dumps(final_result, ensure_ascii=False, indent=2))
+        else:
+            print_result_for_agent(final_result, result_path)
+        return _exit_code_for_result(final_result)
+    finally:
+        follower.close()
+        signal.signal(signal.SIGTERM, previous_sigterm)
+
+
+def _interpret_status_note(
+    *,
+    status: str,
+    project: str,
+    round_id: Optional[str],
+    queued_msg_id: Optional[str],
+    timeout_sec: float,
+    start_timeout_sec: float,
+    correlation_grace_sec: float,
+) -> Optional[str]:
+    rid_flag = f" --round-id {round_id}" if round_id else ""
+    if status == "task_complete":
+        return None
+    if status == "queue_not_consumed":
+        return (
+            f"Queued message {queued_msg_id} remained unconsumed in queue_1.sqlite after {start_timeout_sec}s "
+            "while thread appeared idle. First inspect Codex Desktop and `bridge.py status` — DO NOT blindly re-queue "
+            f"(risk of duplicate delivery); once Desktop resumes or drains it, run `bridge.py watch --project {project} --resume-inflight{rid_flag}`."
+        )
+    if status == "timeout":
+        return (
+            f"Timed out after {timeout_sec}s waiting for Codex turn to finish. "
+            f"In-flight state preserved; run `bridge.py watch --project {project} --resume-inflight{rid_flag}` to resume watching."
+        )
+    if status == "turn_aborted":
+        return "Codex turn was aborted/interrupted before completion."
+    if status == "queue_consumed_uncorrelated":
+        return (
+            f"Target message {queued_msg_id} is no longer in queue_1.sqlite (or marker lacked turn_id), "
+            f"and no matching turn resolved within {correlation_grace_sec}s grace window. Inspect Codex Desktop manually."
+        )
+    if status == "dispatch_outcome_unknown":
+        return (
+            "Dispatch crashed in `intent`/`unknown` phase before queue confirmation, and target marker was found "
+            "neither in queue_1.sqlite nor in rollout. Verify Codex Desktop before deciding whether to dispatch a new round."
+        )
+    return f"Unexpected status: {status}"
+
+
+def _reverify_cached_result_if_requested(
+    bridges_dir: Path,
+    project: str,
+    round_id: str,
+    inflight: dict[str, Any],
+    cached: dict[str, Any],
+    reverify: bool,
+) -> dict[str, Any]:
+    with state_lock(bridges_dir, project):
+        state = _read_state_unlocked(bridges_dir, project)
+        rdir = _active_round_path(project_dir(bridges_dir, project), round_id, state)
+        _require_binding(state)
+        if not reverify or cached.get("status") != "task_complete":
+            return cached
+        if "desktop_relay" in (_read_runtime_json(rdir / "round_meta.json") or {}):
+            raise DesktopTaskError("reserved_round", "A Desktop relay report cannot be reverified.")
+        # Read the current receipt and the file inside the same critical section.
+        # A verifier waiting for the lock must sample the report again when it gets in.
+        current = _read_runtime_json(rdir / "result.json")
+        if (not current or current.get("status") != "task_complete"
+                or current.get("run_token") != cached.get("run_token")):
+            raise RuntimeError(f"The finalized receipt for {round_id!r} changed before reverification.")
+        dispatch = _read_runtime_json(rdir / "dispatch.json") or inflight
+        _check_round_identity(current, project, round_id, rdir / "result.json")
+        _check_round_identity(dispatch, project, round_id, rdir / "dispatch.json")
+        _assert_round_scope(rdir, state, dispatch, current)
+        if current.get("run_token") and dispatch.get("run_token") not in (None, current["run_token"]):
+            raise RuntimeError(f"Dispatch and completion receipts for {round_id!r} have different owners.")
+        mode = current.get("mode") or dispatch.get("mode") or cached.get("mode")
+        path = current.get("report_path") or dispatch.get("report_path")
+        report_path = Path(path) if path else None
+        exists, updated, text, digest = evaluate_report_freshness(report_path, dispatch.get("report_before_meta"))
+        required = mode in ("design", "review")
+        if updated is True:
+            delivery = "verified"
+        elif required or updated is False:
+            delivery = "missing_or_stale_report"
+        else:
+            delivery = "unverified_legacy_baseline"
+        initial = current.get("delivery_status")
+        if initial is None and required:
+            initial = "verified" if current.get("report_updated") is True else "missing_or_stale_report"
+        if current.get("initial_delivery_status") is None:
+            current["initial_delivery_status"] = initial
+        current.update(
+            mode=mode,
+            report_exists=exists,
+            report_updated=updated,
+            report_digest=digest,
+            delivery_status=delivery,
+            reverified_at=now_iso(),
+            report_preview=text[:6000] if text else None,
+            report_truncated=bool(text and len(text) > 6000),
+        )
+        if delivery == "verified" and current.get("note"):
+            old_warning = f"WARNING: `{mode}` mode completed without"
+            notes = [part for part in current["note"].split(" | ") if not part.startswith(old_warning)]
+            current["note"] = " | ".join(notes) or None
+        _write_json_atomic(rdir / "result.json", current)
+        reconcile_project_state_unlocked(bridges_dir, project, state)
+        return current
+
+
+def _select_inflight_record(
+    bridges_dir: Path,
+    project: str,
+    round_id: Optional[str],
+) -> tuple[dict[str, Any], Optional[dict[str, Any]]]:
+    """
+    Under exclusive lock, idempotently reconcile partial crash states FIRST, then select the target
+    in-flight round (or return the finalized cached result for an explicit round_id).
+    """
+    pdir = project_dir(bridges_dir, project)
+    with state_lock(bridges_dir, project):
+        state = _read_state_unlocked(bridges_dir, project)
+        _require_binding(state)
+        rdir = _active_round_path(pdir, round_id, state) if round_id is not None else None
+        reconcile_project_state_unlocked(bridges_dir, project, state)
+        inflight_map: dict[str, Any] = state.get("in_flight_rounds") or {}
+
+        if rdir is not None:
+            existing_res = _read_runtime_json(rdir / "result.json")
+            rec_state = inflight_map.get(round_id)
+            rec_disk = _read_runtime_json(rdir / "dispatch.json")
+            _check_round_identity(existing_res, project, round_id, rdir / "result.json")
+            merged = _merge_dispatch_records(rec_state, rec_disk)
+            if existing_res and existing_res.get("status") in TERMINAL_STATUSES:
+                if merged is None or not existing_res.get("run_token") or existing_res.get("run_token") == merged.get("run_token"):
+                    if not existing_res.get("mode"):
+                        meta = _read_runtime_json(rdir / "round_meta.json") or {}
+                        existing_res["mode"] = (merged or {}).get("mode") or meta.get("mode")
+                    return merged or {"round_id": round_id}, existing_res
+            if merged is None:
+                raise FileNotFoundError(f"No in-flight record found for round {round_id!r}.")
+            if merged.get("phase") == "rejected":
+                raise RuntimeError(f"Round {round_id!r} was previously rejected and is not in flight.")
+            if merged.get("phase") == "finalized":
+                raise RuntimeError(
+                    f"Round {round_id!r} is already marked `finalized` in dispatch.json (result.json missing)."
+                )
+            return merged, None
+
+        if not inflight_map:
+            raise FileNotFoundError(f"No in-flight dispatch recorded for project {project!r}.")
+
+        candidates: list[dict[str, Any]] = []
+        for rid, rec_state in inflight_map.items():
+            rdir = _active_round_path(pdir, rid, state)
+            rec_disk = _read_runtime_json(rdir / "dispatch.json")
+            merged = _merge_dispatch_records(rec_state, rec_disk)
+            if merged and merged.get("phase") not in ("finalized", "rejected"):
+                candidates.append(merged)
+        if not candidates:
+            raise FileNotFoundError(f"No active in-flight dispatch recorded for project {project!r}.")
+        candidates.sort(
+            key=lambda r: (int(r.get("dispatch_seq") or 0), r.get("dispatched_at") or "", r.get("round_id") or ""),
+            reverse=True,
+        )
+        return candidates[0], None
+
+
+def _observe_round_queue(
+    bridges_dir: Path, project: str, round_id: str, rdir: Path,
+    codex_home: Path, thread_id: str, run_token: str, queued_msg_id: Optional[str] = None,
+) -> tuple[str, Optional[str]]:
+    """Observe acceptance and make it durable before a competing failure can release the reservation."""
+    with state_lock(bridges_dir, project):
+        state = _read_state_unlocked(bridges_dir, project)
+        active = _active_round_path(project_dir(bridges_dir, project), round_id, state, rdir)
+        dpath = active / "dispatch.json"
+        disk = _read_runtime_json(dpath)
+        _check_round_identity(disk, project, round_id, dpath)
+        current = _merge_dispatch_records(state["in_flight_rounds"].get(round_id), disk)
+        if not current or current.get("run_token") != run_token or current.get("phase") in ("rejected", "finalized"):
+            return "unavailable", None
+        _assert_round_scope(active, state, current, {"codex_home": str(codex_home)})
+        known_id = current.get("queued_message_id") or queued_msg_id
+        qstate, found = check_target_queue_state(codex_home, thread_id, known_id, run_token)
+        if found and (found != current.get("queued_message_id") or current.get("phase") in ("intent", "unknown")):
+            current["queued_message_id"] = found
+            if current.get("phase") in ("intent", "unknown"):
+                current["phase"] = "queued"
+            _write_json_atomic(dpath, current)
+            state["in_flight_rounds"][round_id] = current
+            _write_state_unlocked(bridges_dir, project, state)
+        return qstate, found or known_id
+
+
+def cmd_watch(args: argparse.Namespace, *, deadline: Optional[float] = None) -> int:
+    bridges_dir = args.bridges_dir
+    if args.round_id is not None and not args.resume_inflight:
+        raise ValueError("watch --round-id requires --resume-inflight.")
+
+    inflight: Optional[dict[str, Any]] = None
+    relay: Optional[dict[str, Any]] = None
+    if args.resume_inflight:
+        inflight, already_done = _select_inflight_record(bridges_dir, args.project, args.round_id)
+        review_dir = project_dir(bridges_dir, args.project) / "rounds" / inflight["round_id"]
+        meta = _read_runtime_json(review_dir / "round_meta.json") or {}
+        if "desktop_relay" in meta:
+            relay = meta["desktop_relay"]
+            _validate_relay_claim(relay, relay.get("project") if isinstance(relay, dict) else None)
+            if args.reverify_report or args.report_file is not None:
+                raise DesktopTaskError("reserved_round", "A Desktop relay report cannot be overridden or reverified.")
+            if (inflight.get("report_path") != str(review_dir / "report.md")
+                    or inflight.get("task_path") != str(review_dir / "task.md")):
+                raise DesktopTaskError("reserved_round", "A Desktop relay watch requires its reserved task and report paths.")
+        recorded_home = inflight.get("codex_home")
+        codex_home = _resolve_effective_codex_home(args.codex_home or recorded_home)
+        if args.codex_home is not None and recorded_home and normalize_path_str(recorded_home) != str(codex_home):
+            raise RuntimeError(
+                f"Round {inflight['round_id']!r} was dispatched with CODEX_HOME={recorded_home!r}, "
+                f"which conflicts with explicit --codex-home {codex_home}."
+            )
+        _assert_external_root(project_dir(bridges_dir, args.project), repo=inflight.get("repo_path"),
+                              codex_home=str(codex_home))
+        if already_done is not None:
+            rid = inflight["round_id"]
+            final_cached = _reverify_cached_result_if_requested(
+                bridges_dir, args.project, rid, inflight, already_done, args.reverify_report
+            )
+            if deadline is not None:
+                return _exit_code_for_result(final_cached)
+            rpath_json = project_dir(bridges_dir, args.project) / "rounds" / rid / "result.json"
+            if args.json:
+                print(json.dumps(final_cached, ensure_ascii=False, indent=2))
+            else:
+                print_result_for_agent(final_cached, rpath_json)
+            return _exit_code_for_result(final_cached)
+
+    if inflight:
+        thread_id = inflight["thread_id"]
+        repo_path = inflight.get("repo_path")
+        recorded_rollout = Path(inflight["rollout_path"])
+        run_token = inflight.get("run_token")
+        queued_msg_id = inflight.get("queued_message_id")
+        dispatch_phase = str(inflight.get("phase") or "queued")
+        dispatch_seq = inflight.get("dispatch_seq")
+        round_id = inflight.get("round_id")
+        mode = inflight.get("mode")
+        pre_head = inflight.get("pre_head")
+        report_before_meta = inflight.get("report_before_meta")
+        task_path = Path(inflight["task_path"]) if inflight.get("task_path") else None
+        report_path = Path(inflight["report_path"]) if inflight.get("report_path") else None
+        with state_lock(bridges_dir, args.project):
+            state = _read_state_unlocked(bridges_dir, args.project)
+            rdir = _active_round_path(project_dir(bridges_dir, args.project), round_id, state)
+            _assert_round_scope(rdir, state, inflight, {"codex_home": str(codex_home)})
+
+        # If queued_msg_id missing, check queue_1.sqlite by strict first-line header token AND persist if found!
+        if not queued_msg_id and run_token:
+            _, disc_id = _observe_round_queue(
+                bridges_dir, args.project, round_id, rdir, codex_home, thread_id, run_token
+            )
+            if disc_id:
+                queued_msg_id = disc_id
+                dispatch_phase = "queued"
+
+        follower = RolloutFollower(recorded_rollout, 0, codex_home, thread_id)
+        watch_state = follower.open_for_resume(inflight)
+    else:
+        state = load_state(bridges_dir, args.project, reconcile=True)
+        _require_binding(state)
+        codex_home = (
+            Path(args.codex_home).expanduser().resolve()
+            if args.codex_home is not None
+            else Path(state.get("codex_home") or DEFAULT_CODEX_HOME).expanduser().resolve()
+        )
+        thread_id = state["thread_id"]
+        repo_path = state.get("repo_path")
+        rollout_path = _resolve_rollout_path(codex_home, thread_id, state["rollout_path"])
+        start_offset, start_fp, pa, pna = _capture_rollout_boundary(rollout_path, args.from_offset)
+        run_token = None
+        queued_msg_id = None
+        dispatch_phase = "watch"
+        dispatch_seq = None
+        round_id = None
+        mode = "watch"
+        pre_head = capture_git_head(repo_path)
+        report_path = Path(os.path.expanduser(args.report_file)) if args.report_file else None
+        report_before_meta = stat_file_digest(report_path) if report_path else None
+        task_path = None
+        rdir = None
+        follower = RolloutFollower(
+            rollout_path,
+            start_offset,
+            codex_home,
+            thread_id,
+            expected_fingerprint=start_fp,
+        )
+        follower.open()
+        watch_state = TurnWatchState(run_token=None)
+        if follower.boundary_verified:
+            watch_state.active_turns = pa
+            watch_state.pending_null_aborts = pna
+    t0 = time.monotonic()
+    try:
+        on_cp = (
+            _make_checkpoint_callback(bridges_dir, args.project, round_id, rdir, run_token)
+            if (inflight and round_id and rdir and run_token)
+            else None
+        )
+        status = follower.wait_for_terminal(
+            watch_state=watch_state,
+            timeout_sec=_relay_wait_budget(deadline, args.timeout),
+            start_timeout_sec=args.start_timeout if inflight else 0,
+            queued_msg_id=queued_msg_id,
+            correlation_grace_sec=args.correlation_grace,
+            dispatch_phase=dispatch_phase,
+            on_checkpoint=on_cp,
+            queue_probe=(
+                lambda: _observe_round_queue(
+                    bridges_dir, args.project, round_id, rdir, codex_home, thread_id, run_token, queued_msg_id
+                )
+            ) if inflight and run_token else None,
+        )
+        queued_msg_id = watch_state.queued_message_id or queued_msg_id
+        elapsed = time.monotonic() - t0
+        git_snap = capture_git_snapshot(repo_path, pre_head=pre_head)
+        note_for_queue_id = functools.partial(
+            _interpret_status_note,
+            status=status,
+            project=args.project,
+            round_id=round_id,
+            timeout_sec=args.timeout,
+            start_timeout_sec=args.start_timeout,
+            correlation_grace_sec=args.correlation_grace,
+        )
+
+        result = build_result_summary(
+            project=args.project,
+            round_id=round_id,
+            mode=mode,
+            dispatch_seq=dispatch_seq,
+            thread_id=thread_id,
+            rollout_path=follower.rollout_path,
+            status=status,
+            watch_state=watch_state,
+            task_path=task_path,
+            report_path=report_path,
+            report_before_meta=report_before_meta,
+            relay=relay,
+            git_snapshot=git_snap,
+            elapsed_sec=elapsed,
+            queued_msg_id=queued_msg_id,
+            note=note_for_queue_id(queued_msg_id=queued_msg_id),
+        )
+
+        final_result, result_path = commit_round_result(
+            bridges_dir=bridges_dir,
+            project=args.project,
+            round_id=round_id,
+            rdir=rdir,
+            run_token=run_token,
+            dispatch_seq=dispatch_seq,
+            result=result,
+            queue_status_note=lambda queue_id: _with_checkpoint_warning(
+                note_for_queue_id(queued_msg_id=queue_id), watch_state.checkpoint_warning,
+            ),
+        )
+
+        if deadline is not None:
+            return _exit_code_for_result(final_result)
+        if args.json:
+            print(json.dumps(final_result, ensure_ascii=False, indent=2))
+        else:
+            print_result_for_agent(final_result, result_path)
+        return _exit_code_for_result(final_result)
+    finally:
+        follower.close()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="bridge.py",
+        description="Antigravity <-> Codex Desktop event-driven bidirectional bridge",
+    )
+    p.add_argument(
+        "--codex-home",
+        default=None,
+        help="Path to Codex state directory (defaults to persisted dispatch/state codex_home or ~/.codex)",
+    )
+    p.add_argument(
+        "--bridges-dir",
+        default=None,
+        help="External runtime state directory (defaults to CODEX_DESKTOP_BRIDGE_HOME, CODEX_BRIDGE_HOME, "
+             "or ~/.local/share/codex-desktop-bridge)",
+    )
+
+    sub = p.add_subparsers(dest="command", required=True)
+
+    p_doctor = sub.add_parser("doctor", help="Probe bridge readiness without changing runtime or Codex state")
+    p_doctor.add_argument("--json", action="store_true")
+    p_doctor.set_defaults(func=cmd_doctor)
+
+    p_list = sub.add_parser("list", help="List recent Codex sessions (read-only)")
+    p_list.add_argument("--cwd", help="Filter by workspace path")
+    p_list.add_argument("--include-archived", action="store_true")
+    p_list.add_argument("--limit", type=int, default=15)
+    p_list.add_argument("--json", action="store_true")
+    p_list.set_defaults(func=cmd_list)
+
+    p_projects = sub.add_parser("projects", help="List Codex Desktop projects and registered root directories")
+    p_projects.add_argument("--json", action="store_true")
+    p_projects.set_defaults(func=cmd_projects)
+
+    p_new_task = sub.add_parser("new-task", help="Guide creation and safe binding of a new Codex Desktop chat")
+    target = p_new_task.add_mutually_exclusive_group(required=True)
+    target.add_argument("--codex-project", metavar="NAME")
+    target.add_argument("--codex-project-id", metavar="ID")
+    target.add_argument("--cwd", metavar="PATH")
+    p_new_task.add_argument("--project", required=True, metavar="BRIDGE_KEY")
+    p_new_task.add_argument("--root", metavar="PATH")
+    p_new_task.add_argument("--open", action="store_true", help="Open the link with a verified Desktop app")
+    p_new_task.add_argument("--wait", action="store_true", help="Wait for fresh, cross-verified binding evidence")
+    p_new_task.add_argument("--timeout", metavar="SECONDS", help="Positive wait deadline (default 180 seconds)")
+    p_new_task.add_argument("--attach-thread", metavar="UUID")
+    p_new_task.add_argument("--request-id", metavar="HEX")
+    p_new_task.add_argument("--created-after", metavar="EPOCH_MS")
+    p_new_task.add_argument("--via", metavar="LAUNCHER_PROJECT", help="Create through an existing local Desktop binding")
+    p_new_task.add_argument("--resume-relay", action="store_true", help="Resume the previously reserved launcher round")
+    p_new_task.add_argument("--model", metavar="MODEL", help="Explicit native model override for a new relay")
+    p_new_task.add_argument("--thinking", metavar="EFFORT", help="Explicit native reasoning effort for a new relay")
+    p_new_task.add_argument("--title", metavar="TITLE", help="Explicit native title for a new relay")
+    p_new_task.add_argument("--json", action="store_true")
+    p_new_task.set_defaults(func=cmd_new_task)
+
+    p_archive = sub.add_parser("archive", help="Archive a settled Desktop chat through a distinct launcher and clear its binding")
+    p_archive.add_argument("--project", required=True, metavar="BRIDGE_KEY")
+    p_archive.add_argument("--via", required=True, metavar="LAUNCHER_PROJECT")
+    p_archive.add_argument("--resume-relay", action="store_true", help="Resume the previous archive without queuing another request")
+    p_archive.add_argument("--timeout", metavar="SECONDS", help="Positive total relay deadline (default 180 seconds)")
+    p_archive.add_argument("--json", action="store_true")
+    p_archive.set_defaults(func=cmd_archive)
+
+    p_bind = sub.add_parser("bind", help="Bind a project name to a Codex Desktop thread")
+    p_bind.add_argument("--project", required=True, help="Logical project key (e.g., example-project)")
+    p_bind.add_argument("--thread", help="Codex thread UUID or session name (auto-detects by --repo/--cwd if omitted)")
+    p_bind.add_argument("--repo", help="Target project repository path (used for git diff snapshot & auto-discovery)")
+    p_bind.add_argument("--cwd", help="Explicit Codex session cwd filter for auto-discovery")
+    p_bind.add_argument("--default-profile", metavar="NAME", help="Workflow profile for new rounds (preserved on rebind)")
+    p_bind.add_argument(
+        "--max-auto-loops",
+        type=int,
+        default=None,
+        help="Max auto-rework loops per batch (inherits existing value on rebind; default 3 for new bindings)",
+    )
+    p_bind.add_argument("--json", action="store_true")
+    p_bind.set_defaults(func=cmd_bind)
+
+    p_status = sub.add_parser("status", help="Show binding status, writer lock, queue state, and in-flight rounds")
+    status_scope = p_status.add_mutually_exclusive_group(required=True)
+    status_scope.add_argument("--project")
+    status_scope.add_argument("--all", action="store_true")
+    p_status.add_argument("--json", action="store_true")
+    p_status.set_defaults(func=cmd_status)
+
+    p_unbind = sub.add_parser("unbind", help="Clear a settled project's active thread binding")
+    p_unbind.add_argument("--project", required=True)
+    p_unbind.add_argument("--json", action="store_true")
+    p_unbind.set_defaults(func=cmd_unbind)
+
+    p_gc = sub.add_parser("gc", help="Archive settled rounds without deleting their files")
+    gc_scope = p_gc.add_mutually_exclusive_group()
+    gc_scope.add_argument("--project")
+    gc_scope.add_argument("--all", action="store_true")
+    p_gc.add_argument("--older-than-days", type=int, default=30)
+    p_gc.add_argument("--apply", action="store_true")
+    p_gc.add_argument("--json", action="store_true")
+    p_gc.set_defaults(func=cmd_gc)
+
+    p_migrate = sub.add_parser("migrate", help="Copy settled legacy projects to the external runtime root")
+    p_migrate.add_argument("--from", required=True, dest="source")
+    p_migrate.add_argument("--apply", action="store_true")
+    p_migrate.add_argument("--json", action="store_true")
+    p_migrate.set_defaults(func=cmd_migrate)
+
+    p_prep = sub.add_parser("prepare-round", help="Allocate next unused round directory and task.md/report.md paths")
+    p_prep.add_argument("--project", required=True)
+    p_prep.add_argument("--mode", choices=["design", "impl", "review", "custom"], default="impl")
+    p_prep.add_argument("--batch-id", help="Optional logical batch ID for tracking max_auto_loops (locked once set)")
+    p_prep.add_argument("--round-id", help="Optional explicit round id (default: auto next unused round-NNN)")
+    p_prep.add_argument("--profile", metavar="NAME", help="Workflow profile to pin in this round")
+    p_prep.add_argument("--task-file", help="Copy initial task.md content from this file")
+    p_prep.add_argument("--task-text", help="Write initial task.md content directly")
+    p_prep.add_argument("--json", action="store_true")
+    p_prep.set_defaults(func=cmd_prepare_round)
+
+    p_disp = sub.add_parser("dispatch", help="Queue task to Codex Desktop and wait via kqueue until completion")
+    p_disp.add_argument("--project", required=True)
+    p_disp.add_argument(
+        "--mode",
+        choices=["design", "impl", "review", "custom"],
+        default=None,
+        help="Dispatch mode (inherits locked round_meta.json mode; required for legacy rounds without round_meta.json)",
+    )
+    p_disp.add_argument("--batch-id", help="Logical batch ID for rework loop tracking (must match round_meta.json if locked)")
+    p_disp.add_argument("--profile", metavar="NAME", help="Workflow profile for a new round; must match any pinned profile")
+    p_disp.add_argument("--rework", action="store_true", help="Reserve/count this dispatch against max_auto_loops")
+    p_disp.add_argument("--round-id", help="Use an existing prepared round id (or allocate next unused round-NNN)")
+    p_disp.add_argument("--task-file", help="Path to Markdown task instruction file")
+    p_disp.add_argument("--task-text", help="Inline task content to write into round task.md")
+    p_disp.add_argument("--report-file", help="Override output report.md path")
+    p_disp.add_argument("--raw-message", help="Send a short raw message with the default profile (disallowed on prepared design/review rounds)")
+    p_disp.add_argument("--dry-run", action="store_true", help="Preview validation and queue message without writing or sending anything")
+    p_disp.add_argument(
+        "--allow-repo-mismatch",
+        action="store_true",
+        help="Explicitly allow dispatching a prepared round onto a different rebound repository",
+    )
+    p_disp.add_argument(
+        "--allow-resume",
+        action="store_true",
+        help="Pass --resume to codex queue (permitted ONLY when writer lock is confirmed `idle`; refused on `active`/`probe_failed`)",
+    )
+    p_disp.add_argument("--no-wait", action="store_true", help="Queue message and return immediately without watching")
+    p_disp.add_argument("--timeout", type=float, default=14400.0, help="Max wait seconds (default: 4h)")
+    p_disp.add_argument("--start-timeout", type=float, default=120.0, help="Idle queue-not-consumed watchdog seconds")
+    p_disp.add_argument("--correlation-grace", type=float, default=30.0, help="Grace seconds after queue drain before reporting uncorrelated")
+    p_disp.add_argument("--json", action="store_true")
+    p_disp.set_defaults(func=cmd_dispatch)
+
+    p_watch = sub.add_parser("watch", help="Passively watch for next Codex completion or resume an in-flight round")
+    p_watch.add_argument("--project", required=True)
+    p_watch.add_argument("--resume-inflight", action="store_true", help="Resume watching from persisted in-flight record")
+    p_watch.add_argument("--round-id", help="Specific in-flight round id to resume (defaults to highest dispatch_seq)")
+    p_watch.add_argument(
+        "--reverify-report",
+        action="store_true",
+        help="Re-verify report.md freshness on an already finalized task_complete round (preserves initial_delivery_status)",
+    )
+    p_watch.add_argument("--from-offset", type=int, help="Explicit rollout byte offset to start scanning from")
+    p_watch.add_argument("--report-file", help="Optional report.md path to read on completion")
+    p_watch.add_argument("--timeout", type=float, default=14400.0)
+    p_watch.add_argument("--start-timeout", type=float, default=120.0)
+    p_watch.add_argument("--correlation-grace", type=float, default=30.0)
+    p_watch.add_argument("--json", action="store_true")
+    p_watch.set_defaults(func=cmd_watch)
+
+    return p
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command not in ("doctor", "projects", "new-task", "archive") and (args.command != "list" or args.bridges_dir is not None):
+            args.bridges_dir = _resolve_runtime_root(
+                args.bridges_dir, args.codex_home, migration=args.command in ("migrate", "list"),
+            )
+        return args.func(args)
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,277 @@
+#!/usr/bin/env bash
+set -eu
+
+exec python3 -B - "${BASH_SOURCE[0]}" "$@" <<'PY'
+import argparse
+from contextlib import contextmanager
+import ctypes
+import fcntl
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+
+
+NAME = "codex-desktop-bridge"
+REPOSITORY = "https://github.com/91wan/codex-desktop-bridge"
+DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+TEMPLATE_PATH = Path("skills") / NAME / "templates"
+MANIFEST_KEYS = {
+    "name", "displayName", "description", "version", "author", "homepage",
+    "repository", "logo", "suggestedPrompts", "disabled",
+}
+# Leaves are files. A staged copy includes only these named paths.
+PAYLOAD = {
+    "plugin.json": None,
+    "LICENSE": None,
+    "README.md": None,
+    "README.zh-CN.md": None,
+    "assets": {"logo.svg": None},
+    "skills": {
+        NAME: {
+            "SKILL.md": None,
+            "__init__.py": None,
+            "bridge.py": None,
+            "references": {"protocol.md": None, "recovery.md": None},
+            "templates": {
+                "design_task.md": None,
+                "impl_task.md": None,
+                "review_task.md": None,
+                "report_template.md": None,
+                "profiles": {"pr-review-loop.md": None},
+            },
+        },
+    },
+}
+
+
+@contextmanager
+def open_directory(path, parent_fd=None):
+    fd = os.open(path, DIRECTORY_FLAGS, dir_fd=parent_fd)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def file_bytes(fd, name):
+    original = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    if not stat.S_ISREG(original.st_mode) or original.st_nlink != 1:
+        raise ValueError(f"Expected a regular, single-link payload file at {name}")
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd), "rb") as stream:
+        if fingerprint(os.fstat(stream.fileno())) != fingerprint(original):
+            raise ValueError(f"Payload file changed while opening {name}")
+        data = stream.read()
+        if fingerprint(os.fstat(stream.fileno())) != fingerprint(original):
+            raise ValueError(f"Payload file changed while reading {name}")
+        return data
+
+
+def read_tree(fd, allowed, path, *, exact, allow_previous):
+    if allow_previous and path == TEMPLATE_PATH and "profiles" not in os.listdir(fd):
+        allowed = {name: subtree for name, subtree in allowed.items() if name != "profiles"}
+    if exact and set(os.listdir(fd)) != set(allowed):
+        raise ValueError(f"Unexpected or missing files at {path}")
+    for name, subtree in allowed.items():
+        child = path / name
+        if subtree is None:
+            yield child, file_bytes(fd, name)
+        else:
+            with open_directory(name, fd) as child_fd:
+                yield from read_tree(child_fd, subtree, child, exact=exact, allow_previous=allow_previous)
+
+
+def read_package(path, parent_fd=None, *, exact=False, allow_previous=False):
+    with open_directory(path, parent_fd) as fd:
+        if exact and ".git" in os.listdir(fd):
+            raise ValueError("Git checkout detected. Manage this checkout with Git or move it first.")
+        payload = dict(read_tree(fd, PAYLOAD, Path(), exact=exact, allow_previous=allow_previous))
+        manifest = json.loads(payload[Path("plugin.json")])
+        if (
+            not isinstance(manifest, dict)
+            or set(manifest) != MANIFEST_KEYS
+            or manifest["name"] != NAME
+            or manifest["displayName"] != "Codex Desktop Bridge"
+            or manifest["author"] != {"name": "91wan", "url": "https://github.com/91wan"}
+            or manifest["homepage"] != REPOSITORY
+            or manifest["repository"] != REPOSITORY
+            or manifest["logo"] != "assets/logo.svg"
+        ):
+            raise ValueError("Package manifest does not identify Codex Desktop Bridge")
+        for field in ("version", "description"):
+            if not isinstance(manifest[field], str) or not manifest[field].strip():
+                raise ValueError(f"Package manifest requires a nonempty {field}")
+        prompts = manifest["suggestedPrompts"]
+        if (
+            not isinstance(manifest["disabled"], bool)
+            or not isinstance(prompts, list)
+            or not 1 <= len(prompts) <= 3
+            or any(not isinstance(prompt, str) or not prompt.strip() for prompt in prompts)
+            or len(set(prompts)) != len(prompts)
+        ):
+            raise ValueError("Package manifest has invalid disabled or suggestedPrompts fields")
+        return payload, manifest
+
+
+def fingerprint(info):
+    if info is None:
+        return None
+    return info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def target_info(parent_fd):
+    try:
+        return os.stat(NAME, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def verify_target(plugins, parent_fd, original):
+    if original is None:
+        return
+    try:
+        if stat.S_ISLNK(original.st_mode):
+            source = (plugins / os.readlink(NAME, dir_fd=parent_fd)).resolve(strict=True)
+            _, manifest = read_package(source, allow_previous=True)
+        elif stat.S_ISDIR(original.st_mode):
+            _, manifest = read_package(NAME, parent_fd, exact=True, allow_previous=True)
+        else:
+            raise ValueError("Expected a packaged directory or a development link")
+        return manifest["disabled"]
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise ValueError(f"Refusing to modify unrecognized target {plugins / NAME}. {exc}") from exc
+
+
+def check_target(parent_fd, original):
+    current = target_info(parent_fd)
+    if fingerprint(current) != fingerprint(original):
+        raise ValueError("The plugin target changed during installation. Retry after checking it.")
+
+
+def rename_entry(src_fd, src, dst_fd, dst, *, swap=False):
+    # An exclusive rename protects occupied targets. An atomic swap keeps an
+    # existing install visible until the complete replacement is ready.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin":
+        rename = libc.renameatx_np
+        flag = 0x00000002 if swap else 0x00000004  # RENAME_SWAP / RENAME_EXCL
+    elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        rename = libc.renameat2
+        flag = 0x2 if swap else 0x1  # RENAME_EXCHANGE / RENAME_NOREPLACE
+    else:
+        raise ValueError("This system does not support the installer's atomic rename operations")
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(src_fd, os.fsencode(src), dst_fd, os.fsencode(dst), flag) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(dst))
+
+
+def scopes_overlap(source, target):
+    def directory_entry(path):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        return info.st_dev, info.st_ino
+
+    source_entry = directory_entry(source)
+    target_entry = directory_entry(target)
+    return (
+        source.is_relative_to(target)
+        or target.is_relative_to(source)
+        or source_entry is not None and any(source_entry == directory_entry(path) for path in target.parents)
+        or target_entry is not None and any(target_entry == directory_entry(path) for path in (source, *source.parents))
+    )
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(prog="install.sh", description="Install the native Antigravity plugin.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dev", action="store_true", help="Link to a development checkout")
+    mode.add_argument("--uninstall", action="store_true", help="Remove a verified install")
+    parser.add_argument("--source", type=Path, help="Source repository or extracted package directory")
+    parser.add_argument("--plugins-dir", type=Path, help="Antigravity plugins directory")
+    return parser.parse_args(sys.argv[2:])
+
+
+def main():
+    args = parse_args()
+    home = Path.home()
+    config = home / ".gemini" / "config"
+    legacy = config / "skills" / "codex-bridge"
+    if os.path.lexists(legacy):
+        print(f"Legacy skill detected at {legacy}. Review and move it yourself to avoid a duplicate skill.", file=sys.stderr)
+
+    plugins = args.plugins_dir or Path(os.environ.get("ANTIGRAVITY_PLUGINS_DIR") or config / "plugins")
+    plugins = plugins.expanduser().resolve()
+    destination = plugins / NAME
+    if args.uninstall:
+        if not plugins.exists():
+            print(f"No installation at {destination}")
+            return
+    else:
+        given = (args.source or Path(sys.argv[1]).resolve().parent.parent).expanduser()
+        given = Path(os.path.abspath(given))
+        source = given.resolve(strict=True)
+        if scopes_overlap(given, destination) or scopes_overlap(source, destination):
+            raise ValueError("Source and plugin destination must be separate trees")
+        payload, manifest = read_package(source)
+        plugins.mkdir(parents=True, exist_ok=True)
+
+    with open_directory(plugins) as parent_fd:
+        fcntl.flock(parent_fd, fcntl.LOCK_EX)
+        original = target_info(parent_fd)
+        installed_disabled = verify_target(plugins, parent_fd, original)
+        if args.uninstall and (original is None or stat.S_ISLNK(original.st_mode)):
+            check_target(parent_fd, original)
+            if original is None:
+                print(f"No installation at {destination}")
+            else:
+                os.unlink(NAME, dir_fd=parent_fd)
+                print(f"Removed development link {destination}")
+            return
+
+        setting_notice = None
+        if not args.uninstall and installed_disabled is not None and installed_disabled != manifest["disabled"]:
+            previous = json.dumps(installed_disabled)
+            if args.dev:
+                linked = json.dumps(manifest["disabled"])
+                setting_notice = f"The development link uses the checkout's disabled={linked} (previously disabled={previous})."
+            else:
+                manifest["disabled"] = installed_disabled
+                payload[Path("plugin.json")] = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+                setting_notice = f"Preserved the installed manifest's disabled={previous}."
+
+        with tempfile.TemporaryDirectory(prefix=f".{NAME}-", dir=plugins) as temporary:
+            stage = Path(temporary)
+            with open_directory(stage) as stage_fd:
+                if args.uninstall:
+                    check_target(parent_fd, original)
+                    rename_entry(parent_fd, NAME, stage_fd, NAME)
+                else:
+                    replacement = stage / NAME
+                    if args.dev:
+                        replacement.symlink_to(source, target_is_directory=True)
+                    else:
+                        for path, data in payload.items():
+                            output = replacement / path
+                            output.parent.mkdir(parents=True, exist_ok=True)
+                            output.write_bytes(data)
+                    if original is not None and installed_disabled != verify_target(plugins, parent_fd, original):
+                        raise ValueError("The installed disabled setting changed during installation. Retry after checking it.")
+                    check_target(parent_fd, original)
+                    rename_entry(stage_fd, NAME, parent_fd, NAME, swap=original is not None)
+        if setting_notice is not None:
+            print(setting_notice, file=sys.stderr)
+        action = "Removed" if args.uninstall else "Linked" if args.dev else "Installed"
+        print(f"{action} {destination}")
+
+
+try:
+    main()
+except (OSError, ValueError, RuntimeError) as exc:
+    sys.exit(f"install.sh: {exc}")
+PY

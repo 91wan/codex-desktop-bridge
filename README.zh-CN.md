@@ -1,0 +1,161 @@
+# Codex Desktop Bridge
+
+[English](https://github.com/91wan/codex-desktop-bridge/blob/main/README.md#english)
+
+Codex Desktop Bridge 是 Antigravity 的原生插件，可以把任务派发给 **正在使用的 Codex Desktop 聊天**，并在 Antigravity 中审核。桥接工具通过 `codex queue` 发送简短触发消息，再用 macOS `kqueue` 监听会话日志，把关联轮次的结果交给 Antigravity 后台任务。用户可在 Desktop 界面查看执行进度，Codex 也能继续使用所绑定会话的上下文。
+
+| 工作方式 | 任务运行位置 | 审核如何开始 |
+| --- | --- | --- |
+| Codex Desktop Bridge | 正在使用的 Codex Desktop 聊天 | Antigravity 收到关联轮次的完成事件 |
+| 手动复制粘贴 | 操作者选中的聊天 | 操作者转发指令和结果 |
+| 无界面的 `codex exec` 封装 | 终端或 CI 进程 | 封装程序收集输出和退出状态 |
+
+### 架构
+
+```mermaid
+flowchart LR
+    subgraph Control[控制面]
+        A[Antigravity] --> B[桥接 CLI]
+        B -->|codex queue| C[Codex Desktop 聊天]
+        B -->|后台任务结果| A
+    end
+    subgraph Data[仓库外数据面]
+        H[任务和报告 Markdown]
+        S[项目状态和轮次记录]
+        L[Codex 会话日志]
+    end
+    B --> H
+    B --> S
+    C --> H
+    C --> L
+    L -->|macOS kqueue| B
+```
+
+默认运行目录为 `~/.local/share/codex-desktop-bridge`，各项目的绑定及交接文件存放在 `projects/<project>` 下。可以通过 `CODEX_DESKTOP_BRIDGE_HOME` 或全局选项 `--bridges-dir` 指定其他 Git 工作树之外的目录。
+
+### 30 秒安装
+
+在 macOS 上准备 Antigravity、Codex Desktop 和 Python 3.10 或更高版本。克隆源码后运行复制安装。
+
+```bash
+git clone https://github.com/91wan/codex-desktop-bridge.git
+cd codex-desktop-bridge
+bash scripts/install.sh
+```
+
+默认插件目录为 `~/.gemini/config/plugins`。可以通过 `ANTIGRAVITY_PLUGINS_DIR` 或 `--plugins-dir` 修改。用 `--source` 可指定其他源码检出目录或解压后的包。
+
+也可以直接克隆到插件目录，由 Git 管理。
+
+```bash
+plugins_dir="${ANTIGRAVITY_PLUGINS_DIR:-$HOME/.gemini/config/plugins}"
+mkdir -p "$plugins_dir"
+git clone https://github.com/91wan/codex-desktop-bridge.git "$plugins_dir/codex-desktop-bridge"
+```
+
+开发时可在插件目标目录之外保留源码，然后运行 `bash scripts/install.sh --dev` 创建链接。从源码目录运行 `bash scripts/install.sh --uninstall` 可移除已验证的复制安装或开发链接。直接克隆的目录由 Git 管理。若安装器提示存在旧 skill，先检查并自行移出旧目录，再使用新插件。
+
+复制升级会保留已安装清单中的 `disabled` 设置。开发链接使用所指向源码的设置，两者不同时安装器会提示。Antigravity 中已保存的插件设置优先于清单。
+
+安装后检查运行条件。
+
+```bash
+plugin_dir="${ANTIGRAVITY_PLUGINS_DIR:-$HOME/.gemini/config/plugins}/codex-desktop-bridge"
+bridge() { python3 -B "$plugin_dir/skills/codex-desktop-bridge/bridge.py" "$@"; }
+bridge doctor
+```
+
+脚本可使用 `bridge doctor --json` 获取本地只读诊断结果。根据提示处理缺少的前置条件。也可在源码目录运行 `python3 -m pip install .`，在当前 Python 环境安装 `codex-desktop-bridge` 命令。
+
+### 快速上手
+
+打开 Antigravity 聊天，直接用自然语言提出请求。
+
+> 你来负责架构设计和审核，在 Codex 的 `<项目名>` 项目下新建一个 Codex Desktop 任务，并推进实现和审核。
+
+Antigravity 会检查就绪状态，并在有符合条件的 launcher 时自动创建并绑定正在运行的 Codex Desktop 聊天、派发 Markdown 交接任务、通过 `kqueue` 等待完成，再审查代码差异。需要直接使用命令行时，按下方步骤操作即可。
+
+1. 用 `projects` 查询 Desktop 项目 ID，用 `status --all` 查找本机 launcher 绑定。轮次已收尾且队列为空时，可以用它的桥接键创建并绑定新聊天，省去手动发送确认消息。
+
+    ```bash
+    bridge projects
+    bridge status --all
+    bridge new-task --codex-project-id PROJECT_ID --project example-project --via existing-launcher --json
+    ```
+
+    超时或结果不明确时，沿用原选择参数并加 `--resume-relay`，继续核验同一个请求。发出请求之前若没有符合条件的 launcher，可用 Desktop 链接进行引导式绑定。
+
+    ```bash
+    bridge new-task --codex-project-id PROJECT_ID --project example-project --wait
+    ```
+
+    打开命令显示的链接，在 Codex Desktop 核对工作目录，并将预填的确认文本作为首条消息发送。可加 `--open` 直接唤起 Desktop，或省略 `--wait` 以获取链接和稍后核验绑定所需的信息。项目有多个根目录时加 `--root PATH`。要直接选择目录，用 `--cwd PATH` 替换 `--codex-project-id`。
+
+    如需绑定已有会话，在其工作目录内运行下列命令，并把 `THREAD_ID` 换成 `list` 返回的会话 ID。
+
+    ```bash
+    repo="$PWD"
+    bridge list --cwd "$repo"
+    bridge bind --project example-project --thread THREAD_ID --repo "$repo"
+    ```
+
+    超时恢复及共用根目录的处理见[交接协议](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/references/protocol.md)。
+
+2. 创建轮次，将目标、范围和验收条件写入返回的 `task_path`。
+
+    ```bash
+    bridge prepare-round --project example-project --mode impl
+    ```
+
+3. 使用 `prepare-round` 返回的轮次 ID 派发。在 Antigravity 中，将 `dispatch` 作为后台任务运行，收到完成通知后继续审核。验收前核对交付报告、实际改动和测试结果。
+
+    ```bash
+    bridge dispatch --project example-project --round-id ROUND_ID
+    ```
+
+4. 用 `watch` 监听已在 Desktop 中发出的工作。派发后若中断，按轮次 ID 继续监听原记录。
+
+    ```bash
+    bridge watch --project example-project
+    bridge watch --project example-project --resume-inflight --round-id ROUND_ID
+    ```
+
+5. 用户要求归档已收尾的 Desktop 聊天时，指定其桥接键和另一条符合条件的 launcher。归档成功后会解除绑定并保留轮次历史。结果不明确时，沿用原选择参数并加 `--resume-relay`。只需解除已收尾项目的绑定时，可用 `unbind`。先用 `gc` 预览可归档轮次，核对后再加 `--apply`。
+
+    ```bash
+    bridge status --all
+    bridge archive --project example-project --via existing-launcher --json
+    bridge unbind --project example-project
+    bridge gc --project example-project --older-than-days 30
+    ```
+
+### 工作流配置与派发预览
+
+用 `bind --default-profile NAME` 为桥接项目设置默认工作流。给 `prepare-round` 或未经准备的 `dispatch` 加 `--profile NAME`，可为单个轮次指定工作流。内置 `default` 沿用标准模式指令，`pr-review-loop` 提供隔离工作树、独立审查和测试证据的流程。自定义配置用 UTF-8 Markdown 编写，最大 64 KiB，保存在所选运行目录的 `$CODEX_DESKTOP_BRIDGE_HOME/profiles/NAME.md`。
+
+```bash
+bridge prepare-round --project example-project --mode impl --profile pr-review-loop
+bridge dispatch --project example-project --round-id ROUND_ID --dry-run --json
+```
+
+已准备轮次的工作流快照保存在 `round_meta.json`，修改配置原件会影响之后的轮次。`--dry-run` 核对当前绑定、轮次和配额，再显示该预览令牌对应的实际消息文本。自动选出的轮次 ID 和预览令牌都是暂定值。确认预览后，去掉 `--dry-run` 即可派发。
+
+### 安全边界
+
+- 派发前核对绑定的工作区和聊天。任务 Markdown 和诊断输出默认留在本机，分享前先检查内容。
+- 大范围改动先走 `design` 并审核方案，再派发实施。独立核验报告和测试证据。
+- 派发结果不确定时按原轮次 ID 恢复检查，再决定是否重试。桥接工具使用短令牌关联 Desktop 中的执行轮次。
+- 自动返工时使用 `--rework --batch-id BATCH_ID`，让桥接工具执行该绑定的返工轮次上限。破坏性操作或外部写入须明确授权。
+
+[Skill 指南](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/SKILL.md)提供交接协议和[故障恢复说明](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/references/recovery.md)。
+
+### 路线图与测试
+
+v2 桥接功能支持 macOS，欢迎提交 Linux `inotify` 支持的 PR。
+
+```bash
+python3 -B -m unittest discover -s tests -v
+bash -n scripts/install.sh
+```
+
+[MIT 许可证](https://github.com/91wan/codex-desktop-bridge/blob/main/LICENSE)

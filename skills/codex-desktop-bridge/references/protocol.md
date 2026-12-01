@@ -1,0 +1,66 @@
+# Handoff protocol
+
+Use the CLI next to the loaded skill. The external runtime root defaults to `~/.local/share/codex-desktop-bridge`. After `prepare-round`, use the returned paths for the task and report. The target Git repository stays available for implementation and independent review.
+
+## Find a Desktop Project and bind a new chat
+
+`projects --json` reads the Desktop Project catalog from a private, read-only Codex state snapshot. It retains Projects with duplicate names and lists missing roots. Active thread counts include top-level, unarchived sessions from recognized Desktop sources. A recorded Project ID determines membership. When the ID is null or the column is unavailable, the count uses the session's canonical working directory.
+
+Select a Project by exact name with `--codex-project` or by ID with `--codex-project-id`. Use the ID when names repeat and specify `--root PATH` when the Project lists multiple roots. Use `--cwd PATH` to select an existing directory directly. Desktop may ask to register an unfamiliar directory.
+
+### Create or archive through a Desktop launcher
+
+```text
+new-task (--codex-project NAME | --codex-project-id ID) --project PROJECT --via LAUNCHER
+  [--root PATH] [--model MODEL] [--thinking EFFORT] [--title TITLE] [--timeout SECONDS] [--json]
+new-task (--codex-project NAME | --codex-project-id ID) --project PROJECT --via LAUNCHER
+  --resume-relay [--root PATH] [--timeout SECONDS] [--json]
+archive --project PROJECT --via LAUNCHER [--resume-relay] [--timeout SECONDS] [--json]
+```
+
+Use `--via` with the default local Desktop Codex home and an existing launcher binding in the same bridge runtime. A new submission requires a verified active Desktop writer, a unique launcher binding, settled rounds, and a readable empty queue. The target for creation must be a saved single-root Project with unique ownership of the canonical root. The launcher resolves that same root in the local native catalog, using the native project ID there. For `--via`, omit `--cwd`, `--open`, and `--wait`. `--root` checks the selected Project's single root.
+
+An optional model ID starts with a letter or digit and continues with letters, digits, dots, underscores, or hyphens. Thinking accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `ultra`. Use a nonempty, single-line title free of control characters. Desktop determines available combinations and normalizes titles. The bridge verifies explicit settings before binding. Omitted settings use Desktop defaults. A positive finite `--timeout` shares one deadline across submission, watching, and readback, with a 180-second default. A resume uses the saved request and can use a fresh observation budget.
+
+The bridge reserves a dedicated launcher round and queues one task without `--resume`. That round runs the fixed native operation for the exact target. The bridge validates the original launcher execution and report against the same round. Creation also requires the exact native prompt in the child rollout, a fresh local Desktop row, unique matching evidence across candidates, and the requested settings. When the verified launcher result precedes the child’s SQLite or rollout records, the bridge waits for those records within the same deadline. Binding succeeds after the native evidence is verified and committed to the target slot.
+
+`archive` requires a settled bound target with an idle writer and a readable empty queue. Use a distinct launcher and target. An archive requests `archived=true` in Desktop. The bridge verifies that the exact target row stores the integer `1` for `archived`, then clears the active binding and preserves the round history. A settled target already verified as archived can clear its binding idempotently. For a timeout or an uncertain outcome, follow the [recovery instructions](recovery.md).
+
+The direct G1 canary exercised native create, the resulting SQLite and rollout records, one queue wake-up on the new chat, and integer archive readback. Live `--via` end-to-end verification is a separate check of the reserved launcher path and its tool records.
+
+### Create with the Desktop link
+
+Without `--via`, `new-task` returns a `codex://` link, a confirmation prompt, a `request_id` and `requested_at_ms`. Use the prompt as the first message in the new chat. `--open` launches the link in the verified local Desktop app using the default Desktop Codex home. `--wait` observes local changes with kqueue and waits up to 180 seconds by default. Set `--timeout SECONDS` with `--wait` to change the deadline. With JSON output, the wait prints the initial link guidance to stderr and the final result to stdout. Formal work starts with a Markdown handoff after binding.
+
+Automatic binding checks the new chat's UUID, Desktop provenance, exact working directory, and matching first-message nonce in Codex state and the rollout log. With a Project selector, a recorded Project ID must match. A null ID allows binding when the selected root belongs to exactly one Project. For Projects that share a root and whose chats lack a recorded Project ID, verify the intended chat manually. An existing binding can be reused with the same thread, workspace and Codex home after its rounds settle.
+
+After a timeout (exit 3), find the chat's UUID and repeat the original target and root options with `--attach-thread UUID --request-id REQUEST_ID --created-after REQUESTED_AT_MS`. If proof is insufficient, confirm the chat and directory in Desktop and use `bind --project PROJECT --thread UUID --repo PATH`.
+
+## Allocate and dispatch
+
+| Mode | Use | Delivery |
+| --- | --- | --- |
+| `design` | Significant architecture, cross-module work, or migration | Design report with alternatives, constraints, and verification plan |
+| `impl` | Scoped implementation, or work against an approved design | Implementation, test evidence, and a report |
+| `review` | Independent review of an exact worktree or candidate | Review report with findings and supporting evidence |
+| `custom` | Another authorized handoff with explicit scope | Deliverables described in the task |
+
+For significant changes, approve the plan and reference its report in a separate implementation round. For every mode, state the target, permissions, deliverables, and verification commands in `task.md`. Use `--batch-id BATCH_ID` when preparing related rounds. Dispatch inherits a prepared round’s locked mode and batch.
+
+### Pin a workflow profile
+
+For a new round, the CLI uses `--profile NAME`, then the binding’s `default_profile`, then `default`. Set the project default with `bind --default-profile NAME`. The reserved `default` uses the standard mode prompts, and `pr-review-loop` provides a generic review workflow. Save custom profiles as UTF-8 Markdown under `$CODEX_DESKTOP_BRIDGE_HOME/profiles/NAME.md` in the selected runtime root. Files must have visible content and fit within 64 KiB.
+
+`prepare-round` or the first live dispatch pins the profile name, digest, and text in `round_meta.json`. The bridge validates the digest on dispatch and retries using this snapshot. A conflicting `--profile` is rejected. Older metadata uses `default` when no profile was recorded. In a non-default round, the dispatch message directs Codex to `profile.text`. The selected mode and the task’s authorized scope still govern execution. Use `--raw-message` only with an effective `default` profile and a mode that permits it.
+
+### Preview dispatch
+
+`dispatch --dry-run --json` validates the binding, round, paths, profile, and rework quota and returns the formatted message. Omit `--json` for a readable preview. The preview uses read-only checks and stops if the project lock is busy or the records need reconciliation. `--allow-resume` requires a confirmed idle Desktop writer. The token is provisional, and an automatically selected round ID may change before live dispatch.
+
+Dispatch attaches the watcher before submitting the correlated queue trigger. Use Antigravity’s background task mechanism and wait for its completion notification. The bridge’s default timeout is four hours. Choose background and CLI timeouts that cover the expected queue wait plus execution time.
+
+## Review and rework
+
+Check the returned status and delivery fields. For design and review, confirm a verified fresh report. Inspect the actual diff and test results before accepting implementation. Automatic rework uses a new round with `--rework --batch-id BATCH_ID` in the same batch. The binding’s default automatic rework limit is three. Ask for a decision if the limit is reached.
+
+Dispatch normally uses the live Desktop writer. Use `--allow-resume` only with a confirmed idle writer and a task that calls for resume. Seek explicit authorization for publication, deployment, destructive changes, and other external writes.

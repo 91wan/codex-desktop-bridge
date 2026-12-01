@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title">
+  <title id="title">Codex Desktop Bridge</title>
+  <rect x="27" y="27" width="202" height="202" rx="48" fill="#101D31" stroke="#81DDF4" stroke-width="6"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="12">
+    <path d="M72 110h113m-21-21 21 21-21 21" stroke="#87E7FF"/>
+    <path d="M184 146H71m21-21-21 21 21 21" stroke="#FFF4DD"/>
+  </g>
+</svg>

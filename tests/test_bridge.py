@@ -1,0 +1,2148 @@
+#!/usr/bin/env python3
+"""Exhaustive unit & adversarial regression tests for codex_bridge.bridge (all 9 P1 + 7 P2)."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import io
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+from urllib.parse import unquote, urlsplit
+
+from _loader import bridge
+
+
+def _seed_queue_db(codex_home: Path, rows: list[tuple[str, str, str, int]]) -> Path:
+    qdb = codex_home / "queue_1.sqlite"
+    conn = sqlite3.connect(qdb)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS queued_items "
+        "(id TEXT PRIMARY KEY, thread_id TEXT, payload_json TEXT, queue_order INT, created_at_ms INT, updated_at_ms INT)"
+    )
+    conn.execute("DELETE FROM queued_items")
+    for msg_id, tid, payload, order in rows:
+        conn.execute(
+            "INSERT INTO queued_items VALUES (?, ?, ?, ?, 1, 1)",
+            (msg_id, tid, payload, order),
+        )
+    conn.commit()
+    conn.close()
+    return qdb
+
+
+def _seed_state_db(codex_home: Path, threads: list[tuple[str, str, str, str]]) -> Path:
+    sdb = codex_home / "state_5.sqlite"
+    conn = sqlite3.connect(sdb)
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS threads (
+            id TEXT, name TEXT, title TEXT, rollout_path TEXT, updated_at INT,
+            originator TEXT, source TEXT, cwd TEXT, first_user_message TEXT, archived INT
+        )"""
+    )
+    conn.execute("DELETE FROM threads")
+    for tid, name, rollout, cwd in threads:
+        conn.execute(
+            "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (tid, name, name, rollout, 1796048154, "Codex Desktop", "vscode", cwd, "hi", 0),
+        )
+    conn.commit()
+    conn.close()
+    return sdb
+
+
+class TestCliJsonFlags(unittest.TestCase):
+    def cli_payload(self, home: Path, runtime: Path, *args: str) -> dict:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = bridge.main([
+                "--codex-home", str(home), "--bridges-dir", str(runtime), *args,
+            ])
+        self.assertEqual(code, 0, stderr.getvalue())
+        self.assertEqual(stderr.getvalue(), "")
+        payload = json.loads(stdout.getvalue())
+        self.assertIsInstance(payload, dict)
+        return payload
+
+    def test_bind_and_prepare_round_json_flag_preserves_payload(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            home = root / "codex"
+            repo = root / "repo"
+            home.mkdir()
+            repo.mkdir()
+            rollout = home / "rollout-fixture-thread.jsonl"
+            rollout.write_text('{"type":"session_meta","payload":{"id":"fixture-thread"}}\n', encoding="utf-8")
+            _seed_state_db(home, [("fixture-thread", "Fixture", str(rollout), str(repo))])
+            bind_args = ("bind", "--project", "fixture", "--thread", "fixture-thread")
+            prepare_args = ("prepare-round", "--project", "fixture", "--mode", "impl")
+            with (
+                mock.patch.dict(os.environ, {"CODEX_BIN": "/usr/bin/true"}),
+                mock.patch.object(bridge, "now_iso", return_value="2026-01-01T00:00:00+00:00"),
+            ):
+                for args in (bind_args, prepare_args):
+                    command = args[0]
+                    with self.subTest(command=command):
+                        runtime = root / command
+                        payloads = []
+                        for flag in ((), ("--json",)):
+                            if command == "prepare-round":
+                                self.cli_payload(home, runtime, *bind_args)
+                            payloads.append(self.cli_payload(home, runtime, *args, *flag))
+                            # Start each invocation with fresh state at the same path.
+                            runtime.rename(root / f"{command}-{len(payloads)}")
+                        self.assertEqual(payloads[0], payloads[1])
+
+    def test_every_subcommand_declares_json_flag(self) -> None:
+        parser = bridge.build_parser()
+        subparsers = next(action for action in parser._actions if isinstance(action, argparse._SubParsersAction))
+        for command, subparser in subparsers.choices.items():
+            with self.subTest(command=command):
+                options = {option for action in subparser._actions for option in action.option_strings}
+                self.assertIn("--json", options)
+
+
+class TestRound2P1EventAndFingerprintFixes(unittest.TestCase):
+    def test_p1_1_short_file_append_does_not_replay_old_events(self) -> None:
+        """P1-1: growing a file from 85B -> 934B must verify True and NOT replay pre-watch task_complete."""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "rollout-short.jsonl"
+            old_line = json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t-old", "last_agent_message": "OLD"}}) + "\n"
+            p.write_text(old_line, encoding="utf-8")
+            self.assertLess(p.stat().st_size, 512)
+            offset = p.stat().st_size
+            fp = bridge.compute_file_fingerprint(p, offset)
+
+            # Append > 850 bytes BEFORE opening follower (growing past 512B)
+            with open(p, "ab") as f:
+                f.write((json.dumps({"type": "event_msg", "payload": {"type": "token_count", "pad": "a" * 800}}) + "\n").encode("utf-8"))
+                f.write((json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t-new", "last_agent_message": "NEW"}}) + "\n").encode("utf-8"))
+
+            self.assertTrue(bridge.verify_file_fingerprint(p, fp))
+            follower = bridge.RolloutFollower(p, offset, Path(tmp), "tid-s", expected_fingerprint=fp)
+            follower.open()
+            st = bridge.TurnWatchState(run_token=None)
+            try:
+                status = follower.wait_for_terminal(st, timeout_sec=3.0, start_timeout_sec=0)
+            finally:
+                follower.close()
+            self.assertEqual(status, "task_complete")
+            assert st.terminal_event is not None
+            self.assertEqual(st.terminal_event["payload"]["last_agent_message"], "NEW")
+
+    def test_p1_1_same_inode_mid_file_rewrite_preserving_head_512_is_detected(self) -> None:
+        """P1-1: rewriting same inode from 2380B -> 3435B while keeping first 512B identical is caught online."""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "rollout-rewrite.jsonl"
+            header = json.dumps({"type": "session_meta", "payload": {"id": "tid-rw", "pad": "H" * 600}}) + "\n"
+            body_old = json.dumps({"type": "event_msg", "payload": {"type": "token_count", "pad": "O" * 1700}}) + "\n"
+            p.write_text(header + body_old, encoding="utf-8")
+            offset = p.stat().st_size
+            self.assertGreater(offset, 2000)
+
+            follower = bridge.RolloutFollower(p, offset, Path(tmp), "tid-rw")
+            follower.open()
+            token = "proj:round-001:rw123"
+            st = bridge.TurnWatchState(run_token=token)
+
+            def rewrite_same_inode() -> None:
+                time.sleep(0.15)
+                # Keep identical header (>512B), rewrite rest in-place to a LARGER size with our token BEFORE old offset!
+                ev_user = json.dumps({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": f"[AGY-BRIDGE-RUN:{token}]"}],
+                        "internal_chat_message_metadata_passthrough": {"turn_id": "turn-rw"},
+                    },
+                }) + "\n"
+                ev_done = json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "turn-rw", "last_agent_message": "RW_OK"}}) + "\n"
+                pad_tail = json.dumps({"type": "event_msg", "payload": {"type": "token_count", "pad": "N" * 2400}}) + "\n"
+                with open(p, "r+b") as f:
+                    f.seek(0)
+                    f.truncate(0)
+                    f.write((header + ev_user + ev_done + pad_tail).encode("utf-8"))
+                    f.flush()
+
+            threading.Thread(target=rewrite_same_inode, daemon=True).start()
+            try:
+                status = follower.wait_for_terminal(st, timeout_sec=5.0, start_timeout_sec=4.0)
+            finally:
+                follower.close()
+            self.assertEqual(status, "task_complete")
+            assert st.terminal_event is not None
+            self.assertEqual(st.terminal_event["payload"]["last_agent_message"], "RW_OK")
+
+    def test_p1_2_rotation_preserves_confirmed_target_turn_id_and_resume_survives_gap(self) -> None:
+        """P1-2: token in old file + task_complete(target) ONLY in rotated new file completes cleanly online."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            p = tmp_path / "rollout-2026-11-30-tidrot2.jsonl"
+            p.write_text('{"type":"session_meta","payload":{"id":"tidrot2"}}\n', encoding="utf-8")
+            start_offset = p.stat().st_size
+
+            follower = bridge.RolloutFollower(p, start_offset, tmp_path, "tidrot2")
+            follower.open()
+            token = "proj:round-001:rotkeep"
+            st = bridge.TurnWatchState(run_token=token)
+            matched_ids: list[str] = []
+
+            def split_across_rotation() -> None:
+                time.sleep(0.1)
+                with open(p, "ab") as f:
+                    f.write((json.dumps({
+                        "type": "response_item",
+                        "payload": {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": f"[AGY-BRIDGE-RUN:{token}]"}],
+                            "internal_chat_message_metadata_passthrough": {"turn_id": "turn-persist"},
+                        },
+                    }) + "\n").encode("utf-8"))
+                    f.flush()
+                time.sleep(0.2)
+                # Rotate: rename old file away, wait 0.2s, create new file containing ONLY task_complete(turn-persist)
+                p.rename(tmp_path / "rollout-2026-11-30-tidrot2.jsonl.old")
+                time.sleep(0.2)
+                p.write_text(
+                    json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "turn-persist", "last_agent_message": "SPLIT_OK"}}) + "\n",
+                    encoding="utf-8",
+                )
+
+            threading.Thread(target=split_across_rotation, daemon=True).start()
+            try:
+                status = follower.wait_for_terminal(
+                    st,
+                    timeout_sec=5.0,
+                    start_timeout_sec=4.0,
+                    on_checkpoint=lambda cp: matched_ids.append(cp["target_turn_id"]),
+                )
+            finally:
+                follower.close()
+            self.assertEqual(status, "task_complete")
+            self.assertEqual(matched_ids, ["turn-persist"])
+            assert st.terminal_event is not None
+            self.assertEqual(st.terminal_event["payload"]["last_agent_message"], "SPLIT_OK")
+
+    def test_p1_2_resume_during_missing_file_gap_waits_and_recovers(self) -> None:
+        """P1-2: starting RolloutFollower when rollout path is momentarily missing waits for recreation."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            p = tmp_path / "rollout-gap-tidgap.jsonl"
+            # File does NOT exist yet at open() time!
+            follower = bridge.RolloutFollower(p, 0, tmp_path, "tidgap")
+            follower.open()
+            self.assertTrue(follower.pending_reopen)
+            st = bridge.TurnWatchState(run_token="proj:round-001:gap", target_turn_id="turn-gap", active_turns={"turn-gap"})
+
+            def recreate_later() -> None:
+                time.sleep(0.25)
+                p.write_text(
+                    json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "turn-gap", "last_agent_message": "GAP_OK"}}) + "\n",
+                    encoding="utf-8",
+                )
+
+            threading.Thread(target=recreate_later, daemon=True).start()
+            try:
+                status = follower.wait_for_terminal(st, timeout_sec=5.0, start_timeout_sec=3.0)
+            finally:
+                follower.close()
+            self.assertEqual(status, "task_complete")
+
+    def test_p1_3_pending_correlation_ignores_composer_upgrades_on_explicit_id_and_resolves_two_turn_abort(self) -> None:
+        """P1-3: no composer hijack, explicit-ID upgrade while pending, and 2-turn null-abort resolution."""
+        st = bridge.TurnWatchState(run_token="proj:round-002:corr")
+        # 1. Marker without turn_id -> enters pending_correlation
+        bridge.process_rollout_object(
+            {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "[AGY-BRIDGE-RUN:proj:round-002:corr]"}]}},
+            st,
+        )
+        self.assertTrue(st.pending_correlation)
+        self.assertIsNone(st.target_turn_id)
+
+        # 2. Manual composer turn starts & completes -> MUST NOT bind or complete!
+        bridge.process_rollout_object(
+            {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t-manual", "turn_attribution": {"turn_trigger": "composer"}}},
+            st,
+        )
+        self.assertIsNone(st.target_turn_id)
+        self.assertFalse(
+            bridge.process_rollout_object({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t-manual"}}, st)
+        )
+
+        # 3. Subsequent message with explicit turn_id upgrades pending_correlation -> target_turn_id!
+        bridge.process_rollout_object(
+            {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t-sibling", "turn_attribution": {"turn_trigger": "composer"}}},
+            st,
+        )
+        bridge.process_rollout_object(
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "[AGY-BRIDGE-RUN:proj:round-002:corr]"}],
+                    "internal_chat_message_metadata_passthrough": {"turn_id": "t-target"},
+                },
+            },
+            st,
+        )
+        self.assertEqual(st.target_turn_id, "t-target")
+        self.assertFalse(st.pending_correlation)
+
+        # 4. Both t-sibling and t-target are active; single turn_aborted(None) arrives -> snapshot saved
+        self.assertFalse(
+            bridge.process_rollout_object({"type": "event_msg", "payload": {"type": "turn_aborted", "turn_id": None, "reason": "interrupted"}}, st)
+        )
+        # 5. t-sibling completes -> remaining candidate is uniquely t-target -> terminates as turn_aborted!
+        self.assertTrue(
+            bridge.process_rollout_object({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t-sibling"}}, st)
+        )
+        self.assertEqual(st.terminal_status, "turn_aborted")
+
+    def test_p1_4_half_line_cut_at_start_offset_not_dropped(self) -> None:
+        """P1-4: snapping offset back to last newline ensures a straddling task_started is processed cleanly."""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "rollout-half.jsonl"
+            line1 = json.dumps({"type": "session_meta", "payload": {"id": "tid-h"}}) + "\n"
+            line2 = json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t-straddle"}}) + "\n"
+            # Write complete line1 + FIRST HALF of line2
+            p.write_bytes((line1 + line2[:35]).encode("utf-8"))
+            raw_off = p.stat().st_size
+            snapped = bridge.snap_offset_to_line_boundary(p, raw_off)
+            self.assertEqual(snapped, len(line1.encode("utf-8")))
+
+            # Historical scan sees complete lines before snapped; live follower starts at snapped
+            pre_active = bridge.scan_active_turns_before_offset(p, snapped)
+            self.assertEqual(pre_active, set())
+
+            follower = bridge.RolloutFollower(p, snapped, Path(tmp), "tid-h")
+            follower.open()
+            st = bridge.TurnWatchState(run_token="proj:round-001:half", active_turns=set(pre_active))
+            # First drain reads partial first half
+            for obj in follower.iter_new_objects(st):
+                bridge.process_rollout_object(obj, st)
+            self.assertEqual(st.active_turns, set())
+
+            # Finish writing second half of line2 -> follower MUST assemble and record t-straddle active!
+            with open(p, "ab") as f:
+                f.write(line2[35:].encode("utf-8"))
+                f.flush()
+            for obj in follower.iter_new_objects(st):
+                bridge.process_rollout_object(obj, st)
+            follower.close()
+            self.assertEqual(st.active_turns, {"t-straddle"})
+
+    def test_p1_5_background_token_count_does_not_reset_idle_since_and_grace_rechecks_queue(self) -> None:
+        """P1-5: 50ms token_count noise must NOT prevent queue_not_consumed; late queue presence overrides uncorrelated."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            p = tmp_path / "rollout-noise.jsonl"
+            p.write_text("", encoding="utf-8")
+            _seed_queue_db(tmp_path, [("msg-noise", "tid-noise", "{}", 0)])
+
+            follower = bridge.RolloutFollower(p, 0, tmp_path, "tid-noise")
+            follower.open()
+            st = bridge.TurnWatchState(run_token="proj:round-001:noise")
+            stop_noise = threading.Event()
+
+            def spam_token_count() -> None:
+                while not stop_noise.is_set():
+                    with open(p, "ab") as f:
+                        f.write((json.dumps({"type": "event_msg", "payload": {"type": "token_count"}}) + "\n").encode("utf-8"))
+                        f.flush()
+                    time.sleep(0.05)
+
+            th = threading.Thread(target=spam_token_count, daemon=True)
+            th.start()
+            try:
+                status = follower.wait_for_terminal(st, timeout_sec=2.5, start_timeout_sec=0.3, queued_msg_id="msg-noise")
+            finally:
+                stop_noise.set()
+                th.join(timeout=1.0)
+                follower.close()
+            self.assertEqual(status, "queue_not_consumed")
+
+        # Part B: initially absent -> row inserted during grace period -> final re-check returns queue_not_consumed!
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            p = tmp_path / "rollout-grace.jsonl"
+            p.write_text("", encoding="utf-8")
+            _seed_queue_db(tmp_path, [])
+
+            follower = bridge.RolloutFollower(p, 0, tmp_path, "tid-gr")
+            follower.open()
+            st = bridge.TurnWatchState(run_token="proj:round-001:gr")
+
+            def insert_during_grace() -> None:
+                time.sleep(0.35)
+                _seed_queue_db(tmp_path, [("msg-gr", "tid-gr", "{}", 0)])
+
+            threading.Thread(target=insert_during_grace, daemon=True).start()
+            try:
+                status = follower.wait_for_terminal(
+                    st,
+                    timeout_sec=5.0,
+                    start_timeout_sec=0.2,
+                    queued_msg_id="msg-gr",
+                    correlation_grace_sec=0.5,
+                )
+            finally:
+                follower.close()
+            self.assertEqual(status, "queue_not_consumed")
+
+    def test_p2_6_and_p2_7_single_huge_line_is_linear_and_non_object_json_does_not_crash(self) -> None:
+        """P2-6 & P2-7: 16 MiB single JSONL line splits in O(N) (<0.5s) and non-object JSON lines (`[]`) are skipped."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            p = tmp_path / "rollout-huge.jsonl"
+            # Put valid non-object JSON lines BEFORE our real events
+            huge_line = '{"type":"event_msg","payload":{"type":"token_count","blob":"' + ("Z" * (16 * 1024 * 1024)) + '"}}\n'
+            ev_done = json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t-h", "last_agent_message": "HUGE_OK"}}) + "\n"
+            p.write_bytes(b"[]\n123\n\"str\"\nnull\n" + huge_line.encode("utf-8") + ev_done.encode("utf-8"))
+
+            follower = bridge.RolloutFollower(p, 0, tmp_path, "tid-huge")
+            follower.open()
+            st = bridge.TurnWatchState(run_token=None)
+            t0 = time.monotonic()
+            try:
+                status = follower.wait_for_terminal(st, timeout_sec=5.0, start_timeout_sec=0)
+            finally:
+                follower.close()
+            elapsed = time.monotonic() - t0
+            self.assertEqual(status, "task_complete")
+            self.assertEqual(st.non_object_lines_skipped, 4)
+            self.assertLess(elapsed, 1.0, f"16 MiB single line took {elapsed:.3f}s")
+
+    def test_kqueue_handles_partial_line_writes_and_online_attrib_after_short_append(self) -> None:
+        """Verify live kqueue partial-line reassembly and zero replay on NOTE_ATTRIB after <512B->934B append."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            p = tmp_path / "rollout-part.jsonl"
+            old = json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t-pre", "last_agent_message": "PRE"}}) + "\n"
+            p.write_text(old, encoding="utf-8")
+            start_off = p.stat().st_size
+            self.assertLess(start_off, 512)
+
+            follower = bridge.RolloutFollower(p, start_off, tmp_path, "tid-part")
+            follower.open()
+            st = bridge.TurnWatchState(run_token=None)
+
+            def writer() -> None:
+                time.sleep(0.1)
+                # Grow past 512B with non-terminal noise, then trigger NOTE_ATTRIB via utime
+                with open(p, "ab") as f:
+                    f.write((json.dumps({"type": "event_msg", "payload": {"type": "token_count", "pad": "x" * 800}}) + "\n").encode("utf-8"))
+                    f.flush()
+                os.utime(p, None)
+                time.sleep(0.15)
+                ev = json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t-live", "last_agent_message": "LIVE_OK"}}) + "\n"
+                with open(p, "ab") as f:
+                    f.write(ev[:30].encode("utf-8"))
+                    f.flush()
+                time.sleep(0.1)
+                with open(p, "ab") as f:
+                    f.write(ev[30:].encode("utf-8"))
+                    f.flush()
+
+            threading.Thread(target=writer, daemon=True).start()
+            try:
+                status = follower.wait_for_terminal(st, timeout_sec=5.0, start_timeout_sec=0)
+            finally:
+                follower.close()
+            self.assertEqual(status, "task_complete")
+            assert st.terminal_event is not None
+            self.assertEqual(st.terminal_event["payload"]["last_agent_message"], "LIVE_OK")
+
+    def test_p1_3_busy_prior_turn_prevents_false_queue_not_consumed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            p = tmp_path / "rollout-busy.jsonl"
+            p.write_text(
+                json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "prior-turn"}}) + "\n",
+                encoding="utf-8",
+            )
+            start_off = p.stat().st_size
+            pre_active = bridge.scan_active_turns_before_offset(p, start_off)
+            _seed_queue_db(tmp_path, [("msg-busy", "tid-busy", "{}", 0)])
+
+            follower = bridge.RolloutFollower(p, start_off, tmp_path, "tid-busy")
+            follower.open()
+            token = "proj:round-001:busy123"
+            st = bridge.TurnWatchState(run_token=token, active_turns=pre_active)
+
+            def run_seq() -> None:
+                time.sleep(0.5)
+                lines = [
+                    json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "prior-turn"}}),
+                    json.dumps({
+                        "type": "response_item",
+                        "payload": {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": f"[AGY-BRIDGE-RUN:{token}]"}],
+                            "internal_chat_message_metadata_passthrough": {"turn_id": "our-turn"},
+                        },
+                    }),
+                    json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "our-turn", "last_agent_message": "AFTER_BUSY"}}),
+                ]
+                with open(p, "ab") as f:
+                    f.write(("\n".join(lines) + "\n").encode("utf-8"))
+                    f.flush()
+
+            threading.Thread(target=run_seq, daemon=True).start()
+            try:
+                status = follower.wait_for_terminal(st, timeout_sec=5.0, start_timeout_sec=0.25, queued_msg_id="msg-busy")
+            finally:
+                follower.close()
+            self.assertEqual(status, "task_complete")
+
+    def test_p1_4_queue_consumed_uncorrelated_and_unrelated_queue_item(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            p = tmp_path / "rollout-uncorr.jsonl"
+            p.write_text("", encoding="utf-8")
+            _seed_queue_db(tmp_path, [("msg-other", "tid-u", "{}", 0)])
+
+            follower = bridge.RolloutFollower(p, 0, tmp_path, "tid-u")
+            follower.open()
+            st = bridge.TurnWatchState(run_token="proj:round-001:uncorr")
+            try:
+                status = follower.wait_for_terminal(
+                    st, timeout_sec=6.0, start_timeout_sec=0.2, queued_msg_id="msg-target", correlation_grace_sec=0.3
+                )
+            finally:
+                follower.close()
+            self.assertEqual(status, "queue_consumed_uncorrelated")
+
+    def test_p2_8_sqlite_ro_uri_handles_hash_and_unicode_in_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            weird_home = Path(tmp) / "中文 codex#dir?%test"
+            weird_home.mkdir()
+            db_path = _seed_queue_db(weird_home, [("m1", "t1", "{}", 0)])
+            with bridge.open_ro_sqlite_snapshot(db_path) as conn:
+                self.assertEqual(conn.execute("SELECT id FROM queued_items").fetchall(), [("m1",)])
+                with self.assertRaises(sqlite3.OperationalError):
+                    conn.execute("CREATE TABLE bad(x INT)")
+            self.assertFalse((Path(tmp) / "中文 codex").exists())
+
+
+class TestLiveSQLiteSnapshots(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name).resolve()
+        self.home = self.base / "中文 # Codex"
+        self.runtime = self.base / "runtime"
+        self.repo = self.base / "repo"
+        self.repo.mkdir()
+        self.rollout = self.home / "sessions" / "2026" / "01" / "01" / "rollout-fixture-thread.jsonl"
+        self.rollout.parent.mkdir(parents=True)
+        self.rollout.write_text('{"type":"session_meta","payload":{"id":"fixture-thread"}}\n', encoding="utf-8")
+
+    def cli(self, *args: str) -> tuple[int, str, str]:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = bridge.main(["--codex-home", str(self.home), "--bridges-dir", str(self.runtime), *args])
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def copy_wal_fixture(self, staging: Path, sql: str, rows: list[tuple]) -> Path:
+        source = self.home / staging.name
+        with contextlib.closing(sqlite3.connect(staging)) as writer:
+            self.assertEqual(writer.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            self.assertEqual(writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone(), (0, 0, 0))
+            main_before_insert = staging.read_bytes()
+            writer.executemany(sql, rows)
+            writer.commit()
+            self.assertEqual(staging.read_bytes(), main_before_insert)
+            staging_wal = staging.with_name(staging.name + "-wal")
+            self.assertGreater(staging_wal.stat().st_size, 0)
+            shutil.copyfile(staging, source)
+            shutil.copyfile(staging_wal, source.with_name(source.name + "-wal"))
+        return source
+
+    @staticmethod
+    def db_signature(path: Path) -> tuple:
+        info = path.stat()
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_uid, info.st_gid,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns, hashlib.sha256(path.read_bytes()).hexdigest())
+
+    def test_public_commands_read_wal_without_opening_source_databases(self) -> None:
+        staging = self.base / "writer"
+        staging.mkdir()
+        nonce = "f1e7abcd"
+        token = f"audit:wal:{nonce}"
+        state = self.copy_wal_fixture(
+            _seed_state_db(staging, []), "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+                ("fixture-thread", "WAL alias", "WAL title", str(self.rollout), 10,
+                 "Codex Desktop", "vscode", str(self.repo), "fixture", 0),
+                ("sub-thread", "Subagent", "Subagent", str(self.rollout), 20,
+                 "Codex Desktop", '{"subagent":{}}', str(self.repo), "fixture", 0),
+                ("archived-thread", "Archived", "Archived", str(self.rollout), 30,
+                 "Codex Desktop", "vscode", str(self.repo), "fixture", 1),
+            ],
+        )
+        queue = self.copy_wal_fixture(
+            _seed_queue_db(staging, []), "INSERT INTO queued_items VALUES (?, ?, ?, ?, ?, ?)", [
+                ("wal-message", "fixture-thread", json.dumps({"text": bridge.format_run_marker(token)}), 1, 10, 10),
+                ("other-message", "sub-thread", "{}", 0, 10, 10),
+            ],
+        )
+        signatures = {path: self.db_signature(path) for db in (state, queue)
+                      for path in (db, db.with_name(db.name + "-wal"))}
+        before = set(self.home.iterdir())
+        for db in (state, queue):
+            self.assertFalse(db.with_name(db.name + "-shm").exists())
+
+        def verify_command(*args: str) -> dict | list:
+            with mock.patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
+                code, output, error = self.cli(*args)
+            self.assertEqual(code, 0, error or output)
+            targets = []
+            for call in connect.call_args_list:
+                filename = os.fsdecode(call.args[0] if call.args else call.kwargs["database"])
+                if filename.startswith("file:"):
+                    filename = unquote(urlsplit(filename).path)
+                targets.append(Path(filename).resolve())
+            self.assertTrue(targets, "command did not open a private SQLite snapshot")
+            self.assertTrue(all(self.home not in path.parents for path in targets), targets)
+            self.assertEqual(set(self.home.iterdir()), before)
+            self.assertEqual({path: self.db_signature(path) for path in signatures}, signatures)
+            return json.loads(output)
+
+        with self.subTest(command="list"):
+            rows = verify_command("list", "--cwd", str(self.repo), "--json")
+            self.assertEqual([item["id"] for item in rows], ["sub-thread", "fixture-thread"])
+        with self.subTest(command="bind by name"):
+            result = verify_command("bind", "--project", "audit", "--thread", "WAL alias")
+            self.assertEqual(result["state"]["thread_id"], "fixture-thread")
+        with self.subTest(command="bind by cwd"):
+            result = verify_command("bind", "--project", "by-cwd", "--cwd", str(self.repo))
+            self.assertEqual(result["state"]["thread_id"], "fixture-thread")
+        with self.subTest(command="status"):
+            result = verify_command("status", "--project", "audit", "--json")
+            self.assertTrue(result["queue_db_available"])
+            self.assertEqual(result["pending_queue_items"], [{"id": "wal-message", "queue_order": 1}])
+        with self.subTest(command="dispatch"):
+            run = subprocess.run
+
+            def reject_queue(argv, **kwargs):
+                if argv[:2] == ["/usr/bin/true", "queue"]:
+                    self.assertEqual(bridge.extract_bridge_header_token(argv[argv.index("--message") + 1]), token)
+                    return subprocess.CompletedProcess(argv, 1, "", "Queue rejected")
+                return run(argv, **kwargs)
+
+            with (mock.patch.object(bridge, "find_codex_binary", return_value="/usr/bin/true"),
+                  mock.patch.object(bridge.uuid, "uuid4", return_value=mock.Mock(hex=nonce)),
+                  mock.patch.object(bridge.subprocess, "run", side_effect=reject_queue)):
+                result = verify_command("dispatch", "--project", "audit", "--round-id", "wal",
+                                        "--raw-message", "fixture", "--no-wait")
+            self.assertEqual(result["dispatch"]["phase"], "queued_after_nonzero_exit")
+            self.assertEqual(result["dispatch"]["queued_message_id"], "wal-message")
+
+    def test_missing_or_unreadable_thread_catalog_retains_rollout_fallback(self) -> None:
+        state = self.home / "state_5.sqlite"
+        for condition in ("missing", "unreadable"):
+            with self.subTest(condition=condition):
+                if condition == "unreadable":
+                    state.symlink_to(self.base / "missing.db")
+                self.assertEqual(self.cli("list", "--json"), (0, "[]\n", ""))
+                code, output, error = self.cli("bind", "--project", condition, "--thread", "fixture-thread")
+                self.assertEqual(code, 0, error)
+                self.assertEqual(json.loads(output)["state"]["rollout_path"], str(self.rollout))
+
+    def test_busy_or_corrupt_thread_catalog_surfaces_an_error(self) -> None:
+        state = self.home / "state_5.sqlite"
+        for condition in ("corrupt", "snapshot_busy"):
+            with self.subTest(condition=condition), contextlib.ExitStack() as cleanup:
+                if condition == "corrupt":
+                    state.write_bytes(b"malformed SQLite fixture")
+                    cleanup.callback(state.unlink)
+                else:
+                    _seed_state_db(self.home, [("fixture-thread", "Alias", str(self.rollout), str(self.repo))])
+                    writer = cleanup.enter_context(contextlib.closing(sqlite3.connect(state)))
+                    writer.execute("BEGIN IMMEDIATE")
+                    writer.execute("UPDATE threads SET name = 'Changed'")
+                for args in (("list", "--json"), ("bind", "--project", "audit", "--thread", "fixture-thread")):
+                    code, output, error = self.cli(*args)
+                    self.assertEqual((code, output), (1, ""))
+                    self.assertIn(condition, error)
+
+
+class TestRound2StateConcurrencyAndCliGuards(unittest.TestCase):
+    def _setup_env(self, tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+        codex_home = tmp_path / "codex_home"
+        bridges_dir = tmp_path / "bridges"
+        codex_home.mkdir()
+        ra = codex_home / "sessions" / "2026" / "11" / "30" / "rollout-tid-a.jsonl"
+        rb = codex_home / "sessions" / "2026" / "11" / "30" / "rollout-tid-b.jsonl"
+        ra.parent.mkdir(parents=True)
+        ra.write_text('{"type":"session_meta","payload":{"id":"tid-a"}}\n', encoding="utf-8")
+        rb.write_text('{"type":"session_meta","payload":{"id":"tid-b"}}\n', encoding="utf-8")
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _seed_state_db(codex_home, [("tid-a", "ta", str(ra), str(repo)), ("tid-b", "tb", str(rb), str(repo))])
+        _seed_queue_db(codex_home, [])
+        return codex_home, bridges_dir, ra, rb
+
+    def test_p1_6_reconciliation_intent_unknown_and_nonzero_exit_with_queued_row(self) -> None:
+        """P1-6: intent crash without send returns dispatch_outcome_unknown (exit 6); nonzero exit AFTER insert preserves in-flight."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            codex_home, bridges_dir, ra, _ = self._setup_env(tmp_path)
+            with mock.patch.object(bridge, "find_codex_binary", return_value="/usr/bin/true"):
+                bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "bind", "--project", "p", "--thread", "tid-a"])
+
+                # Case A: write intent without calling codex queue -> watch --resume-inflight returns exit 6 (dispatch_outcome_unknown)
+                rdir = bridges_dir / "projects" / "p" / "rounds" / "round-001"
+                rdir.mkdir(parents=True)
+                intent_rec = {
+                    "phase": "intent",
+                    "dispatch_seq": 1,
+                    "project": "p",
+                    "round_id": "round-001",
+                    "mode": "impl",
+                    "thread_id": "tid-a",
+                    "rollout_path": str(ra),
+                    "repo_path": str(tmp_path / "repo"),
+                    "start_offset": ra.stat().st_size,
+                    "start_fingerprint": bridge.compute_file_fingerprint(ra, ra.stat().st_size),
+                    "pre_active_turns": [],
+                    "run_token": "p:round-001:dead0001",
+                    "target_turn_id": None,
+                    "queued_message_id": None,
+                    "report_before_meta": {"exists": False, "size": 0, "non_empty": False, "sha256": None},
+                    "report_path": str(rdir / "report.md"),
+                    "dispatched_at": bridge.now_iso(),
+                }
+                bridge._write_json_atomic(rdir / "dispatch.json", intent_rec)
+                with bridge.state_lock(bridges_dir, "p"):
+                    st = bridge._read_state_unlocked(bridges_dir, "p")
+                    st["in_flight_rounds"]["round-001"] = intent_rec
+                    bridge._write_state_unlocked(bridges_dir, "p", st)
+
+                rc = bridge.main([
+                    "--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir),
+                    "watch", "--project", "p", "--resume-inflight", "--round-id", "round-001",
+                    "--start-timeout", "0.2", "--correlation-grace", "0.2", "--timeout", "5",
+                ])
+                self.assertEqual(rc, 6)
+                res = json.loads((rdir / "result.json").read_text(encoding="utf-8"))
+                self.assertEqual(res["status"], "dispatch_outcome_unknown")
+
+                # Case B: subprocess inserts row into queue_1.sqlite and THEN exits 1 -> must NOT clear in_flight_rounds!
+                def queue_then_fail(cmd, **kwargs):
+                    # Verify CODEX_HOME propagation (P2-4)!
+                    self.assertEqual(kwargs["env"]["CODEX_HOME"], str(codex_home.resolve()))
+                    msg = cmd[cmd.index("--message") + 1]
+                    _seed_queue_db(codex_home, [("msg-inserted", "tid-a", json.dumps({"text": msg}), 0)])
+                    return mock.Mock(returncode=1, stdout="", stderr="simulated crash after commit")
+
+                with mock.patch.object(bridge.subprocess, "run", side_effect=queue_then_fail):
+                    rc_b = bridge.main([
+                        "--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir),
+                        "dispatch", "--project", "p", "--raw-message", "hello", "--no-wait",
+                    ])
+                self.assertEqual(rc_b, 0)
+                st_b = bridge.load_state(bridges_dir, "p")
+                self.assertIn("round-002", st_b["in_flight_rounds"])
+                self.assertEqual(st_b["in_flight_rounds"]["round-002"]["queued_message_id"], "msg-inserted")
+                self.assertEqual(st_b["in_flight_rounds"]["round-002"]["phase"], "queued_after_nonzero_exit")
+
+    def test_p1_7_p1_8_duplicate_round_rejection_and_terminal_wins_commit(self) -> None:
+        """P1-7 & P1-8: reject duplicate dispatch on active round; late timeout commit cannot overwrite task_complete."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            codex_home, bridges_dir, ra, _ = self._setup_env(tmp_path)
+            with mock.patch.object(bridge, "find_codex_binary", return_value="/usr/bin/true"):
+                bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "bind", "--project", "p", "--thread", "tid-a"])
+                fake_q = mock.Mock(returncode=0, stdout="Queued message 11111111-1111-1111-1111-111111111111 for thread tid-a.\n", stderr="")
+                with mock.patch.object(bridge.subprocess, "run", return_value=fake_q):
+                    self.assertEqual(
+                        bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "dispatch", "--project", "p", "--round-id", "round-001", "--raw-message", "x", "--no-wait"]),
+                        0,
+                    )
+                    # Second dispatch on same in-flight round-001 MUST be rejected!
+                    self.assertEqual(
+                        bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "dispatch", "--project", "p", "--round-id", "round-001", "--raw-message", "y", "--no-wait"]),
+                        1,
+                    )
+
+                rdir = bridges_dir / "projects" / "p" / "rounds" / "round-001"
+                tok = bridge.load_state(bridges_dir, "p")["in_flight_rounds"]["round-001"]["run_token"]
+                # Commit terminal task_complete
+                term_res = {"project": "p", "round_id": "round-001", "mode": "custom", "dispatch_seq": 1, "status": "task_complete", "delivery_status": "not_applicable", "run_token": tok, "turn_id": "t1", "completed_at": bridge.now_iso(), "report_updated": None}
+                bridge.commit_round_result(bridges_dir=bridges_dir, project="p", round_id="round-001", rdir=rdir, run_token=tok, dispatch_seq=1, result=term_res)
+                # Now late timeout writer attempts to commit -> MUST preserve task_complete!
+                timeout_res = {"project": "p", "round_id": "round-001", "mode": "custom", "dispatch_seq": 1, "status": "timeout", "delivery_status": "not_applicable", "run_token": tok, "turn_id": "t1", "completed_at": bridge.now_iso(), "report_updated": None}
+                returned, _ = bridge.commit_round_result(bridges_dir=bridges_dir, project="p", round_id="round-001", rdir=rdir, run_token=tok, dispatch_seq=1, result=timeout_res)
+                self.assertEqual(returned["status"], "task_complete")
+                self.assertEqual(json.loads((rdir / "result.json").read_text(encoding="utf-8"))["status"], "task_complete")
+
+    def test_p1_9_auto_round_skips_occupied_and_legacy_round_requires_explicit_mode(self) -> None:
+        """P1-9: prepare-round skips occupied round-001, locks mode, and legacy round without round_meta requires --mode."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            codex_home, bridges_dir, _, _ = self._setup_env(tmp_path)
+            with mock.patch.object(bridge, "find_codex_binary", return_value="/usr/bin/true"):
+                bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "bind", "--project", "p", "--thread", "tid-a"])
+                self.assertEqual(
+                    bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "prepare-round", "--project", "p", "--round-id", "round-001", "--mode", "review"]),
+                    0,
+                )
+                # Auto prepare-round MUST allocate round-002 (NOT reuse round-001!)
+                self.assertEqual(
+                    bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "prepare-round", "--project", "p", "--mode", "impl"]),
+                    0,
+                )
+                self.assertEqual(json.loads((bridges_dir / "projects" / "p" / "rounds" / "round-001" / "round_meta.json").read_text())["mode"], "review")
+                self.assertTrue((bridges_dir / "projects" / "p" / "rounds" / "round-002" / "round_meta.json").exists())
+
+                # Re-preparing round-001 with conflicting mode MUST fail
+                self.assertEqual(
+                    bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "prepare-round", "--project", "p", "--round-id", "round-001", "--mode", "impl"]),
+                    1,
+                )
+                # Legacy round dir with task.md but NO round_meta.json -> omitting --mode on dispatch MUST fail!
+                legacy_dir = bridges_dir / "projects" / "p" / "rounds" / "round-099"
+                legacy_dir.mkdir(parents=True)
+                (legacy_dir / "task.md").write_text("# Design only\n", encoding="utf-8")
+                self.assertEqual(
+                    bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "dispatch", "--project", "p", "--round-id", "round-099", "--no-wait"]),
+                    1,
+                )
+
+    def test_p2_1_p2_2_p2_3_p2_5_report_digest_rework_release_lock_probe_and_dispatch_seq(self) -> None:
+        """P2-1, P2-2, P2-3, P2-5: digest freshness, rework release & rebind inheritance, fail-closed lock probe, dispatch_seq order."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            codex_home, bridges_dir, ra, rb = self._setup_env(tmp_path)
+
+            # P2-1: content digest freshness
+            rep = tmp_path / "rep.md"
+            before_missing = bridge.stat_file_digest(rep)
+            rep.write_text("   \n", encoding="utf-8")  # Empty/whitespace file -> NOT updated!
+            _, upd_empty, _, _ = bridge.evaluate_report_freshness(rep, before_missing)
+            self.assertFalse(upd_empty)
+
+            rep.write_text("AAAA", encoding="utf-8")
+            before_v1 = bridge.stat_file_digest(rep)
+            os.utime(rep, None)  # Touch mtime only -> NOT updated!
+            _, upd_touch, _, _ = bridge.evaluate_report_freshness(rep, before_v1)
+            self.assertFalse(upd_touch)
+
+            st_v1 = rep.stat()
+            rep.write_text("BBBB", encoding="utf-8")  # Same length, different content, restore old mtime -> UPDATED!
+            os.utime(rep, (st_v1.st_atime, st_v1.st_mtime))
+            _, upd_content, _, _ = bridge.evaluate_report_freshness(rep, before_v1)
+            self.assertTrue(upd_content)
+
+            # Missing baseline -> None (unknown), NOT True!
+            _, upd_legacy, _, _ = bridge.evaluate_report_freshness(rep, {"exists": True, "mtime_ns": 1})
+            self.assertIsNone(upd_legacy)
+
+            with mock.patch.object(bridge, "find_codex_binary", return_value="/usr/bin/true"):
+                # P2-2: bind with max-auto-loops=1, rebind without flag preserves 1; confirmed rejection releases quota!
+                bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "bind", "--project", "p", "--thread", "tid-a", "--max-auto-loops", "1"])
+                bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "bind", "--project", "p", "--thread", "tid-b"])
+                self.assertEqual(bridge.load_state(bridges_dir, "p")["max_auto_loops"], 1)
+
+                fail_q = mock.Mock(returncode=1, stdout="", stderr="rejected")
+                with mock.patch.object(bridge.subprocess, "run", return_value=fail_q):
+                    for _ in range(3):
+                        self.assertEqual(
+                            bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "dispatch", "--project", "p", "--raw-message", "r", "--batch-id", "b1", "--rework", "--no-wait"]),
+                            1,
+                        )
+                # Quota must still be 0 because all 3 were confirmed rejected!
+                self.assertEqual(bridge.load_state(bridges_dir, "p")["batch_loops"].get("b1", 0), 0)
+
+                # P2-3: lock probe failure (lsof timeout) MUST refuse --allow-resume!
+                lock_file = codex_home / "thread-writer-locks" / "tid-b.lock"
+                lock_file.parent.mkdir(parents=True, exist_ok=True)
+                lock_file.write_text("", encoding="utf-8")
+                with mock.patch.object(bridge.subprocess, "run", side_effect=subprocess.TimeoutExpired(["lsof"], 3.0)):
+                    self.assertEqual(bridge.writer_lock_state(codex_home, "tid-b"), "probe_failed")
+                    rc_lock = bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "dispatch", "--project", "p", "--raw-message", "x", "--allow-resume", "--no-wait"])
+                    self.assertEqual(rc_lock, 1)
+
+                # P2-5: same-second dispatches select newest via monotonic dispatch_seq!
+                ok_q = mock.Mock(returncode=0, stdout="Queued message 33333333-3333-3333-3333-333333333333 for thread tid-b.\n", stderr="")
+                with mock.patch.object(bridge, "now_iso", return_value="2026-11-30T23:00:00+08:00"):
+                    with mock.patch.object(bridge.subprocess, "run", return_value=ok_q):
+                        self.assertEqual(bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "dispatch", "--project", "p", "--raw-message", "first", "--no-wait"]), 0)
+                        self.assertEqual(bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "dispatch", "--project", "p", "--raw-message", "second", "--no-wait"]), 0)
+                st_seq = bridge.load_state(bridges_dir, "p")
+                chosen, _ = bridge._select_inflight_record(bridges_dir, "p", None)
+                self.assertEqual(chosen["dispatch_seq"], max(r["dispatch_seq"] for r in st_seq["in_flight_rounds"].values()))
+
+    def test_p1_6_merge_dispatch_json_over_stale_state_and_p2_1_unified_exit_7(self) -> None:
+        """P1-6 & P2-1: watch merges queued_message_id from dispatch.json over stale state.json intent, and review missing report exits 7."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            codex_home, bridges_dir, ra, _ = self._setup_env(tmp_path)
+            with mock.patch.object(bridge, "find_codex_binary", return_value="/usr/bin/true"):
+                bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "bind", "--project", "p", "--thread", "tid-a"])
+                bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "prepare-round", "--project", "p", "--mode", "review"])
+                rdir = bridges_dir / "projects" / "p" / "rounds" / "round-001"
+                tok = "p:round-001:merge99"
+                base = {
+                    "phase": "intent",
+                    "dispatch_seq": 1,
+                    "project": "p",
+                    "round_id": "round-001",
+                    "mode": "review",
+                    "thread_id": "tid-a",
+                    "rollout_path": str(ra),
+                    "repo_path": str(tmp_path / "repo"),
+                    "start_offset": ra.stat().st_size,
+                    "start_fingerprint": bridge.compute_file_fingerprint(ra, ra.stat().st_size),
+                    "pre_active_turns": [],
+                    "run_token": tok,
+                    "target_turn_id": None,
+                    "queued_message_id": None,
+                    "report_before_meta": {"exists": False, "size": 0, "non_empty": False, "sha256": None},
+                    "report_path": str(rdir / "report.md"),
+                    "dispatched_at": bridge.now_iso(),
+                }
+                # state.json still has phase=intent / queued_message_id=None, while dispatch.json advanced to phase=queued with ID!
+                with bridge.state_lock(bridges_dir, "p"):
+                    st = bridge._read_state_unlocked(bridges_dir, "p")
+                    st["in_flight_rounds"]["round-001"] = dict(base)
+                    bridge._write_state_unlocked(bridges_dir, "p", st)
+                disk_rec = dict(base, phase="queued", queued_message_id="msg-from-disk")
+                bridge._write_json_atomic(rdir / "dispatch.json", disk_rec)
+
+                merged, _ = bridge._select_inflight_record(bridges_dir, "p", "round-001")
+                self.assertEqual(merged["phase"], "queued")
+                self.assertEqual(merged["queued_message_id"], "msg-from-disk")
+
+                # Complete turn in rollout WITHOUT writing report.md -> watch exits 7 with delivery_status=missing_or_stale_report!
+                with open(ra, "ab") as f:
+                    f.write((
+                        json.dumps({
+                            "type": "response_item",
+                            "payload": {
+                                "type": "message",
+                                "role": "user",
+                                "content": [{"type": "input_text", "text": f"[AGY-BRIDGE-RUN:{tok}]"}],
+                                "internal_chat_message_metadata_passthrough": {"turn_id": "turn-m1"},
+                            },
+                        })
+                        + "\n"
+                        + json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "turn-m1", "last_agent_message": "forgot report"}})
+                        + "\n"
+                    ).encode("utf-8"))
+                rc = bridge.main([
+                    "--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir),
+                    "watch", "--project", "p", "--resume-inflight", "--round-id", "round-001", "--timeout", "5",
+                ])
+                self.assertEqual(rc, 7)
+                res = json.loads((rdir / "result.json").read_text(encoding="utf-8"))
+                self.assertEqual(res["status"], "task_complete")
+                self.assertEqual(res["delivery_status"], "missing_or_stale_report")
+                self.assertFalse(res["report_updated"])
+
+
+class TestRound3AdversarialFixes(unittest.TestCase):
+    def _setup_env(self, tmp_path: Path) -> tuple[Path, Path, Path, Path, Path, Path]:
+        codex_home = tmp_path / "codex_home"
+        bridges_dir = tmp_path / "bridges"
+        repo_a = tmp_path / "repo_a"
+        repo_b = tmp_path / "repo_b"
+        codex_home.mkdir()
+        repo_a.mkdir()
+        repo_b.mkdir()
+        ra = codex_home / "sessions" / "2026" / "11" / "30" / "rollout-tid-a.jsonl"
+        rb = codex_home / "sessions" / "2026" / "11" / "30" / "rollout-tid-b.jsonl"
+        ra.parent.mkdir(parents=True)
+        ra.write_text('{"type":"session_meta","payload":{"id":"tid-a"}}\n', encoding="utf-8")
+        rb.write_text('{"type":"session_meta","payload":{"id":"tid-b"}}\n', encoding="utf-8")
+        _seed_state_db(codex_home, [("tid-a", "ta", str(ra), str(repo_a)), ("tid-b", "tb", str(rb), str(repo_b))])
+        _seed_queue_db(codex_home, [])
+        return codex_home, bridges_dir, ra, rb, repo_a, repo_b
+
+    def test_r3_p1_1_quoted_marker_and_parallel_queue_turn_never_hijacked(self) -> None:
+        tok_a = "p:round-001:aaaa1111"
+        tok_b = "p:round-002:bbbb2222"
+
+        # 1. Turn B quotes Turn A's marker in line 2 -> A must NOT match B!
+        msg_b = {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": f"[AGY-BRIDGE-RUN:{tok_b}]\nSee prior [AGY-BRIDGE-RUN:{tok_a}]"}],
+                "internal_chat_message_metadata_passthrough": {"turn_id": "turn-B"},
+            },
+        }
+        done_b = {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "turn-B", "last_agent_message": "B_DONE"}}
+
+        st_a = bridge.TurnWatchState(run_token=tok_a)
+        st_b = bridge.TurnWatchState(run_token=tok_b)
+        self.assertFalse(bridge.process_rollout_object(msg_b, st_a))
+        self.assertFalse(bridge.process_rollout_object(done_b, st_a))
+        self.assertIsNone(st_a.target_turn_id)
+
+        self.assertFalse(bridge.process_rollout_object(msg_b, st_b))
+        self.assertTrue(bridge.process_rollout_object(done_b, st_b))
+        self.assertEqual(st_b.target_turn_id, "turn-B")
+
+        # 2. Queue SQLite payload for B quoting A on line 2 must NOT match A!
+        with tempfile.TemporaryDirectory() as tmp:
+            ch = Path(tmp)
+            _seed_queue_db(
+                ch,
+                [("msg-B", "tid-1", json.dumps({"text": f"[AGY-BRIDGE-RUN:{tok_b}]\nRef [AGY-BRIDGE-RUN:{tok_a}]"}), 0)],
+            )
+            self.assertEqual(bridge.check_target_queue_state(ch, "tid-1", None, run_token=tok_a), ("absent", None))
+            self.assertEqual(bridge.check_target_queue_state(ch, "tid-1", None, run_token=tok_b), ("present", "msg-B"))
+
+        # 3. A's marker lacks turn_id, then B starts as queue turn AND sends B's own header -> A must NOT claim turn-B!
+        st_a2 = bridge.TurnWatchState(run_token=tok_a)
+        bridge.process_rollout_object(
+            {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": f"[AGY-BRIDGE-RUN:{tok_a}]\nDo A"}]}},
+            st_a2,
+        )
+        bridge.process_rollout_object(
+            {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "turn-B", "turn_attribution": {"turn_trigger": "queue"}}},
+            st_a2,
+        )
+        bridge.process_rollout_object(msg_b, st_a2)
+        self.assertIn("turn-B", st_a2.foreign_turn_ids)
+        self.assertIsNone(st_a2.tentative_turn_id)
+        self.assertFalse(bridge.process_rollout_object(done_b, st_a2))
+
+    def test_r3_p1_2_stale_retry_timeout_and_slower_missing_report_cannot_downgrade(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            codex_home, bridges_dir, ra, _, _, _ = self._setup_env(tmp_path)
+            with mock.patch.object(bridge, "find_codex_binary", return_value="/usr/bin/true"):
+                bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "bind", "--project", "p", "--thread", "tid-a"])
+                rdir = bridges_dir / "projects" / "p" / "rounds" / "round-001"
+                rdir.mkdir(parents=True)
+                # Retry B (seq 2) owns dispatch.json and already committed verified task_complete
+                bridge._write_json_atomic(rdir / "dispatch.json", {"run_token": "p:round-001:tokB", "dispatch_seq": 2, "phase": "finalized"})
+                res_b = {"project": "p", "round_id": "round-001", "mode": "review", "dispatch_seq": 2, "status": "task_complete", "delivery_status": "verified", "run_token": "p:round-001:tokB", "turn_id": "tB", "completed_at": bridge.now_iso(), "report_updated": True}
+                bridge.commit_round_result(bridges_dir=bridges_dir, project="p", round_id="round-001", rdir=rdir, run_token="p:round-001:tokB", dispatch_seq=2, result=res_b)
+
+                # Stale A (seq 1) tries to commit timeout -> MUST NOT overwrite B!
+                res_a = {"project": "p", "round_id": "round-001", "mode": "review", "dispatch_seq": 1, "status": "timeout", "delivery_status": "not_applicable", "run_token": "p:round-001:tokA", "turn_id": None, "completed_at": bridge.now_iso(), "report_updated": False}
+                ret, _ = bridge.commit_round_result(bridges_dir=bridges_dir, project="p", round_id="round-001", rdir=rdir, run_token="p:round-001:tokA", dispatch_seq=1, result=res_a)
+                self.assertEqual(ret["run_token"], "p:round-001:tokB")
+                self.assertEqual(ret["status"], "task_complete")
+
+                # Slower watcher for SAME tokB tries to downgrade `verified` -> `missing_or_stale_report` -> MUST keep `verified`!
+                res_b_stale = dict(res_b, delivery_status="missing_or_stale_report", report_updated=False)
+                ret2, _ = bridge.commit_round_result(bridges_dir=bridges_dir, project="p", round_id="round-001", rdir=rdir, run_token="p:round-001:tokB", dispatch_seq=2, result=res_b_stale)
+                self.assertEqual(ret2["delivery_status"], "verified")
+
+    def test_r3_p1_3_consumed_after_accepted_id_not_rejected_and_discovered_id_persisted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            codex_home, bridges_dir, ra, _, repo_a, _ = self._setup_env(tmp_path)
+            with mock.patch.object(bridge, "find_codex_binary", return_value="/usr/bin/true"):
+                bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "bind", "--project", "p", "--thread", "tid-a", "--max-auto-loops", "1"])
+
+                # Subprocess prints accepted UUID, row already consumed (queue empty), then exits 1!
+                fake_consumed_nonzero = mock.Mock(
+                    returncode=1,
+                    stdout="Queued message 44444444-4444-4444-4444-444444444444 for thread tid-a.\n",
+                    stderr="post-enqueue error",
+                )
+                with mock.patch.object(bridge.subprocess, "run", return_value=fake_consumed_nonzero):
+                    rc = bridge.main([
+                        "--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir),
+                        "dispatch", "--project", "p", "--raw-message", "hi", "--batch-id", "b1", "--rework", "--no-wait",
+                    ])
+                self.assertEqual(rc, 0)
+                st = bridge.load_state(bridges_dir, "p")
+                self.assertIn("round-001", st["in_flight_rounds"])
+                self.assertEqual(st["in_flight_rounds"]["round-001"]["phase"], "queued_after_nonzero_exit")
+                self.assertEqual(st["batch_loops"]["b1"], 1)  # Quota NOT falsely released!
+
+                # Now test discovered queue ID persisted across resumes (returns 5 not 6 after drain!)
+                rdir2 = bridges_dir / "projects" / "p" / "rounds" / "round-002"
+                rdir2.mkdir(parents=True)
+                tok2 = "p:round-002:disc2222"
+                rec2 = {
+                    "phase": "intent", "dispatch_seq": 2, "project": "p", "round_id": "round-002",
+                    "mode": "custom", "thread_id": "tid-a", "rollout_path": str(ra), "repo_path": str(repo_a),
+                    "codex_home": str(codex_home.resolve()), "start_offset": ra.stat().st_size,
+                    "start_fingerprint": bridge.compute_file_fingerprint(ra, ra.stat().st_size),
+                    "pre_active_turns": [], "pre_pending_null_aborts": [], "run_token": tok2,
+                    "target_turn_id": None, "checkpoint": None, "queued_message_id": None,
+                    "report_before_meta": {"exists": False, "size": 0, "non_empty": False, "sha256": None},
+                    "report_path": str(rdir2 / "report.md"), "dispatched_at": bridge.now_iso(),
+                }
+                bridge._write_json_atomic(rdir2 / "dispatch.json", rec2)
+                with bridge.state_lock(bridges_dir, "p"):
+                    s2 = bridge._read_state_unlocked(bridges_dir, "p")
+                    s2["in_flight_rounds"]["round-002"] = rec2
+                    bridge._write_state_unlocked(bridges_dir, "p", s2)
+                _seed_queue_db(codex_home, [("msg-disc", "tid-a", json.dumps({"text": f"[AGY-BRIDGE-RUN:{tok2}]\nhi"}), 0)])
+                # Resume #1 sees queued row -> persists phase=queued + msg-disc -> returns exit 2
+                rc1 = bridge.main([
+                    "--bridges-dir", str(bridges_dir), "watch", "--project", "p",
+                    "--resume-inflight", "--round-id", "round-002", "--start-timeout", "0.15", "--timeout", "3",
+                ])
+                self.assertEqual(rc1, 2)
+                # Row is now drained from queue -> Resume #2 MUST return exit 5 (queue_consumed_uncorrelated), NOT 6!
+                _seed_queue_db(codex_home, [])
+                rc2 = bridge.main([
+                    "--bridges-dir", str(bridges_dir), "watch", "--project", "p",
+                    "--resume-inflight", "--round-id", "round-002", "--start-timeout", "0.15", "--correlation-grace", "0.2", "--timeout", "3",
+                ])
+                self.assertEqual(rc2, 5)
+
+    def test_r3_p1_4_checkpoint_avoids_replaying_prior_anonymous_abort(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            codex_home, bridges_dir, ra, _, _, _ = self._setup_env(tmp_path)
+            with mock.patch.object(bridge, "find_codex_binary", return_value="/usr/bin/true"):
+                bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "bind", "--project", "p", "--thread", "tid-a"])
+                fake_q = mock.Mock(returncode=0, stdout="Queued message 55555555-5555-5555-5555-555555555555 for thread tid-a.\n", stderr="")
+                with mock.patch.object(bridge.subprocess, "run", return_value=fake_q):
+                    bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "dispatch", "--project", "p", "--raw-message", "go", "--no-wait"])
+                tok = bridge.load_state(bridges_dir, "p")["in_flight_rounds"]["round-001"]["run_token"]
+
+                # Append OLD anonymous abort BEFORE target task_started & marker!
+                with open(ra, "ab") as f:
+                    f.write((
+                        json.dumps({"type": "event_msg", "payload": {"type": "turn_aborted", "turn_id": None, "reason": "old_abort"}}) + "\n"
+                        + json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t-tgt", "turn_attribution": {"turn_trigger": "queue"}}}) + "\n"
+                        + json.dumps({
+                            "type": "response_item",
+                            "payload": {
+                                "type": "message", "role": "user",
+                                "content": [{"type": "input_text", "text": f"[AGY-BRIDGE-RUN:{tok}]\ngo"}],
+                                "internal_chat_message_metadata_passthrough": {"turn_id": "t-tgt"},
+                            },
+                        }) + "\n"
+                    ).encode("utf-8"))
+
+                # Resume #1 times out after locking t-tgt & saving exact cursor checkpoint!
+                rc1 = bridge.main(["--bridges-dir", str(bridges_dir), "watch", "--project", "p", "--resume-inflight", "--round-id", "round-001", "--timeout", "0.25"])
+                self.assertEqual(rc1, 3)
+                cp = bridge.load_state(bridges_dir, "p")["in_flight_rounds"]["round-001"]["checkpoint"]
+                self.assertIsNotNone(cp)
+                self.assertEqual(cp["target_turn_id"], "t-tgt")
+
+                # Append task_complete -> Resume #2 MUST resume from checkpoint (skipping old_abort!) and return 0!
+                with open(ra, "ab") as f:
+                    f.write((json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t-tgt", "last_agent_message": "CP_OK"}}) + "\n").encode("utf-8"))
+                rc2 = bridge.main(["--bridges-dir", str(bridges_dir), "watch", "--project", "p", "--resume-inflight", "--round-id", "round-001", "--timeout", "3"])
+                self.assertEqual(rc2, 0)
+
+    def test_r3_p1_5_drain_old_fd_tail_before_swap_and_chronological_multi_segment_replay(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            p = tmp_path / "rollout-tail-tidtail.jsonl"
+            p.write_text('{"type":"session_meta","payload":{"id":"tidtail"}}\n', encoding="utf-8")
+            off = p.stat().st_size
+
+            follower = bridge.RolloutFollower(p, off, tmp_path, "tidtail")
+            follower.open()
+            tok = "p:round-001:tail1234"
+            st = bridge.TurnWatchState(run_token=tok)
+
+            # Append marker to old inode, IMMEDIATELY rename away and write new inode with ONLY task_complete BEFORE watcher drains!
+            with open(p, "ab") as f:
+                f.write((json.dumps({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message", "role": "user",
+                        "content": [{"type": "input_text", "text": f"[AGY-BRIDGE-RUN:{tok}]\nhi"}],
+                        "internal_chat_message_metadata_passthrough": {"turn_id": "t-tail"},
+                    },
+                }) + "\n").encode("utf-8"))
+            p.rename(tmp_path / "rollout-tail-tidtail.jsonl.1")
+            p.write_text(json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t-tail", "last_agent_message": "TAIL_OK"}}) + "\n", encoding="utf-8")
+
+            try:
+                status = follower.wait_for_terminal(st, timeout_sec=3.0, start_timeout_sec=2.0)
+            finally:
+                follower.close()
+            self.assertEqual(status, "task_complete")
+
+        # Multi-segment archived replay on resume: marker in seg1, task_complete in seg2, empty active seg3!
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            codex_home, bridges_dir, ra, _, _, _ = self._setup_env(tmp_path)
+            with mock.patch.object(bridge, "find_codex_binary", return_value="/usr/bin/true"):
+                bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "bind", "--project", "p", "--thread", "tid-a"])
+                fake_q = mock.Mock(returncode=0, stdout="Queued message 66666666-6666-6666-6666-666666666666 for thread tid-a.\n", stderr="")
+                with mock.patch.object(bridge.subprocess, "run", return_value=fake_q):
+                    bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "dispatch", "--project", "p", "--raw-message", "seg", "--no-wait"])
+                tok = bridge.load_state(bridges_dir, "p")["in_flight_rounds"]["round-001"]["run_token"]
+
+                with open(ra, "ab") as f:
+                    f.write((json.dumps({
+                        "type": "response_item",
+                        "payload": {
+                            "type": "message", "role": "user",
+                            "content": [{"type": "input_text", "text": f"[AGY-BRIDGE-RUN:{tok}]\nseg"}],
+                            "internal_chat_message_metadata_passthrough": {"turn_id": "t-seg"},
+                        },
+                    }) + "\n").encode("utf-8"))
+                ra.rename(ra.parent / "rollout-tid-a.jsonl.1")
+                time.sleep(0.02)
+                seg2 = ra.parent / "rollout-tid-a.jsonl.2"
+                seg2.write_text(json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t-seg", "last_agent_message": "MULTI_SEG_OK"}}) + "\n", encoding="utf-8")
+                time.sleep(0.02)
+                ra.write_text('{"type":"session_meta","payload":{"id":"tid-a"}}\n', encoding="utf-8")
+
+                rc = bridge.main(["--bridges-dir", str(bridges_dir), "watch", "--project", "p", "--resume-inflight", "--round-id", "round-001", "--timeout", "3"])
+                self.assertEqual(rc, 0)
+
+    def test_r3_p1_6_open_first_fd_verification_catches_atomic_swap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "rollout-toctou.jsonl"
+            p.write_text("X" * 2200 + "\n", encoding="utf-8")
+            fp = bridge.compute_file_fingerprint(p, p.stat().st_size)
+            # Atomically replace path with a LARGER new inode before RolloutFollower.open()
+            tmp_new = Path(tmp) / "new.tmp"
+            tmp_new.write_text(json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t-swap"}}) + "\n" + ("Y" * 3000) + "\n", encoding="utf-8")
+            os.replace(tmp_new, p)
+
+            follower = bridge.RolloutFollower(p, fp["offset"], Path(tmp), "tid-sw", expected_fingerprint=fp)
+            follower.open()
+            self.assertEqual(follower.offset, 0)
+            st = bridge.TurnWatchState(run_token=None)
+            try:
+                status = follower.wait_for_terminal(st, timeout_sec=3.0, start_timeout_sec=0)
+            finally:
+                follower.close()
+            self.assertEqual(status, "task_complete")
+
+    def test_r3_p1_7_idempotent_3file_reconcile_and_finalized_blocks_redispatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            codex_home, bridges_dir, ra, _, _, _ = self._setup_env(tmp_path)
+            with mock.patch.object(bridge, "find_codex_binary", return_value="/usr/bin/true"):
+                bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "bind", "--project", "p", "--thread", "tid-a"])
+                fake_q = mock.Mock(returncode=0, stdout="Queued message 77777777-7777-7777-7777-777777777777 for thread tid-a.\n", stderr="")
+                with mock.patch.object(bridge.subprocess, "run", return_value=fake_q):
+                    bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "dispatch", "--project", "p", "--raw-message", "r1", "--no-wait"])
+                    bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "dispatch", "--project", "p", "--raw-message", "r2", "--no-wait"])
+
+                # Simulate crash for round-002: result.json + dispatch.json(finalized) written, but state.json NOT updated!
+                rdir2 = bridges_dir / "projects" / "p" / "rounds" / "round-002"
+                d2 = json.loads((rdir2 / "dispatch.json").read_text(encoding="utf-8"))
+                d2["phase"] = "finalized"
+                bridge._write_json_atomic(rdir2 / "dispatch.json", d2)
+                bridge._write_json_atomic(rdir2 / "result.json", {"project": "p", "round_id": "round-002", "status": "task_complete", "run_token": d2["run_token"], "turn_id": "t2", "completed_at": bridge.now_iso()})
+
+                # Default selection MUST reconcile round-002 out of in_flight_rounds and pick round-001!
+                chosen, already = bridge._select_inflight_record(bridges_dir, "p", None)
+                self.assertIsNone(already)
+                self.assertEqual(chosen["round_id"], "round-001")
+                self.assertNotIn("round-002", bridge.load_state(bridges_dir, "p")["in_flight_rounds"])
+
+                # Even if result.json is deleted, finalized dispatch.json MUST still block re-dispatch on round-002!
+                (rdir2 / "result.json").unlink()
+                with mock.patch.object(bridge.subprocess, "run", return_value=fake_q):
+                    rc_dup = bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "dispatch", "--project", "p", "--round-id", "round-002", "--raw-message", "dup", "--no-wait"])
+                self.assertEqual(rc_dup, 1)
+
+    def test_r3_p1_8_and_p2_1_to_p2_6_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            codex_home, bridges_dir, ra, rb, repo_a, repo_b = self._setup_env(tmp_path)
+            with mock.patch.object(bridge, "find_codex_binary", return_value="/usr/bin/true"):
+                # Bind to repo A & prepare review round with locked batch A
+                bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "bind", "--project", "p", "--thread", "tid-a", "--repo", str(repo_a)])
+                bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "prepare-round", "--project", "p", "--round-id", "round-001", "--mode", "review", "--batch-id", "batchA"])
+
+                # P2-4: Re-preparing same round omitting --batch-id preserves batchA; conflicting batch fails
+                self.assertEqual(
+                    bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "prepare-round", "--project", "p", "--round-id", "round-001", "--mode", "review"]),
+                    0,
+                )
+                self.assertEqual(json.loads((bridges_dir / "projects" / "p" / "rounds" / "round-001" / "round_meta.json").read_text())["batch_id"], "batchA")
+                self.assertEqual(
+                    bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "dispatch", "--project", "p", "--round-id", "round-001", "--batch-id", "batchB", "--no-wait"]),
+                    1,
+                )
+
+                # P2-6: --raw-message refused on prepared review round!
+                self.assertEqual(
+                    bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "dispatch", "--project", "p", "--round-id", "round-001", "--raw-message", "override", "--no-wait"]),
+                    1,
+                )
+
+                # P1-8: Rebind to repo B -> dispatching round-001 (prepared for repo A) MUST be refused!
+                bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "bind", "--project", "p", "--thread", "tid-b", "--repo", str(repo_b)])
+                self.assertEqual(
+                    bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "dispatch", "--project", "p", "--round-id", "round-001", "--no-wait"]),
+                    1,
+                )
+
+                # P2-2: Unicode BOM + full-width spaces only report -> non_empty=False!
+                rep = tmp_path / "unicode_empty.md"
+                rep.write_text("\ufeff\u3000 \n\u200b", encoding="utf-8")
+                self.assertFalse(bridge.stat_file_digest(rep)["non_empty"])
+
+                # P2-3: Legacy result missing delivery_status with report_updated=False exits 7; --reverify-report upgrades to 0!
+                rdir_leg = bridges_dir / "projects" / "p" / "rounds" / "round-010"
+                rdir_leg.mkdir(parents=True)
+                rep10 = rdir_leg / "report.md"
+                bridge._write_json_atomic(rdir_leg / "dispatch.json", {"phase": "finalized", "run_token": "tok10", "round_id": "round-010", "mode": "review", "report_path": str(rep10), "report_before_meta": {"exists": False, "size": 0, "non_empty": False, "sha256": None}})
+                bridge._write_json_atomic(rdir_leg / "result.json", {"project": "p", "round_id": "round-010", "mode": "review", "status": "task_complete", "run_token": "tok10", "report_path": str(rep10), "report_updated": False, "report_exists": False, "thread_id": "tid-b", "turn_id": "t10", "elapsed_sec": 1.0, "duration_ms": 100, "compactions_during_turn": 0})
+                self.assertEqual(
+                    bridge.main(["--bridges-dir", str(bridges_dir), "watch", "--project", "p", "--resume-inflight", "--round-id", "round-010"]),
+                    7,
+                )
+                rep10.write_text("# Real Review\nVERDICT: APPROVE\n", encoding="utf-8")
+                self.assertEqual(
+                    bridge.main(["--bridges-dir", str(bridges_dir), "watch", "--project", "p", "--resume-inflight", "--round-id", "round-010", "--reverify-report"]),
+                    0,
+                )
+                res10 = json.loads((rdir_leg / "result.json").read_text(encoding="utf-8"))
+                self.assertEqual(res10["delivery_status"], "verified")
+                self.assertIn("reverified_at", res10)
+
+                # P2-5: Conflicting explicit --codex-home on resume MUST fail!
+                fake_q = mock.Mock(returncode=0, stdout="Queued message 88888888-8888-8888-8888-888888888888 for thread tid-b.\n", stderr="")
+                with mock.patch.object(bridge.subprocess, "run", return_value=fake_q):
+                    bridge.main(["--codex-home", str(codex_home), "--bridges-dir", str(bridges_dir), "dispatch", "--project", "p", "--raw-message", "ch", "--no-wait"])
+                other_home = tmp_path / "other_codex_home"
+                other_home.mkdir()
+                self.assertEqual(
+                    bridge.main(["--codex-home", str(other_home), "--bridges-dir", str(bridges_dir), "watch", "--project", "p", "--resume-inflight"]),
+                    1,
+                )
+
+    def test_r3_p2_1_same_batch_start_and_complete_refreshes_idle_since(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            p = tmp_path / "rollout-batch.jsonl"
+            p.write_text("", encoding="utf-8")
+            _seed_queue_db(tmp_path, [("msg-b", "tid-b", "{}", 0)])
+            follower = bridge.RolloutFollower(p, 0, tmp_path, "tid-b")
+            follower.open()
+            tok = "p:round-001:batch99"
+            st = bridge.TurnWatchState(run_token=tok)
+
+            def write_sequence() -> None:
+                # At +0.20s write BOTH prior start and prior complete in ONE write (same drain batch)
+                time.sleep(0.20)
+                with open(p, "ab") as f:
+                    f.write((
+                        json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t-prior"}}) + "\n"
+                        + json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t-prior"}}) + "\n"
+                    ).encode("utf-8"))
+                    f.flush()
+                # At +0.48s (< 0.20 + 0.40 = 0.60s, but > 0.40s from t=0!), target starts & finishes!
+                time.sleep(0.28)
+                with open(p, "ab") as f:
+                    f.write((
+                        json.dumps({
+                            "type": "response_item",
+                            "payload": {
+                                "type": "message", "role": "user",
+                                "content": [{"type": "input_text", "text": f"[AGY-BRIDGE-RUN:{tok}]\nhi"}],
+                                "internal_chat_message_metadata_passthrough": {"turn_id": "t-ours"},
+                            },
+                        }) + "\n"
+                        + json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t-ours", "last_agent_message": "BATCH_OK"}}) + "\n"
+                    ).encode("utf-8"))
+                    f.flush()
+
+            threading.Thread(target=write_sequence, daemon=True).start()
+            try:
+                status = follower.wait_for_terminal(st, timeout_sec=3.0, start_timeout_sec=0.40, queued_msg_id="msg-b")
+            finally:
+                follower.close()
+            self.assertEqual(status, "task_complete")
+
+
+class TestConcurrentRoundRecovery(unittest.TestCase):
+    MISSING_THREAD_DIAGNOSTIC = (
+        "Error: failed to queue session message: thread/queue/add failed: failed to read thread: "
+        "invalid thread-store request: no rollout found for thread id thread-a (code -32603)"
+    )
+    QUEUE_USAGE = "Usage: codex queue [OPTIONS] --thread <THREAD> --message <TEXT>"
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        self.home = root / "codex_home"
+        self.handoff = root / "bridge"
+        self.log = self.home / "sessions" / "2026" / "12" / "01" / "rollout-thread-a.jsonl"
+        self.log.parent.mkdir(parents=True)
+        self.log.write_text('{"type":"session_meta","payload":{"id":"thread-a"}}\n')
+        self.repo = self.home / "repo-a"
+        self.repo.mkdir()
+        self.rdir = self.handoff / "projects" / "project" / "rounds" / "round-001"
+        _seed_state_db(self.home, [("thread-a", "A", str(self.log), str(self.repo))])
+        _seed_queue_db(self.home, [])
+        executable = mock.patch.object(bridge, "find_codex_binary", return_value="/usr/bin/true")
+        executable.start()
+        self.addCleanup(executable.stop)
+        self.assertEqual(self.cli("bind", "--thread", "thread-a"), 0)
+
+    def cli(self, command: str, *args: str, home: Path | None = None) -> int:
+        return bridge.main([
+            "--codex-home", str(home or self.home), "--bridges-dir", str(self.handoff),
+            command, "--project", "project", *args,
+        ])
+
+    def read_receipt(self, filename: str) -> dict:
+        return json.loads((self.rdir / filename).read_text(encoding="utf-8"))
+
+    def dispatch(self, mode: str = "custom") -> str:
+        self.assertEqual(self.cli("prepare-round", "--round-id", "round-001", "--mode", mode), 0)
+        self.assertEqual(self.cli("dispatch", "--round-id", "round-001", "--no-wait"), 0)
+        return self.read_receipt("dispatch.json")["run_token"]
+
+    def watch(self, *extra: str, home: Path | None = None) -> int:
+        return self.cli(
+            "watch", "--resume-inflight", "--round-id", "round-001",
+            "--timeout", "0.4", "--start-timeout", "0", "--json", *extra, home=home,
+        )
+
+    @staticmethod
+    def message(token: str, turn_id: str | None = None) -> dict:
+        payload = {"type": "message", "role": "user", "content": bridge.format_run_marker(token)}
+        if turn_id is not None:
+            payload["internal_chat_message_metadata_passthrough"] = {"turn_id": turn_id}
+        return {"type": "response_item", "payload": payload}
+
+    @staticmethod
+    def event(kind: str, turn_id: str | None, **fields) -> dict:
+        return {"type": "event_msg", "payload": {"type": kind, "turn_id": turn_id, **fields}}
+
+    def append_events(self, *events: dict) -> None:
+        with self.log.open("a", encoding="utf-8") as output:
+            for event in events:
+                output.write(json.dumps(event) + "\n")
+
+    def test_anonymous_bridge_messages_cannot_both_own_one_completion(self) -> None:
+        tokens = ["project:r1:a", "project:r2:b"]
+        events = [
+            *(self.message(token) for token in tokens),
+            self.event("task_started", "one", turn_attribution={"turn_trigger": "queue"}),
+            self.event("task_complete", "one"),
+        ]
+        owners = []
+        for token in tokens:
+            state = bridge.TurnWatchState(run_token=token)
+            if any(bridge.process_rollout_object(event, state) for event in events):
+                owners.append(token)
+        self.assertLessEqual(len(owners), 1, f"one completion was attributed to {owners}")
+
+    def test_resume_after_interrupted_terminal_commit(self) -> None:
+        token = self.dispatch()
+        self.append_events(
+            self.message(token),
+            self.event("task_started", "ours", turn_attribution={"turn_trigger": "queue"}),
+            self.event("task_complete", "ours"),
+        )
+        with mock.patch.object(bridge, "commit_round_result", side_effect=OSError("interrupted")) as commit:
+            self.assertEqual(self.watch(), 1)
+            self.assertEqual(commit.call_args.kwargs["result"]["status"], "task_complete")
+        self.assertEqual(self.watch(), 0)
+        self.assertEqual(self.read_receipt("result.json")["turn_id"], "ours")
+
+    def test_watch_surfaces_post_replace_checkpoint_sync_failure(self) -> None:
+        token = self.dispatch()
+        (self.rdir / "report.md").write_text("Synthetic report", encoding="utf-8")
+        create_checkpoint = bridge._make_checkpoint_callback
+        wait_for_terminal = bridge.RolloutFollower.wait_for_terminal
+        failed_barriers = []
+        stderr = io.StringIO()
+
+        def wait_with_new_events(follower, **options):
+            self.append_events(self.message(token, "ours"), self.event("task_complete", "ours"))
+            return wait_for_terminal(follower, **options)
+
+        def fail_directory_sync(directory):
+            self.assertEqual(directory, self.rdir)
+            failed_barriers.append(self.read_receipt("dispatch.json")["target_turn_id"])
+            raise OSError("injected checkpoint directory fsync")
+
+        def create_checkpoint_with_sync_failure(*args, **options):
+            checkpoint = create_checkpoint(*args, **options)
+
+            def persist(data):
+                with mock.patch.object(bridge, "_sync_directory", side_effect=fail_directory_sync):
+                    checkpoint(data)
+
+            return persist
+
+        with (contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()),
+              mock.patch.object(bridge.RolloutFollower, "wait_for_terminal", wait_with_new_events),
+              mock.patch.object(bridge, "_make_checkpoint_callback", create_checkpoint_with_sync_failure)):
+            code = self.watch()
+
+        self.assertEqual(code, 1, stderr.getvalue())
+        self.assertEqual(failed_barriers, ["ours"])
+        self.assertIn("directory durability is unconfirmed", stderr.getvalue())
+        self.assertIn("may already be visible", stderr.getvalue())
+        self.assertIn("injected checkpoint directory fsync", stderr.getvalue())
+        dispatch = self.read_receipt("dispatch.json")
+        self.assertEqual((dispatch["phase"], dispatch["run_token"]), ("queued", token))
+        self.assertEqual(dispatch["checkpoint"]["target_turn_id"], "ours")
+        self.assertFalse((self.rdir / "result.json").exists())
+        state = bridge.load_state(self.handoff, "project")
+        self.assertEqual(state["in_flight_rounds"][self.rdir.name]["run_token"], token)
+
+    def test_copytruncate_recovery_does_not_assign_an_old_abort_to_the_target(self) -> None:
+        token = self.dispatch()
+        self.append_events(self.event("turn_aborted", None), self.message(token, "ours"))
+        self.assertEqual(self.watch("--timeout", "0.06"), 3)
+        self.assertEqual(self.read_receipt("dispatch.json")["target_turn_id"], "ours")
+        shutil.copyfile(self.log, self.log.with_suffix(".jsonl.1"))
+        self.log.write_text("", encoding="utf-8")
+        self.append_events(self.event("task_complete", "ours"))
+        self.assertEqual(self.watch(), 0)
+        self.assertEqual(self.read_receipt("result.json")["turn_id"], "ours")
+
+    def test_online_watcher_reads_the_middle_of_two_rotations(self) -> None:
+        token = self.dispatch()
+        state = bridge.TurnWatchState(run_token=token)
+        follower = bridge.RolloutFollower(self.log, self.log.stat().st_size, self.home, "thread-a")
+        follower.open()
+        self.addCleanup(follower.close)
+        self.log.rename(self.log.with_suffix(".jsonl.2"))
+        self.append_events(self.message(token, "ours"))
+        self.log.rename(self.log.with_suffix(".jsonl.1"))
+        self.append_events(self.event("task_complete", "ours"))
+        self.assertEqual(follower.wait_for_terminal(state, timeout_sec=0.35, start_timeout_sec=0), "task_complete")
+        self.assertEqual(state.target_turn_id, "ours")
+
+    def test_numbered_archives_follow_rotation_order_after_copying(self) -> None:
+        self.check_numbered_archives_after_copying()
+
+    def test_numbered_archives_with_identical_session_timestamps_keep_rotation_order(self) -> None:
+        self.check_numbered_archives_after_copying(shared_timestamp=True)
+
+    def check_numbered_archives_after_copying(self, shared_timestamp: bool = False) -> None:
+        prefix = ""
+        if shared_timestamp:
+            header = {"type": "session_meta", "timestamp": "2026-12-01T08:00:00Z", "payload": {"id": "thread-a"}}
+            prefix = json.dumps(header) + "\n"
+            self.log.write_text(prefix)
+        token = self.dispatch()
+        self.log.rename(self.log.with_suffix(".jsonl.3"))
+        newer = self.log.with_suffix(".jsonl.1")
+        finish = self.event("task_complete", "ours")
+        older = self.log.with_suffix(".jsonl.2")
+        start = self.message(token, "ours")
+        if shared_timestamp:
+            start["timestamp"] = "2026-12-01T08:01:00Z"
+            finish["timestamp"] = "2026-12-01T08:02:00Z"
+        newer.write_text(prefix + json.dumps(finish) + "\n")
+        older.write_text(prefix + json.dumps(start) + "\n")
+        # The copies arrived newest-first. Birth time and mtime disagree with rotation order.
+        os.utime(older, (1_900_000_000, 1_900_000_000))
+        self.log.write_text(prefix)
+        self.assertEqual(self.watch(), 0)
+        self.assertEqual(self.read_receipt("result.json")["turn_id"], "ours")
+
+    def test_online_copytruncate_recovers_an_unread_marker_from_the_archive(self) -> None:
+        token = self.dispatch()
+        follower = bridge.RolloutFollower(self.log, self.log.stat().st_size, self.home, "thread-a")
+        follower.open()
+        self.addCleanup(follower.close)
+        self.append_events(self.message(token, "ours"))
+        shutil.copyfile(self.log, self.log.with_suffix(".jsonl.1"))
+        self.log.write_text("", encoding="utf-8")
+        self.append_events(self.event("task_complete", "ours"))
+        state = bridge.TurnWatchState(run_token=token)
+        self.assertEqual(follower.wait_for_terminal(state, timeout_sec=0.35, start_timeout_sec=0), "task_complete")
+        self.assertEqual(state.target_turn_id, "ours")
+
+    def test_copytruncate_preserves_a_shared_pre_dispatch_prefix_across_both_watch_modes(self) -> None:
+        self.append_events(self.event("turn_aborted", None, reason="historical"))
+        original = self.log.read_bytes()
+        token = self.dispatch()
+        follower = bridge.RolloutFollower(self.log, len(original), self.home, "thread-a")
+        follower.open()
+        self.addCleanup(follower.close)
+        self.append_events(self.event("task_started", "ours", turn_attribution={"turn_trigger": "queue"}),
+                           self.message(token, "ours"))
+        shutil.copyfile(self.log, self.log.with_suffix(".jsonl.1"))
+        self.log.write_bytes(original)
+        self.append_events(self.event("task_complete", "ours"))
+        with self.subTest(watcher="already open"):
+            state = bridge.TurnWatchState(run_token=token)
+            self.assertEqual(follower.wait_for_terminal(state, timeout_sec=0.4, start_timeout_sec=0), "task_complete")
+            self.assertEqual(state.target_turn_id, "ours")
+        with self.subTest(watcher="resumed"):
+            self.assertEqual(self.watch(), 0)
+            self.assertEqual(self.read_receipt("result.json")["turn_id"], "ours")
+
+    def test_dispatch_retains_queue_acceptance_witnessed_by_a_concurrent_watcher(self) -> None:
+        saved_run = subprocess.run
+        queue_id = "00000000-0000-4000-8000-000000000001"
+
+        def finish_queue(argv, **options):
+            if argv[0] != "/usr/bin/true":
+                return saved_run(argv, **options)
+            text = argv[argv.index("--message") + 1]
+            _seed_queue_db(self.home, [(queue_id, "thread-a", json.dumps({"text": text}), 1)])
+            self.assertEqual(self.watch("--start-timeout", "0.01"), 2)
+            self.assertEqual(self.read_receipt("dispatch.json")["queued_message_id"], queue_id)
+            _seed_queue_db(self.home, [])
+            return subprocess.CompletedProcess(argv, 1, "", "after enqueue")
+
+        with mock.patch.object(bridge.subprocess, "run", side_effect=finish_queue):
+            rc = self.cli("dispatch", "--round-id", "round-001", "--raw-message", "fixture",
+                          "--rework", "--batch-id", "batch", "--no-wait")
+        self.assertEqual(rc, 0)
+        state = bridge.load_state(self.handoff, "project")
+        self.assertEqual(state["batch_loops"]["batch"], 1)
+        self.assertEqual(state["in_flight_rounds"]["round-001"]["queued_message_id"], queue_id)
+
+    def test_observed_queue_id_and_rejection_are_serialized(self) -> None:
+        saved_run = subprocess.run
+        read_queue = bridge.check_target_queue_state
+        queue_id = "00000000-0000-4000-8000-000000000002"
+        observed, release = threading.Event(), threading.Event()
+        listener = threading.Thread(target=self.watch, args=("--timeout", "0.15"))
+
+        def pause_after_observing(*args, **kwargs):
+            result = read_queue(*args, **kwargs)
+            if threading.current_thread() is listener and result == ("present", queue_id):
+                observed.set()
+                release.wait(3)
+            return result
+
+        def reject_after_consumption(argv, **options):
+            if argv[0] != "/usr/bin/true":
+                return saved_run(argv, **options)
+            text = argv[argv.index("--message") + 1]
+            _seed_queue_db(self.home, [(queue_id, "thread-a", json.dumps({"text": text}), 1)])
+            listener.start()
+            self.assertTrue(observed.wait(2))
+            _seed_queue_db(self.home, [])
+            timer.start()
+            return subprocess.CompletedProcess(argv, 9, "", "queue rejected")
+
+        # With atomic discovery the sender waits for the watcher. With a split
+        # read and write the sender can refund before the watcher is released.
+        timer = threading.Timer(0.5, release.set)
+        try:
+            with mock.patch.object(bridge, "check_target_queue_state", side_effect=pause_after_observing), \
+                 mock.patch.object(bridge.subprocess, "run", side_effect=reject_after_consumption):
+                rc = self.cli("dispatch", "--round-id", "round-001", "--raw-message", "fixture",
+                              "--rework", "--batch-id", "batch", "--no-wait")
+        finally:
+            release.set()
+            timer.cancel()
+            if listener.ident is not None:
+                listener.join(3)
+        self.assertEqual(rc, 0)
+        state = bridge.load_state(self.handoff, "project")
+        self.assertEqual(state["in_flight_rounds"]["round-001"]["queued_message_id"], queue_id)
+        self.assertEqual(state["batch_loops"]["batch"], 1)
+
+    def dispatch_rework_with_queue_reply(self, round_id, batch_id, queue_reply):
+        run = subprocess.run
+
+        def with_queue_reply(argv, **options):
+            if argv[:2] == ["/usr/bin/true", "queue"]:
+                return queue_reply(argv)
+            return run(argv, **options)
+
+        with mock.patch.object(bridge.subprocess, "run", side_effect=with_queue_reply):
+            return self.cli(
+                "dispatch", "--round-id", round_id, "--raw-message", "fixture",
+                "--rework", "--batch-id", batch_id, "--no-wait",
+            )
+
+    def test_queue_cli_pre_write_rejections_release_only_their_rework_reservation(self) -> None:
+        required_arguments = (
+            "error: the following required arguments were not provided:\n"
+            "  --thread <THREAD>\n  --message <TEXT>\n\n"
+            "Usage: codex queue --thread <THREAD> --message <TEXT>"
+        )
+        cases = {
+            "missing-thread": (1, self.MISSING_THREAD_DIAGNOSTIC),
+            "unexpected-argument": (
+                2, f"error: unexpected argument '--bad-flag' found\n\n{self.QUEUE_USAGE}\n\n"
+                "For more information, try '--help'.\n"
+            ),
+            "similar-argument": (
+                2, "error: unexpected argument '--messag' found\n\n"
+                "  tip: a similar argument exists: '--message'\n\n"
+                "Usage: codex queue --thread <THREAD> --message <TEXT>\n\n"
+                "For more information, try '--help'.\n"
+            ),
+            "invalid-value": (
+                2, f"error: invalid value 'other' for '--remote <ADDR>': expected a WebSocket URL\n\n{self.QUEUE_USAGE}"
+            ),
+            "invalid-value-without-reason": (
+                2, f"error: invalid value 'other' for '--remote <ADDR>'\n\n{self.QUEUE_USAGE}"
+            ),
+            "required-arguments": (2, required_arguments + "\n"),
+            "required-with-remote": (2, required_arguments + " --remote <ADDR>\n"),
+            "required-with-resume": (2, required_arguments + " --resume\n"),
+            "required-with-resume-and-remote": (2, required_arguments + " --resume --remote <ADDR>\n"),
+            "unexpected-with-remote-and-resume": (
+                2, "error: unexpected argument '--bad-flag' found\n\n"
+                "Usage: codex queue --thread <THREAD> --message <TEXT> --remote <ADDR> --resume\n"
+            ),
+            "legacy": (9, "Queue rejected"),
+        }
+        for round_id, (returncode, diagnostic) in cases.items():
+            with self.subTest(round_id=round_id):
+                accepted_round = f"{round_id}-accepted"
+                self.assertEqual(self.cli(
+                    "dispatch", "--round-id", accepted_round, "--raw-message", "fixture",
+                    "--rework", "--batch-id", round_id, "--no-wait",
+                ), 0)
+                state = bridge.load_state(self.handoff, "project")
+                accepted_token = state["in_flight_rounds"][accepted_round]["run_token"]
+                rc = self.dispatch_rework_with_queue_reply(
+                    round_id, round_id, lambda argv: subprocess.CompletedProcess(argv, returncode, "", diagnostic)
+                )
+                receipt = json.loads((self.rdir.with_name(round_id) / "dispatch.json").read_text())
+                self.assertEqual((rc, receipt["phase"]), (1, "rejected"))
+                state = bridge.load_state(self.handoff, "project")
+                self.assertNotIn(round_id, state["in_flight_rounds"])
+                self.assertEqual(state["batch_rework_tokens"][round_id], [accepted_token])
+                self.assertEqual(state["batch_loops"][round_id], 1)
+
+    def test_ambiguous_queue_failures_keep_rework_reservations(self) -> None:
+        clap_error = "error: unexpected argument '--bad-flag' found"
+        value_error = "error: invalid value 'fixture' for '--remote <ADDR>'"
+        cases = {
+            "thread-mismatch": (1, self.MISSING_THREAD_DIAGNOSTIC.replace("thread-a", "other")),
+            "rpc-extra-error": (1, self.MISSING_THREAD_DIAGNOSTIC + "\nI/O error"),
+            "no-usage": (2, clap_error),
+            "other-usage": (2, f"{clap_error}\n\nUsage: codex queued"),
+            "wrong-exit": (1, f"{clap_error}\n\n{self.QUEUE_USAGE}"),
+            "signalled": (-9, "Queue rejected"),
+            "mixed-diagnostics": (2, f"{clap_error}\n  Caused by: I/O error while writing\n\n{self.QUEUE_USAGE}"),
+            "inline-permission-error": (2, f"{value_error}: Permission denied (os error 13)\n\n{self.QUEUE_USAGE}"),
+            "inline-full-disk": (2, f"{value_error}: No space left on device (os error 28)\n\n{self.QUEUE_USAGE}"),
+            "inline-queue-write-error": (2, f"{value_error}: failed to save the queue storage\n\n{self.QUEUE_USAGE}"),
+            "conflicting-output": (1, "Queue rejected", "Message written to queue, did not get a receipt"),
+            "locked-db": (1, "error: database is locked"),
+            "io-error": OSError("I/O error"),
+            "timeout": subprocess.TimeoutExpired("codex queue", 30, stderr=clap_error),
+            "unreadable-db": (1, self.MISSING_THREAD_DIAGNOSTIC),
+            "unavailable-after-launch-failure": PermissionError("could not launch codex"),
+        }
+        db = self.home / "queue_1.sqlite"
+        for round_id, failure in cases.items():
+            with self.subTest(round_id=round_id):
+                if round_id in ("unreadable-db", "unavailable-after-launch-failure"):
+                    db.write_bytes(b"unreadable SQLite file")
+
+                def fail(argv):
+                    if isinstance(failure, Exception):
+                        raise failure
+                    returncode, diagnostic, *output = failure
+                    return subprocess.CompletedProcess(argv, returncode, "".join(output), diagnostic)
+
+                rc = self.dispatch_rework_with_queue_reply(round_id, round_id, fail)
+                state = bridge.load_state(self.handoff, "project")
+                receipt = json.loads((self.rdir.with_name(round_id) / "dispatch.json").read_text())
+                self.assertEqual((rc, receipt["phase"]), (6, "unknown"))
+                self.assertEqual(state["in_flight_rounds"][round_id]["run_token"], receipt["run_token"])
+                self.assertEqual(state["batch_rework_tokens"][round_id], [receipt["run_token"]])
+                self.assertEqual(state["batch_loops"][round_id], 1)
+
+    def test_unavailable_sqlite_snapshots_cannot_refund_rework(self) -> None:
+        path = self.home / "queue_1.sqlite"
+        for condition in ("snapshot_busy", "unreadable", "corrupt", "wrong-schema"):
+            with self.subTest(condition=condition), contextlib.ExitStack() as cleanup:
+                path.unlink(missing_ok=True)
+                if condition == "snapshot_busy":
+                    _seed_queue_db(self.home, [("other", "thread-a", "{}", 1)])
+                    writer = cleanup.enter_context(contextlib.closing(sqlite3.connect(path)))
+                    writer.execute("BEGIN IMMEDIATE")
+                    writer.execute("UPDATE queued_items SET queue_order = 2")
+                elif condition == "unreadable":
+                    path.mkdir()
+                    cleanup.callback(path.rmdir)
+                elif condition == "corrupt":
+                    path.write_bytes(b"malformed SQLite fixture")
+                else:
+                    with contextlib.closing(sqlite3.connect(path)) as writer:
+                        writer.execute("CREATE TABLE unrelated(x INT)")
+                if condition != "wrong-schema":
+                    with self.assertRaises(bridge.SQLiteSnapshotError) as captured:
+                        with bridge.open_ro_sqlite_snapshot(path):
+                            self.fail("Expected the snapshot to be unavailable")
+                    self.assertEqual(captured.exception.code, condition)
+                rc = self.dispatch_rework_with_queue_reply(
+                    condition, condition, lambda argv: subprocess.CompletedProcess(argv, 1, "", "Queue rejected"),
+                )
+                receipt = json.loads((self.rdir.with_name(condition) / "dispatch.json").read_text())
+                self.assertEqual((rc, receipt["phase"]), (6, "unknown"))
+                self.assertEqual(bridge.get_queued_items_for_thread(self.home, "thread-a"), (False, []))
+                self.assertEqual(bridge.check_target_queue_state(self.home, "thread-a", None, receipt["run_token"]),
+                                 ("unavailable", None))
+                state = bridge.load_state(self.handoff, "project")
+                self.assertEqual(state["in_flight_rounds"][condition]["run_token"], receipt["run_token"])
+                self.assertEqual(state["batch_rework_tokens"][condition], [receipt["run_token"]])
+                self.assertEqual(state["batch_loops"][condition], 1)
+
+    def test_missing_queue_in_valid_home_is_known_empty(self) -> None:
+        queue = self.home / "queue_1.sqlite"
+        queue.unlink()
+        rc = self.dispatch_rework_with_queue_reply(
+            "absent", "batch", lambda argv: subprocess.CompletedProcess(argv, 1, "", "Queue rejected"),
+        )
+        receipt = json.loads((self.rdir.with_name("absent") / "dispatch.json").read_text())
+        self.assertEqual((rc, receipt["phase"]), (1, "rejected"))
+        self.assertEqual(bridge.get_queued_items_for_thread(self.home, "thread-a"), (True, []))
+        self.assertEqual(bridge.check_target_queue_state(self.home, "thread-a", None, receipt["run_token"]),
+                         ("absent", None))
+        state = bridge.load_state(self.handoff, "project")
+        self.assertNotIn("absent", state["in_flight_rounds"])
+        self.assertFalse(state["batch_rework_tokens"].get("batch"))
+        queue.with_name(queue.name + "-wal").touch()
+        self.assertEqual(bridge.get_queued_items_for_thread(self.home, "thread-a"), (False, []))
+
+    def test_queue_acceptance_evidence_overrides_known_rejection_diagnostics(self) -> None:
+        queue_id = "00000000-0000-4000-8000-000000000003"
+        for source in ("stdout", "sqlite", "rollout"):
+            with self.subTest(source=source):
+                _seed_queue_db(self.home, [])
+
+                def fail_after_acceptance(argv):
+                    payload = argv[argv.index("--message") + 1]
+                    output = ""
+                    if source == "sqlite":
+                        _seed_queue_db(self.home, [(queue_id, "thread-a", json.dumps({"text": payload}), 1)])
+                    elif source == "rollout":
+                        token = bridge.extract_bridge_header_token(payload)
+                        self.append_events(self.message(token, "ours"))
+                    else:
+                        output = f"Queued message {queue_id} for thread thread-a.\n"
+                    return subprocess.CompletedProcess(argv, 1, output, self.MISSING_THREAD_DIAGNOSTIC)
+
+                self.assertEqual(self.dispatch_rework_with_queue_reply(source, source, fail_after_acceptance), 0)
+                state = bridge.load_state(self.handoff, "project")
+                receipt = json.loads((self.rdir.with_name(source) / "dispatch.json").read_text())
+                self.assertEqual(receipt["phase"], "queued_after_nonzero_exit")
+                self.assertEqual(receipt["queued_message_id"], None if source == "rollout" else queue_id)
+                self.assertEqual(state["in_flight_rounds"][source]["phase"], receipt["phase"])
+                self.assertEqual(state["batch_rework_tokens"][source], [receipt["run_token"]])
+
+    def test_dispatch_and_watch_report_queue_ids_first_seen_during_wait(self) -> None:
+        wait_for_terminal = bridge.RolloutFollower.wait_for_terminal
+        queue_id = "00000000-0000-4000-8000-000000000004"
+        for entrypoint in ("dispatch", "watch"):
+            with self.subTest(entrypoint=entrypoint):
+                round_id = f"late-{entrypoint}"
+                directory = self.rdir.with_name(round_id)
+                _seed_queue_db(self.home, [])
+                options = ("--round-id", round_id, "--raw-message", "fixture")
+                if entrypoint == "watch":
+                    self.assertEqual(self.cli("dispatch", *options, "--no-wait"), 0)
+                    options = ("--round-id", round_id, "--resume-inflight")
+
+                def wait(follower, **kwargs):
+                    self.assertIsNone(kwargs["queued_msg_id"])
+                    probe = kwargs["queue_probe"]
+
+                    def first_wait_probe():
+                        receipt = json.loads((directory / "dispatch.json").read_text())
+                        self.assertIsNone(receipt["queued_message_id"])
+                        payload = json.dumps({"text": bridge.format_run_marker(receipt["run_token"])})
+                        _seed_queue_db(self.home, [(queue_id, "thread-a", payload, 1)])
+                        return probe()
+
+                    kwargs["queue_probe"] = first_wait_probe
+                    return wait_for_terminal(follower, **kwargs)
+
+                with mock.patch.object(bridge.RolloutFollower, "wait_for_terminal", new=wait), \
+                     mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                    rc = self.cli(entrypoint, *options, "--timeout", "1", "--start-timeout", "0.01", "--json")
+                self.assertEqual(rc, 2)
+                result = json.loads((directory / "result.json").read_text())
+                dispatch = json.loads((directory / "dispatch.json").read_text())
+                self.assertEqual(result, json.loads(stdout.getvalue()))
+                self.assertEqual(result["queued_message_id"], dispatch["queued_message_id"])
+                self.assertEqual(result["queued_message_id"], queue_id)
+                self.assertIn(queue_id, result["note"])
+
+    def test_result_commit_uses_queue_id_persisted_by_another_watcher(self) -> None:
+        token = self.dispatch()
+        queue_id = "00000000-0000-4000-8000-000000000005"
+        commit_round_result = bridge.commit_round_result
+
+        def commit_after_another_probe(**kwargs):
+            self.assertEqual(kwargs["result"]["status"], "queue_consumed_uncorrelated")
+            self.assertIsNone(kwargs["result"]["queued_message_id"])
+            text = json.dumps({"text": bridge.format_run_marker(token)})
+            _seed_queue_db(self.home, [(queue_id, "thread-a", text, 1)])
+            self.assertEqual(
+                bridge._observe_round_queue(self.handoff, "project", "round-001", self.rdir, self.home, "thread-a", token),
+                ("present", queue_id),
+            )
+            _seed_queue_db(self.home, [])
+            return commit_round_result(**kwargs)
+
+        with mock.patch.object(bridge, "commit_round_result", side_effect=commit_after_another_probe):
+            self.assertEqual(self.watch("--start-timeout", "0.01", "--correlation-grace", "0.01"), 5)
+        self.assertEqual(self.read_receipt("dispatch.json")["queued_message_id"], queue_id)
+        result = self.read_receipt("result.json")
+        self.assertEqual(result["queued_message_id"], queue_id)
+        self.assertIn(queue_id, result["note"])
+
+    def test_old_review_receipt_inherits_its_delivery_requirement(self) -> None:
+        token = self.dispatch(mode="review")
+        self.append_events(self.message(token, "ours"), self.event("task_complete", "ours"))
+        self.assertEqual(self.watch(), 7)
+        result = self.read_receipt("result.json")
+        for key in ("mode", "delivery_status", "report_updated"):
+            result.pop(key, None)
+        bridge._write_json_atomic(self.rdir / "result.json", result)
+        self.assertEqual(self.watch(), 7)
+        self.assertEqual(self.watch("--reverify-report"), 7)
+        (self.rdir / "report.md").write_text("Completed review", encoding="utf-8")
+        self.assertEqual(self.watch("--reverify-report"), 0)
+
+    def test_archived_acceptance_prevents_refund_after_a_nonzero_queue_exit(self) -> None:
+        saved_run = subprocess.run
+
+        def rotate_before_exit(argv, **options):
+            if argv[0] != "/usr/bin/true":
+                return saved_run(argv, **options)
+            token = self.read_receipt("dispatch.json")["run_token"]
+            self.append_events(self.message(token, "ours"))
+            self.log.rename(self.log.with_suffix(".jsonl.1"))
+            self.append_events(self.event("task_complete", "ours"))
+            return subprocess.CompletedProcess(argv, 9, "", "after enqueue")
+
+        with mock.patch.object(bridge.subprocess, "run", side_effect=rotate_before_exit):
+            rc = self.cli("dispatch", "--round-id", "round-001", "--raw-message", "fixture",
+                          "--rework", "--batch-id", "batch", "--no-wait")
+        self.assertEqual(rc, 0)
+        self.assertEqual(bridge.load_state(self.handoff, "project")["batch_loops"]["batch"], 1)
+        self.assertNotEqual(self.cli("dispatch", "--round-id", "round-001", "--raw-message", "duplicate"), 0)
+        self.assertEqual(self.watch(), 0)
+        self.assertEqual(self.read_receipt("result.json")["turn_id"], "ours")
+
+    def test_interrupted_initial_intent_rebuilds_the_index_sequence_and_quota_once(self) -> None:
+        save_state = bridge._write_state_unlocked
+
+        def interrupt_state(directory, project, state):
+            if self.rdir.joinpath("dispatch.json").is_file() and "round-001" in state["in_flight_rounds"]:
+                raise OSError("lost process after writing dispatch.json")
+            return save_state(directory, project, state)
+
+        with mock.patch.object(bridge, "_write_state_unlocked", side_effect=interrupt_state):
+            rc = self.cli("dispatch", "--round-id", "round-001", "--raw-message", "fixture",
+                          "--rework", "--batch-id", "batch", "--no-wait")
+        self.assertEqual(rc, 1)
+        intent = self.read_receipt("dispatch.json")
+        for _ in range(2):
+            state = bridge.load_state(self.handoff, "project")
+            self.assertIn("round-001", state["in_flight_rounds"])
+            self.assertEqual(state["in_flight_rounds"]["round-001"]["run_token"], intent["run_token"])
+            self.assertEqual(state["dispatch_seq"], intent["dispatch_seq"])
+            self.assertEqual(state["batch_rework_tokens"]["batch"], [intent["run_token"]])
+            self.assertEqual(state["batch_loops"]["batch"], 1)
+        self.assertEqual(self.cli("watch", "--resume-inflight", "--timeout", "1.2",
+                                  "--start-timeout", "0.01", "--correlation-grace", "0.02", "--json"), 6)
+        self.assertEqual(self.cli("dispatch", "--round-id", "next", "--raw-message", "fixture", "--no-wait"), 0)
+        self.assertGreater(bridge.load_state(self.handoff, "project")["dispatch_seq"], intent["dispatch_seq"])
+
+    def test_plain_queued_message_cannot_complete_a_pending_bridge_round(self) -> None:
+        token = "project:round:fixture"
+        for other_id in ("ordinary", None):
+            with self.subTest(other_id=other_id):
+                other = self.message("", other_id)
+                other["payload"]["content"] = "Ordinary user input"
+                events = (
+                    self.message(token),
+                    self.event("task_started", "ordinary", turn_attribution={"turn_trigger": "queue"}),
+                    other, self.event("task_complete", "ordinary"),
+                    self.message(token, "ours"), self.event("task_complete", "ours"),
+                )
+                state = bridge.TurnWatchState(run_token=token)
+                self.assertTrue(any(bridge.process_rollout_object(event, state) for event in events))
+                self.assertEqual(state.target_turn_id, "ours")
+
+    def test_cached_review_checks_home_and_ignores_invisible_report_text(self) -> None:
+        token = self.dispatch(mode="review")
+        report = self.rdir / "report.md"
+        report.write_text("\u200e\u2063", encoding="utf-8")
+        self.append_events(self.message(token, "ours"), self.event("task_complete", "ours"))
+        self.assertEqual(self.watch(), 7)
+        cached = self.read_receipt("result.json")
+        report.write_text("Completed review", encoding="utf-8")
+        self.assertEqual(self.watch("--reverify-report", home=self.home / "different-home"), 1)
+        self.assertEqual(self.read_receipt("result.json"), cached)
+        self.assertEqual(self.watch("--reverify-report"), 0)
+
+    def test_report_delivery_requires_visible_content_when_unicode_modifiers_are_present(self) -> None:
+        token = self.dispatch(mode="review")
+        self.append_events(self.message(token, "ours"), self.event("task_complete", "ours"))
+        self.assertEqual(self.watch(), 7)
+        report = self.rdir / "report.md"
+        for content, expected_rc in (
+            ("\u0301", 7), ("\ufe0f", 7), ("\U000e0100", 7), ("\u200d\u0301 \ufe0f", 7),
+            ("e\u0301", 0), ("复核", 0), ("☀\ufe0f", 0), ("。", 0),
+        ):
+            with self.subTest(content=ascii(content)):
+                report.write_text(content, encoding="utf-8")
+                self.assertEqual(self.watch("--reverify-report"), expected_rc)
+                receipt = self.read_receipt("result.json")
+                self.assertIs(receipt["report_digest"]["non_empty"], expected_rc == 0)
+                self.assertEqual(receipt["delivery_status"], "verified" if expected_rc == 0 else "missing_or_stale_report")
+        for raw, visible in (
+            (b"\xff\xfe", False), (b"\x00\x00\xfe\xff", False), (b"\xff", False),
+            ("\u3000".encode("utf-16"), False), ("\ufe0f".encode("utf-32"), False),
+            ("审阅".encode("utf-16"), True), ("完成".encode("utf-32"), True),
+            (b"\xff" + "正文".encode(), True), ("\ufffd".encode(), True),
+        ):
+            with self.subTest(raw=raw.hex()):
+                report.write_bytes(raw)
+                self.assertEqual(self.watch("--reverify-report"), 0 if visible else 7)
+                self.assertIs(self.read_receipt("result.json")["report_digest"]["non_empty"], visible)
+
+    def test_status_repairs_a_reverification_interrupted_after_its_result_write(self) -> None:
+        token = self.dispatch(mode="review")
+        self.append_events(self.message(token, "ours"), self.event("task_complete", "ours"))
+        self.assertEqual(self.watch(), 7)
+        (self.rdir / "report.md").write_text("Completed review", encoding="utf-8")
+        save_state = bridge._write_state_unlocked
+
+        def interrupt_state(directory, project, state):
+            if (state.get("last_round") or {}).get("delivery_status") == "verified":
+                raise OSError("lost process after writing result.json")
+            return save_state(directory, project, state)
+
+        with mock.patch.object(bridge, "_write_state_unlocked", side_effect=interrupt_state):
+            self.assertEqual(self.watch("--reverify-report"), 1)
+        self.assertEqual(self.read_receipt("result.json")["delivery_status"], "verified")
+        self.assertEqual(self.cli("status"), 0)
+        state = bridge.load_state(self.handoff, "project", reconcile=False)
+        self.assertEqual(state["last_round"]["delivery_status"], "verified")
+        self.assertIs(state["last_round"]["report_updated"], True)
+
+    def test_reverification_cannot_restore_a_superseded_report_snapshot(self) -> None:
+        token = self.dispatch(mode="review")
+        self.append_events(self.message(token, "ours"), self.event("task_complete", "ours"))
+        self.assertEqual(self.watch(), 7)
+        report = self.rdir / "report.md"
+        report.write_text("Valid when the first reviewer looked", encoding="utf-8")
+        sampled, release, second_done = threading.Event(), threading.Event(), threading.Event()
+        read_bytes = Path.read_bytes
+        codes = {}
+
+        def pause_first_snapshot(path):
+            value = read_bytes(path)
+            if path == report and threading.current_thread() is first and not sampled.is_set():
+                sampled.set()
+                if not release.wait(3):
+                    raise TimeoutError("timed out waiting to resume the older snapshot")
+            return value
+
+        def verify(name):
+            codes[name] = self.watch("--reverify-report")
+            if name == "second":
+                second_done.set()
+
+        first = threading.Thread(target=verify, args=("first",))
+        second = threading.Thread(target=verify, args=("second",))
+        with mock.patch.object(Path, "read_bytes", new=pause_first_snapshot):
+            first.start()
+            try:
+                self.assertTrue(sampled.wait(2))
+                report.unlink()
+                second.start()
+                # A serialized verifier may be waiting for the first verifier's lock.
+                second_done.wait(0.35)
+            finally:
+                release.set()
+                first.join(3)
+                if second.ident is not None:
+                    second.join(3)
+        self.assertEqual(codes["second"], 7)
+        self.assertEqual(self.watch(), 7)
+        self.assertFalse(self.read_receipt("result.json")["report_exists"])
+
+    def test_prepared_repo_lock_survives_a_rebind_with_no_known_repo(self) -> None:
+        self.assertEqual(self.cli("prepare-round", "--mode", "review", "--round-id", "round-001"), 0)
+        old_task = (self.rdir / "task.md").read_text(encoding="utf-8")
+        self.log.with_name("rollout-thread-b.jsonl").write_text('{"type":"session_meta","payload":{"id":"thread-b"}}\n')
+        with mock.patch.object(bridge, "find_codex_binary", return_value="/usr/bin/true"):
+            rc = self.cli("bind", "--thread", "thread-b")
+        if rc == 0:
+            self.assertNotEqual(self.cli("dispatch", "--round-id", "round-001", "--no-wait"), 0)
+            self.cli("prepare-round", "--mode", "review", "--round-id", "round-001")
+        self.assertEqual(self.read_receipt("round_meta.json")["repo_path"], str(self.repo.resolve()))
+        self.assertEqual((self.rdir / "task.md").read_text(encoding="utf-8"), old_task)
+        self.assertFalse((self.rdir / "dispatch.json").exists())
+
+    def test_legacy_task_header_keeps_its_repo_until_an_explicit_override(self) -> None:
+        other = self.home / "repo-b"
+        other.mkdir()
+        log = self.log.with_name("rollout-thread-b.jsonl")
+        log.write_text('{"type":"session_meta","payload":{"id":"thread-b"}}\n')
+        rounds = {}
+        for field, value in (("missing", None), ("null", None), ("empty", "")):
+            for operation in ("reprepare", "dispatch", "override"):
+                rid = f"{field}-{operation}"
+                self.assertEqual(self.cli("prepare-round", "--mode", "review", "--round-id", rid), 0)
+                directory = self.rdir.parent / rid
+                original_task = (directory / "task.md").read_bytes()
+                self.assertIn(os.fsencode(self.repo.resolve()), original_task)
+                meta = json.loads((directory / "round_meta.json").read_text())
+                meta.pop("thread_id", None)
+                if field == "missing":
+                    del meta["repo_path"]
+                else:
+                    meta["repo_path"] = value
+                bridge._write_json_atomic(directory / "round_meta.json", meta)
+                rounds[field, operation] = (directory, original_task, meta)
+
+        _seed_state_db(self.home, [("thread-b", "B", str(log), str(other))])
+        with mock.patch.object(bridge, "find_codex_binary", return_value="/usr/bin/true"):
+            self.assertEqual(self.cli("bind", "--thread", "thread-b"), 0)
+        for (field, operation), (directory, original_task, meta) in rounds.items():
+            args = ("--mode", "review", "--round-id", directory.name)
+            with self.subTest(repo_field=field, operation=operation):
+                if operation == "override":
+                    self.assertEqual(self.cli("dispatch", *args, "--allow-repo-mismatch", "--no-wait"), 0)
+                    receipt = json.loads((directory / "dispatch.json").read_text())
+                    self.assertEqual((receipt["repo_path"], receipt["thread_id"]), (str(other.resolve()), "thread-b"))
+                else:
+                    command = ("prepare-round", *args) if operation == "reprepare" else ("dispatch", *args, "--no-wait")
+                    self.assertEqual(self.cli(*command), 1)
+                    self.assertFalse((directory / "dispatch.json").exists())
+                    self.assertEqual((directory / "task.md").read_bytes(), original_task)
+                    self.assertEqual(json.loads((directory / "round_meta.json").read_text()), meta)
+
+    def test_body_repository_reference_does_not_lock_a_legacy_round(self) -> None:
+        args = ("--mode", "review", "--round-id", "round-001")
+        self.assertEqual(self.cli("prepare-round", *args), 0)
+        meta = self.read_receipt("round_meta.json")
+        meta["repo_path"] = None
+        bridge._write_json_atomic(self.rdir / "round_meta.json", meta)
+        task = self.rdir / "task.md"
+        original = task.read_text()
+        header = f"- **目标仓库**：`{self.repo.resolve()}`"
+        self.assertIn(header, original)
+        example = f"- **目标仓库**：`{self.home / 'referenced-only'}`"
+        task.write_text(original.replace(header, "") + "\n" + example + "\n")
+        self.assertEqual(self.cli("dispatch", *args, "--no-wait"), 0)
+        self.assertEqual(self.read_receipt("dispatch.json")["repo_path"], str(self.repo.resolve()))
+
+
+if __name__ == "__main__":
+    unittest.main()
