@@ -222,7 +222,7 @@ class DesktopRelayTests(unittest.TestCase):
 
     def finish_relay(
         self, argv, *, child_factory=None, archive_value=None, output_transform=None, report_transform=None,
-        creation_outcome=None, record_native=True,
+        creation_outcome=None, record_native=True, launcher_terminal="task_complete",
     ):
         claim = self.read_state()["desktop_relay"]
         self.assertEqual(claim["launcher_thread_id"], self.launcher)
@@ -284,7 +284,7 @@ class DesktopRelayTests(unittest.TestCase):
                 event("task_started", turn_id=turn_id, turn_attribution={"turn_trigger": "queue"}),
                 trigger,
                 *native_items,
-                event("task_complete", turn_id=turn_id),
+                event(launcher_terminal, turn_id=turn_id),
             ))
         return self.accepted(argv)
 
@@ -853,6 +853,19 @@ class DesktopRelayTests(unittest.TestCase):
         self.assertEqual(self.read_state()["thread_title"], "Fixture preview")
         self.assertNotIn("desktop_relay", self.read_state())
         self.assertEqual(len(self.queue_calls), 1)
+
+    def test_launcher_terminal_alias_preserves_relay_proof_and_digest(self):
+        def queue(argv):
+            return self.finish_relay(argv, launcher_terminal="turn_complete")
+
+        result = self.assert_result(self.new("--timeout", "2", queue=queue), 0, "bound")
+        self.assertEqual(self.read_state()["thread_id"], result["thread_id"])
+        launcher_rounds = self.state_path("launcher").parent / "rounds"
+        receipt, = launcher_rounds.glob("*/result.json")
+        saved = json.loads(receipt.read_bytes())
+        digest = bridge.stat_file_digest(receipt.with_name("report.md"))
+        self.assertTrue(digest["non_empty"])
+        self.assertEqual(saved["report_digest"], digest)
 
     def test_create_requires_readback_of_explicit_settings(self):
         def queue(argv):

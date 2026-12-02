@@ -764,7 +764,11 @@ class RuntimeStateTests(unittest.TestCase):
         pending = self.round(project, "pending")
         self.round(project, "stale", delivery="missing_or_stale_report")
         self.round(project, "bad-timestamp", date="unknown")
-        self.round(project, "future", date="2125-01-01T00:00:00+00:00")
+        future = self.round(project, "future", date="2125-01-01T00:00:00+00:00")
+        receipt = future / "result.json"
+        bridge._write_json_atomic(receipt, {
+            **self.read(receipt), "turn_completed_at": "2025-01-01T00:00:00Z",
+        })
         self.round(project, "rejected", phase="rejected")
         self.round(project, "unprepared").joinpath("round_meta.json").unlink()
         state = self.read(project / "state.json")
@@ -776,6 +780,8 @@ class RuntimeStateTests(unittest.TestCase):
         preview = self.json_cli("gc", "--older-than-days", "0")
         statuses = {row["round_id"]: row["status"] for row in preview["rounds"]}
         self.assertEqual([rid for rid, status in statuses.items() if status == "candidate"], [old.name])
+        future_row = next(row for row in preview["rounds"] if row["round_id"] == future.name)
+        self.assertEqual(future_row["reason"], "completion is newer than cutoff")
         self.assertEqual(self.footprint(project), before)
         code, _, error = self.cli("gc", "--apply")
         self.assertEqual(code, 1)

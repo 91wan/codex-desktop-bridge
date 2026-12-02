@@ -1774,6 +1774,46 @@ class ChunkLineSplitter:
 # ---- Rollout Event Parsing, Pre-Offset State Recovery & kqueue Watcher ----
 
 
+_ROLLOUT_EVENT_ALIASES = {"turn_started": "task_started", "turn_complete": "task_complete"}
+_TIMING_TIMESTAMP_RE = re.compile(
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2})"
+    r"(?::([0-9]{2})(?:[.,]([0-9]+))?)?([Zz]|[+-](?:[01][0-9]|2[0-3])(?::?[0-5][0-9])?)"
+)
+
+
+def _rollout_event_type(value: Any) -> Optional[str]:
+    return _ROLLOUT_EVENT_ALIASES.get(value, value) if isinstance(value, str) else None
+
+
+def _parse_timing_timestamp(value: Any) -> Optional[dt.datetime]:
+    if not isinstance(value, str):
+        return None
+    match = _TIMING_TIMESTAMP_RE.fullmatch(value)
+    if match is None:
+        return None
+    clock, seconds, fraction, zone = match.groups()
+    clock += ":" + (seconds or "00")
+    if fraction:
+        # Normalize for Python 3.10 while keeping the original stamp in the receipt.
+        clock += "." + fraction[:6].ljust(6, "0")
+    zone = "+0000" if zone in ("Z", "z") else zone.replace(":", "")
+    try:
+        return dt.datetime.fromisoformat(f"{clock}{zone[:3]}:{zone[3:] or '00'}")
+    except ValueError:
+        return None
+
+
+def _rollout_timestamp(iso_timestamp: Any, epoch: Any) -> Optional[str]:
+    if _parse_timing_timestamp(iso_timestamp) is not None:
+        return iso_timestamp
+    if type(epoch) not in (int, float):
+        return None
+    try:
+        return dt.datetime.fromtimestamp(epoch, dt.timezone.utc).isoformat()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def scan_history_state_before_offset(
     rollout_path: Path, limit_offset: int, *, fd: Optional[int] = None,
 ) -> tuple[set[str], list[tuple[dict[str, Any], set[str]]]]:
@@ -1798,7 +1838,9 @@ def scan_history_state_before_offset(
                 for raw_line in splitter.feed(chunk):
                     if (
                         b"task_started" not in raw_line
+                        and b"turn_started" not in raw_line
                         and b"task_complete" not in raw_line
+                        and b"turn_complete" not in raw_line
                         and b"turn_aborted" not in raw_line
                     ):
                         continue
@@ -1811,7 +1853,7 @@ def scan_history_state_before_offset(
                     pl = obj.get("payload")
                     if not isinstance(pl, dict):
                         continue
-                    pt = pl.get("type")
+                    pt = _rollout_event_type(pl.get("type"))
                     tid = pl.get("turn_id")
                     if pt == "task_started" and isinstance(tid, str):
                         active.add(tid)
@@ -1887,14 +1929,17 @@ class TurnWatchState:
     pending_since: Optional[float] = None
     active_turns: set[str] = field(default_factory=set)
     active_queue_turns: list[str] = field(default_factory=list)
+    turn_start_times: dict[str, str] = field(default_factory=dict)
     foreign_turn_ids: set[str] = field(default_factory=set)
     pending_null_aborts: list[tuple[dict[str, Any], set[str]]] = field(default_factory=list)
+    requires_explicit_abort: bool = False
     compactions: int = 0
     events_seen: int = 0
     non_object_lines_skipped: int = 0
     matched_at: Optional[float] = None
     terminal_event: Optional[dict[str, Any]] = None
     terminal_status: Optional[str] = None  # "task_complete" | "turn_aborted"
+    standalone_abort_turn_id: Optional[str] = None
     checkpoint_warning: Optional[str] = None
     queued_message_id: Optional[str] = None
 
@@ -1929,8 +1974,13 @@ class TurnWatchState:
             "target_turn_id": self.target_turn_id,
             "active_turns": sorted(self.active_turns),
             "active_queue_turns": list(self.active_queue_turns),
+            "turn_start_times": {
+                turn_id: timestamp for turn_id, timestamp in self.turn_start_times.items()
+                if turn_id in self.active_turns or turn_id == self.target_turn_id
+            },
             "foreign_turn_ids": sorted(self.foreign_turn_ids),
             "pending_null_aborts": serialize_pending_null_aborts(self.pending_null_aborts),
+            "requires_explicit_abort": self.requires_explicit_abort,
             "terminal_status": self.terminal_status,
             "terminal_event": self.terminal_event,
             "compactions": self.compactions,
@@ -1939,11 +1989,17 @@ class TurnWatchState:
 
     def lose_cursor(self) -> None:
         """Keep explicit evidence when an in-place rewrite removes the verified timeline."""
-        self.remembered_turn_id = self.target_turn_id or self.remembered_turn_id
+        remembered = self.target_turn_id or self.remembered_turn_id
+        self.remembered_turn_id = remembered
         self.target_turn_id = self.tentative_turn_id = None
         self.active_turns.clear()
         self.active_queue_turns.clear()
+        self.turn_start_times = (
+            {remembered: self.turn_start_times[remembered]}
+            if remembered is not None and remembered in self.turn_start_times else {}
+        )
         self.pending_null_aborts.clear()
+        self.requires_explicit_abort = True
         self.unassigned_headers.clear()
         self.ambiguous_user_message = False
         self.pending_correlation = False
@@ -1968,7 +2024,10 @@ def _is_explicit_terminal(obj: Any, turn_id: str) -> bool:
     if not isinstance(obj, dict) or obj.get("type") != "event_msg":
         return False
     payload = obj.get("payload")
-    return isinstance(payload, dict) and payload.get("type") in TERMINAL_STATUSES and payload.get("turn_id") == turn_id
+    return (
+        isinstance(payload, dict) and _rollout_event_type(payload.get("type")) in TERMINAL_STATUSES
+        and payload.get("turn_id") == turn_id
+    )
 
 
 def _fd_has_recovery_evidence(fd: int, offset: int, token: Optional[str], turn_id: Optional[str]) -> bool:
@@ -1978,7 +2037,9 @@ def _fd_has_recovery_evidence(fd: int, offset: int, token: Optional[str], turn_i
         for raw in stream:
             if not raw.endswith(b"\n"):
                 return False
-            if b"AGY-BRIDGE-RUN:" not in raw and not (turn_id and (b"task_complete" in raw or b"turn_aborted" in raw)):
+            if b"AGY-BRIDGE-RUN:" not in raw and not (
+                turn_id and (b"task_complete" in raw or b"turn_complete" in raw or b"turn_aborted" in raw)
+            ):
                 continue
             try:
                 obj = json.loads(raw)
@@ -2004,6 +2065,8 @@ def _resolve_pending_null_aborts(st: TurnWatchState, resolved_tid: str) -> bool:
     If any snapshot narrows down uniquely to `{target_turn_id}` (or `{tentative_turn_id}` not foreign),
     terminate cleanly!
     """
+    if st.requires_explicit_abort:
+        return False
     queue_resolved = [resolved_tid]
     while queue_resolved:
         rtid = queue_resolved.pop(0)
@@ -2063,10 +2126,15 @@ def process_rollout_object(obj: Any, st: TurnWatchState) -> bool:
         return False
 
     ptype = payload.get("type")
+    if top_type == "event_msg":
+        ptype = _rollout_event_type(ptype)
 
     if top_type == "event_msg" and ptype == "task_started":
         turn_id = payload.get("turn_id")
         if isinstance(turn_id, str):
+            started_at = _rollout_timestamp(obj.get("timestamp"), payload.get("started_at"))
+            if started_at is not None:
+                st.turn_start_times.setdefault(turn_id, started_at)
             st.active_turns.add(turn_id)
             attr = payload.get("turn_attribution")
             is_queue = isinstance(attr, dict) and attr.get("turn_trigger") == "queue"
@@ -2178,12 +2246,16 @@ def process_rollout_object(obj: Any, st: TurnWatchState) -> bool:
                 st.active_queue_turns.remove(turn_id)
 
         if st.run_token is None:
-            if turn_id is None and len(st.active_turns) == 1:
+            if turn_id is None and not st.requires_explicit_abort and len(st.active_turns) == 1:
+                st.standalone_abort_turn_id = next(iter(st.active_turns))
                 st.active_turns.clear()
                 st.active_queue_turns.clear()
             st.terminal_status = "turn_aborted"
             st.terminal_event = obj
             return True
+
+        if turn_id is None and st.requires_explicit_abort:
+            return False
 
         eff_target = st.target_turn_id or (
             st.tentative_turn_id if (st.tentative_turn_id and st.tentative_turn_id not in st.foreign_turn_ids) else None
@@ -2433,33 +2505,44 @@ class RolloutFollower:
         if not isinstance(checkpoint, dict):
             checkpoint = {}
         target = checkpoint.get("target_turn_id") or inflight.get("target_turn_id")
+        stored_starts = checkpoint.get("turn_start_times")
+        current_checkpoint = isinstance(stored_starts, dict)
+        requires_explicit_abort = checkpoint.get("requires_explicit_abort") is True
+        turn_start_times = {
+            turn_id: timestamp for turn_id, timestamp in stored_starts.items()
+            if isinstance(turn_id, str) and _parse_timing_timestamp(timestamp) is not None
+        } if current_checkpoint else {}
         terminal = checkpoint.get("terminal_status")
         event = checkpoint.get("terminal_event")
         payload = event.get("payload") if isinstance(event, dict) and event.get("type") == "event_msg" else None
         if (
             target and terminal in TERMINAL_STATUSES and isinstance(payload, dict)
-            and payload.get("type") == terminal
-            and (payload.get("turn_id") == target or (terminal == "turn_aborted" and payload.get("turn_id") is None))
+            and _rollout_event_type(payload.get("type")) == terminal
+            and (payload.get("turn_id") == target or (
+                current_checkpoint and not requires_explicit_abort
+                and terminal == "turn_aborted" and payload.get("turn_id") is None
+            ))
         ):
             self.rollout_path = Path(checkpoint.get("rollout_path") or self.live_path)
             return TurnWatchState(
                 run_token=inflight.get("run_token"), target_turn_id=target, saw_target_marker=True,
-                terminal_status=terminal, terminal_event=event,
+                terminal_status=terminal, terminal_event=event, turn_start_times=turn_start_times,
                 compactions=checkpoint.get("compactions", 0),
                 non_object_lines_skipped=checkpoint.get("non_object_lines_skipped", 0),
             )
 
         paths = self._initial_candidates()
         cp_fp = checkpoint.get("fingerprint")
+        cp_offset = checkpoint.get("offset")
         cp_path = Path(checkpoint.get("rollout_path") or self.live_path)
         cp_paths = [cp_path, *(path for path in paths if path != cp_path)]
         active = checkpoint.get("active_turns")
-        # Older checkpoints could skip the very terminal event that confirmed the target.
-        # Its target is absent from the active set, so replay using the dispatch boundary.
+        # Replay old checkpoints to recover start evidence and competing turns.
+        # Older cursors could also skip the terminal that confirmed an inactive target.
         if (
-            target and (active is None or target in active)
-            and isinstance(cp_fp, dict) and isinstance(checkpoint.get("offset"), int)
-            and self._open_matching_cursor(cp_paths, checkpoint["offset"], cp_fp)
+            current_checkpoint and target and (active is None or target in active)
+            and isinstance(cp_fp, dict) and isinstance(cp_offset, int)
+            and self._open_matching_cursor(cp_paths, cp_offset, cp_fp)
         ):
             if self.rollout_path == self.live_path:
                 self._recover_copied_fd((inflight.get("run_token"), target))
@@ -2468,14 +2551,20 @@ class RolloutFollower:
                 run_token=inflight.get("run_token"), target_turn_id=target, saw_target_marker=True,
                 active_turns=set(active or [target]),
                 active_queue_turns=list(checkpoint.get("active_queue_turns") or []),
+                turn_start_times=turn_start_times,
                 foreign_turn_ids=set(checkpoint.get("foreign_turn_ids") or []),
                 pending_null_aborts=deserialize_pending_null_aborts(checkpoint.get("pending_null_aborts")),
+                requires_explicit_abort=requires_explicit_abort,
                 compactions=checkpoint.get("compactions", 0),
                 non_object_lines_skipped=checkpoint.get("non_object_lines_skipped", 0),
             )
 
+        # A lost cursor can still supply the start of an already confirmed turn.
+        # The replay must establish that same ID before using its timing.
         state = TurnWatchState(
             run_token=inflight.get("run_token"), remembered_turn_id=target, saw_target_marker=bool(target),
+            turn_start_times={target: turn_start_times[target]}
+            if isinstance(target, str) and target in turn_start_times else {},
         )
         start_fp = inflight.get("start_fingerprint")
         start_offset = int(inflight["start_offset"])
@@ -2484,14 +2573,20 @@ class RolloutFollower:
         elif self.live_path.is_file():
             self._open_segment_from_start(self.live_path, start_offset)
             self.boundary_verified = self.offset == start_offset
+        # A verified dispatch prefix can survive a rewrite that erased the checkpoint's
+        # active turns. Only infer anonymous aborts when the same replay FD proves both cursors.
+        checkpoint_verified = not checkpoint or (
+            self.fd is not None and isinstance(cp_fp, dict) and isinstance(cp_offset, int)
+            and cp_fp.get("offset") == cp_offset and verify_fd_fingerprint(self.fd, cp_fp)
+        )
+        state.requires_explicit_abort = (
+            requires_explicit_abort or not self.boundary_verified
+            or not isinstance(start_fp, dict) or not checkpoint_verified
+        )
         if self.boundary_verified:
-            if "pre_active_turns" in inflight:
-                state.active_turns = set(inflight.get("pre_active_turns") or [])
-                state.pending_null_aborts = deserialize_pending_null_aborts(inflight.get("pre_pending_null_aborts"))
-            else:
-                state.active_turns, state.pending_null_aborts = scan_history_state_before_offset(
-                    self.rollout_path, start_offset, fd=self.fd,
-                )
+            state.active_turns, state.pending_null_aborts = scan_history_state_before_offset(
+                self.rollout_path, start_offset, fd=self.fd,
+            )
             self._allow_newer_unstamped_segments(start_fp, paths)
         else:
             self.pending_reopen = True
@@ -2800,8 +2895,9 @@ class RolloutFollower:
                 self.splitter.clear()
                 attached_fd, new_fd = new_fd, None
                 self._attach_open_fd(attached_fd, path)
-                if inferred:
+                if inferred and watch_state is not None:
                     self.explicit_terminal_only = inferred_target
+                    watch_state.requires_explicit_abort = True
                 self.recovery_successors.clear()
             finally:
                 if new_fd is not None:
@@ -2881,6 +2977,7 @@ class RolloutFollower:
             nonlocal was_busy, idle_since, consumed_seen_at
             for obj in self.iter_new_objects(watch_state):
                 prev_tid = watch_state.target_turn_id
+                had_start = prev_tid in watch_state.turn_start_times
                 done_flag = process_rollout_object(obj, watch_state)
 
                 # Update busy <-> idle transitions PER EVENT so same-batch start+complete refreshes idle_since!
@@ -2894,8 +2991,11 @@ class RolloutFollower:
                     idle_since = time.monotonic()
                     consumed_seen_at = None
 
-                # Persist exact cursor checkpoint as soon as target_turn_id is confirmed!
-                if prev_tid is None and watch_state.target_turn_id is not None:
+                # Checkpoint correlation and a start timestamp first seen after the marker.
+                target = watch_state.target_turn_id
+                if target is not None and (
+                    prev_tid != target or (not had_start and target in watch_state.turn_start_times)
+                ):
                     _persist_checkpoint_with_retry()
 
                 if done_flag:
@@ -3055,13 +3155,20 @@ def build_result_summary(
     report_path: Optional[Path],
     report_before_meta: Optional[dict[str, Any]],
     git_snapshot: dict[str, Any],
-    elapsed_sec: float,
+    watch_elapsed_sec: float,
+    dispatched_at: Optional[str] = None,
     queued_msg_id: Optional[str] = None,
     note: Optional[str] = None,
     relay: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    term_payload = (watch_state.terminal_event or {}).get("payload", {})
-    last_msg = term_payload.get("last_agent_message") if isinstance(term_payload, dict) else None
+    terminal_event = watch_state.terminal_event or {}
+    term_payload = terminal_event.get("payload", {})
+    turn_id = term_payload.get("turn_id") or watch_state.target_turn_id
+    timing_turn_id = turn_id or watch_state.standalone_abort_turn_id
+    turn_started_at = watch_state.turn_start_times.get(timing_turn_id) if isinstance(timing_turn_id, str) else None
+    if turn_started_at is None:
+        turn_started_at = _rollout_timestamp(None, term_payload.get("started_at"))
+    turn_completed_at = _rollout_timestamp(terminal_event.get("timestamp"), term_payload.get("completed_at"))
 
     report_exists, report_updated, report_text, report_after_meta = evaluate_report_freshness(
         report_path, report_before_meta, relay=relay,
@@ -3085,6 +3192,18 @@ def build_result_summary(
         else:
             delivery_status = "unverified_legacy_baseline"
 
+    completed_at = now_iso()
+    watch_elapsed_sec = round(max(0.0, watch_elapsed_sec), 2) if math.isfinite(watch_elapsed_sec) else 0.0
+    elapsed_sec = watch_elapsed_sec
+    dispatched = _parse_timing_timestamp(dispatched_at)
+    start = dispatched or _parse_timing_timestamp(turn_started_at)
+    if start is not None:
+        for timestamp in (turn_completed_at, completed_at):
+            end = _parse_timing_timestamp(timestamp)
+            if end is not None and end >= start:
+                elapsed_sec = round((end - start).total_seconds(), 2)
+                break
+
     return {
         "project": project,
         "round_id": round_id,
@@ -3095,11 +3214,15 @@ def build_result_summary(
         "status": status,
         "delivery_status": delivery_status,
         "initial_delivery_status": delivery_status,
-        "completed_at": now_iso(),
-        "elapsed_sec": round(elapsed_sec, 2),
+        "dispatched_at": dispatched_at if dispatched is not None else None,
+        "turn_started_at": turn_started_at,
+        "turn_completed_at": turn_completed_at,
+        "completed_at": completed_at,
+        "elapsed_sec": elapsed_sec,
+        "watch_elapsed_sec": watch_elapsed_sec,
         "queued_message_id": queued_msg_id,
         "run_token": watch_state.run_token,
-        "turn_id": term_payload.get("turn_id") or watch_state.target_turn_id,
+        "turn_id": turn_id,
         "duration_ms": term_payload.get("duration_ms"),
         "abort_reason": term_payload.get("reason") if status == "turn_aborted" else None,
         "compactions_during_turn": watch_state.compactions,
@@ -3109,7 +3232,7 @@ def build_result_summary(
         "report_exists": report_exists,
         "report_updated": report_updated,
         "report_digest": report_after_meta,
-        "last_agent_message": last_msg,
+        "last_agent_message": term_payload.get("last_agent_message"),
         "report_preview": report_text[:6000] if report_text else None,
         "report_truncated": bool(report_text and len(report_text) > 6000),
         "git": git_snapshot,
@@ -3283,6 +3406,9 @@ def print_result_for_agent(result: dict[str, Any], result_json_path: Optional[Pa
     print(f"- thread_id:      {result['thread_id']}")
     print(f"- turn_id:        {result['turn_id'] or '-'}")
     print(f"- elapsed_sec:    {result['elapsed_sec']}s (codex duration_ms={result['duration_ms']})")
+    watch_elapsed = result.get("watch_elapsed_sec")
+    if watch_elapsed is not None and watch_elapsed != result["elapsed_sec"]:
+        print(f"- watch_elapsed_sec: {watch_elapsed}s")
     print(f"- compactions:    {result['compactions_during_turn']}")
     if result.get("abort_reason"):
         print(f"- abort_reason:   {result['abort_reason']}")
@@ -4807,8 +4933,10 @@ def _relay_rollout_result(stream: BinaryIO, dispatch: dict[str, Any], claim: dic
             return None
         kind, payload = record.get("type"), record["payload"]
         member = payload.get("type")
-        if kind == "event_msg" and payload.get("turn_id") == expected_turn and member in TERMINAL_STATUSES:
-            return projection if marker_seen and member == "task_complete" else None
+        if kind == "event_msg" and payload.get("turn_id") == expected_turn:
+            terminal = _rollout_event_type(member)
+            if terminal in TERMINAL_STATUSES:
+                return projection if marker_seen and terminal == "task_complete" else None
         if kind != "response_item":
             continue
         metadata = payload.get("internal_chat_message_metadata_passthrough")
@@ -6462,9 +6590,6 @@ def _create_direct_chat(
         receipt["effective_title"] = info["name"]
 
 
-_SELF_ARCHIVE_EVENT_ALIASES = {"turn_started": "task_started", "turn_complete": "task_complete"}
-
-
 def _close_self_archive_turn(open_turns: set[Optional[str]], event: str, turn: Any) -> Optional[str]:
     if turn is None:
         if len(open_turns) != 1:
@@ -6494,7 +6619,7 @@ def _self_archive_rollout_snapshot(home: Path, path: Path, thread: str, deadline
                 event = payload.get("type")
                 if not isinstance(event, str):
                     raise problem
-                event = _SELF_ARCHIVE_EVENT_ALIASES.get(event, event)
+                event = _ROLLOUT_EVENT_ALIASES.get(event, event)
                 if event not in ("task_started", "task_complete", "turn_aborted"):
                     continue
                 turn = payload.get("turn_id")
@@ -6679,7 +6804,7 @@ class _SelfArchiveEvidence:
             return
         if not isinstance(event, str):
             raise ValueError("Expected a typed Desktop event.")
-        event = _SELF_ARCHIVE_EVENT_ALIASES.get(event, event)
+        event = _ROLLOUT_EVENT_ALIASES.get(event, event)
         if event == "user_message":
             self._observe_user(payload.get("message"), turn)
         elif event == "task_started":
@@ -8064,6 +8189,7 @@ def _print_dispatch_preview(args: argparse.Namespace, plan: DispatchPlan) -> Non
 
 
 def cmd_dispatch(args: argparse.Namespace) -> int:
+    started_monotonic = time.monotonic()
     bridges_dir = args.bridges_dir
     pdir = project_dir(bridges_dir, args.project)
     with _binding_command_lock(bridges_dir, args.project, shared=args.dry_run):
@@ -8096,7 +8222,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             return 0
 
         dispatch_meta, codex_bin = _reserve_dispatch(args, plan, state, metadata)
-    return _run_dispatch(args, plan, dispatch_meta, codex_bin)
+    return _run_dispatch(args, plan, dispatch_meta, codex_bin, started_monotonic=started_monotonic)
 
 
 def _reserve_dispatch(
@@ -8181,7 +8307,10 @@ def _reserve_dispatch(
 def _run_dispatch(
     args: argparse.Namespace, plan: DispatchPlan, dispatch_meta: dict[str, Any], codex_bin: str,
     *, deadline: Optional[float] = None, relay: Optional[dict[str, Any]] = None,
+    started_monotonic: Optional[float] = None,
 ) -> int:
+    if started_monotonic is None:
+        started_monotonic = time.monotonic()
     bridges_dir = args.bridges_dir
     pdir = project_dir(bridges_dir, args.project)
     round_id, rdir = plan.round_id, plan.round_dir
@@ -8195,6 +8324,7 @@ def _run_dispatch(
     pre_pending_aborts = deserialize_pending_null_aborts(dispatch_meta["pre_pending_null_aborts"])
     pre_head, report_before_meta = dispatch_meta["pre_head"], dispatch_meta["report_before_meta"]
     dispatch_seq = dispatch_meta["dispatch_seq"]
+    dispatched_at = dispatch_meta["dispatched_at"]
     # Attach kqueue BEFORE queuing message (zero race condition)
     follower = RolloutFollower(
         rollout_path,
@@ -8204,7 +8334,6 @@ def _run_dispatch(
         expected_fingerprint=start_fp,
     )
     follower.open()
-    t0 = time.monotonic()
     queued_msg_id: Optional[str] = None
     effective_phase = "intent"
 
@@ -8324,6 +8453,7 @@ def _run_dispatch(
             run_token=run_token,
             active_turns=set(pre_active_turns) if follower.boundary_verified else set(),
             pending_null_aborts=pre_pending_aborts if follower.boundary_verified else [],
+            requires_explicit_abort=not follower.boundary_verified,
         )
         on_cp = _make_checkpoint_callback(bridges_dir, args.project, round_id, rdir, run_token)
         status = follower.wait_for_terminal(
@@ -8339,7 +8469,6 @@ def _run_dispatch(
             ),
         )
         queued_msg_id = watch_state.queued_message_id or queued_msg_id
-        elapsed = time.monotonic() - t0
         git_snap = capture_git_snapshot(repo_path, pre_head=pre_head)
         note_for_queue_id = functools.partial(
             _interpret_status_note,
@@ -8365,7 +8494,8 @@ def _run_dispatch(
             report_before_meta=report_before_meta,
             relay=relay,
             git_snapshot=git_snap,
-            elapsed_sec=elapsed,
+            watch_elapsed_sec=time.monotonic() - started_monotonic,
+            dispatched_at=dispatched_at,
             queued_msg_id=queued_msg_id,
             note=note_for_queue_id(queued_msg_id=queued_msg_id),
         )
@@ -8582,6 +8712,7 @@ def _observe_round_queue(
 
 
 def cmd_watch(args: argparse.Namespace, *, deadline: Optional[float] = None) -> int:
+    started_monotonic = time.monotonic()
     bridges_dir = args.bridges_dir
     if args.round_id is not None and not args.resume_inflight:
         raise ValueError("watch --round-id requires --resume-inflight.")
@@ -8631,6 +8762,7 @@ def cmd_watch(args: argparse.Namespace, *, deadline: Optional[float] = None) -> 
         queued_msg_id = inflight.get("queued_message_id")
         dispatch_phase = str(inflight.get("phase") or "queued")
         dispatch_seq = inflight.get("dispatch_seq")
+        dispatched_at = inflight.get("dispatched_at")
         round_id = inflight.get("round_id")
         mode = inflight.get("mode")
         pre_head = inflight.get("pre_head")
@@ -8669,6 +8801,7 @@ def cmd_watch(args: argparse.Namespace, *, deadline: Optional[float] = None) -> 
         queued_msg_id = None
         dispatch_phase = "watch"
         dispatch_seq = None
+        dispatched_at = None
         round_id = None
         mode = "watch"
         pre_head = capture_git_head(repo_path)
@@ -8684,11 +8817,10 @@ def cmd_watch(args: argparse.Namespace, *, deadline: Optional[float] = None) -> 
             expected_fingerprint=start_fp,
         )
         follower.open()
-        watch_state = TurnWatchState(run_token=None)
+        watch_state = TurnWatchState(run_token=None, requires_explicit_abort=not follower.boundary_verified)
         if follower.boundary_verified:
             watch_state.active_turns = pa
             watch_state.pending_null_aborts = pna
-    t0 = time.monotonic()
     try:
         on_cp = (
             _make_checkpoint_callback(bridges_dir, args.project, round_id, rdir, run_token)
@@ -8710,7 +8842,6 @@ def cmd_watch(args: argparse.Namespace, *, deadline: Optional[float] = None) -> 
             ) if inflight and run_token else None,
         )
         queued_msg_id = watch_state.queued_message_id or queued_msg_id
-        elapsed = time.monotonic() - t0
         git_snap = capture_git_snapshot(repo_path, pre_head=pre_head)
         note_for_queue_id = functools.partial(
             _interpret_status_note,
@@ -8736,7 +8867,8 @@ def cmd_watch(args: argparse.Namespace, *, deadline: Optional[float] = None) -> 
             report_before_meta=report_before_meta,
             relay=relay,
             git_snapshot=git_snap,
-            elapsed_sec=elapsed,
+            watch_elapsed_sec=time.monotonic() - started_monotonic,
+            dispatched_at=dispatched_at,
             queued_msg_id=queued_msg_id,
             note=note_for_queue_id(queued_msg_id=queued_msg_id),
         )

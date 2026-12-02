@@ -79,6 +79,25 @@ For a new round, the CLI uses `--profile NAME`, then the binding’s `default_pr
 
 Dispatch attaches the watcher before submitting the correlated queue trigger. Use Antigravity’s background task mechanism and wait for its completion notification. The bridge’s default timeout is four hours. Choose background and CLI timeouts that cover the expected queue wait plus execution time.
 
+## Round result timing
+
+Dispatch and resumed watches write `result.json`. A standalone `watch --from-offset` returns the same timing fields in JSON output.
+
+| Field | Meaning |
+| --- | --- |
+| `dispatched_at` | Timestamp from the dispatch receipt, or `null` when unavailable. |
+| `turn_started_at` | Time from the matched `task_started` or `turn_started` event. If the start event is outside the read window, the terminal event's numeric `started_at` can supply it. |
+| `turn_completed_at` | Terminal rollout event time, or `null` when unavailable. Start and terminal events prefer their ISO timestamps and fall back to UTC timestamps from numeric epoch seconds. |
+| `completed_at` | Time the watcher prepared the result. `gc` uses this field for its cutoff. |
+| `elapsed_sec` | Round wall time in seconds. Uses the dispatch time or, if unavailable, the turn start time. The end is the terminal event time when it is at or after the selected start, then the watcher completion time if valid. Falls back to `watch_elapsed_sec` without a usable interval. |
+| `watch_elapsed_sec` | Local elapsed seconds for the invocation that produced the receipt. This may be short when a watch resumes after the turn has finished. |
+| `duration_ms` | Codex's own reported turn duration in milliseconds, when available. |
+| `report_digest` | Snapshot of the report with `exists`, `size`, `non_empty`, and `sha256` from the same read. |
+
+Resuming a legacy checkpoint replays available turn history from the dispatch boundary. A watch with an unverified history requires an explicit turn ID to attribute an abort to the round.
+
+`watch --reverify-report` refreshes report verification and its digest while preserving the receipt's timing fields.
+
 ## Review and rework
 
 Check the returned status and delivery fields. For design and review, confirm a verified fresh report. Inspect the actual diff and test results before accepting implementation. Automatic rework uses a new round with `--rework --batch-id BATCH_ID` in the same batch. The binding’s default automatic rework limit is three. Ask for a decision if the limit is reached.

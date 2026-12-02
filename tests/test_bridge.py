@@ -7,6 +7,7 @@ import argparse
 import contextlib
 import hashlib
 import io
+import itertools
 import json
 import os
 import shutil
@@ -1370,6 +1371,103 @@ class TestRound3AdversarialFixes(unittest.TestCase):
             self.assertEqual(status, "task_complete")
 
 
+class TestResultTiming(unittest.TestCase):
+    def test_elapsed_fallbacks_keep_watcher_and_rollout_times_separate(self) -> None:
+        observed_at = "2026-01-01T00:30:00+00:00"
+        start = "2026-01-01T00:20:00+00:00"
+        early_end = "2026-01-01T00:19:00Z"
+        cases = (
+            ("terminal skew", start, None, early_end, 600.0),
+            ("watcher and terminal skew", "2026-01-01T00:31:00Z", None, early_end, 0.04),
+            ("missing terminal", start, None, None, 600.0),
+            ("legacy turn boundary", None, start, None, 600.0),
+            ("malformed dispatch", "not a timestamp", start, early_end, 600.0),
+            ("no usable timestamps", "", None, "not a timestamp", 0.04),
+            ("naive timestamp", "2026-01-01T00:00:00", None, early_end, 0.04),
+        )
+        for label, dispatch, turn_start, terminal, expected in cases:
+            with self.subTest(case=label), mock.patch.object(bridge, "now_iso", return_value=observed_at):
+                state = bridge.TurnWatchState(target_turn_id="ours")
+                if turn_start is not None:
+                    bridge.process_rollout_object({
+                        "type": "event_msg", "timestamp": turn_start,
+                        "payload": {"type": "task_started", "turn_id": "ours"},
+                    }, state)
+                if terminal is not None:
+                    bridge.process_rollout_object({
+                        "type": "event_msg", "timestamp": terminal,
+                        "payload": {"type": "turn_aborted", "turn_id": "ours"},
+                    }, state)
+                result = self.summary(state, dispatch)
+                self.assertEqual(result["watch_elapsed_sec"], 0.04)
+                self.assertEqual(result["elapsed_sec"], expected)
+                self.assertEqual(result["completed_at"], observed_at)
+                self.assertEqual(result["turn_completed_at"], early_end if terminal == early_end else None)
+
+    def test_anonymous_abort_recovers_only_a_unique_standalone_start(self) -> None:
+        started = "2026-01-01T00:00:00Z"
+        ended = "2026-01-01T00:30:00Z"
+        for starts, expected in ((("ours",), started), (("ours", "other"), None)):
+            with self.subTest(starts=starts):
+                state = bridge.TurnWatchState()
+                for turn_id in starts:
+                    bridge.process_rollout_object({
+                        "type": "event_msg", "timestamp": started,
+                        "payload": {"type": "task_started", "turn_id": turn_id},
+                    }, state)
+                self.assertTrue(bridge.process_rollout_object({
+                    "type": "event_msg", "timestamp": ended,
+                    "payload": {"type": "turn_aborted", "turn_id": None},
+                }, state))
+                result = self.summary(state)
+                self.assertIsNone(result["turn_id"])
+                self.assertEqual(result["turn_started_at"], expected)
+                self.assertEqual(result["elapsed_sec"], 1800.0 if expected else 0.04)
+
+    def test_iso_offset_validation_and_fractional_precision(self) -> None:
+        state = bridge.TurnWatchState(target_turn_id="ours")
+        started = "2026-01-01T00:00:00.123456789Z"
+        bridge.process_rollout_object({
+            "type": "event_msg", "timestamp": started,
+            "payload": {"type": "task_started", "turn_id": "ours", "started_at": 0},
+        }, state)
+        bridge.process_rollout_object({
+            "type": "event_msg", "timestamp": "2026-01-01T00:30:00+00:99",
+            "payload": {"type": "task_complete", "turn_id": "ours", "completed_at": 1767227400.75},
+        }, state)
+        result = self.summary(state)
+        self.assertEqual(result["turn_started_at"], started)
+        self.assertEqual(result["turn_completed_at"], "2026-01-01T00:30:00.750000+00:00")
+        self.assertEqual(result["elapsed_sec"], 1800.63)
+
+    def test_invalid_payload_epochs_do_not_become_timestamps_or_crash(self) -> None:
+        for value in (True, "1767225600", [], 10**100, float("inf"), float("nan")):
+            with self.subTest(value=value):
+                state = bridge.TurnWatchState(target_turn_id="ours")
+                bridge.process_rollout_object({
+                    "type": "event_msg",
+                    "payload": {"type": "task_started", "turn_id": "ours", "started_at": value},
+                }, state)
+                bridge.process_rollout_object({
+                    "type": "event_msg", "timestamp": "invalid",
+                    "payload": {"type": "task_complete", "turn_id": "ours", "started_at": value, "completed_at": value},
+                }, state)
+                result = self.summary(state)
+                self.assertIsNone(result["turn_started_at"])
+                self.assertIsNone(result["turn_completed_at"])
+                self.assertEqual(result["elapsed_sec"], 0.04)
+                json.dumps(result, allow_nan=False)
+
+    @staticmethod
+    def summary(state, dispatched_at=None):
+        return bridge.build_result_summary(
+            project="fixture", round_id=None, mode="watch", dispatch_seq=None, thread_id="thread",
+            rollout_path=Path("rollout.jsonl"), status=state.terminal_status or "timeout",
+            watch_state=state, task_path=None, report_path=None, report_before_meta=None, git_snapshot={},
+            dispatched_at=dispatched_at, watch_elapsed_sec=0.041,
+        )
+
+
 class TestConcurrentRoundRecovery(unittest.TestCase):
     MISSING_THREAD_DIAGNOSTIC = (
         "Error: failed to queue session message: thread/queue/add failed: failed to read thread: "
@@ -1446,18 +1544,252 @@ class TestConcurrentRoundRecovery(unittest.TestCase):
                 owners.append(token)
         self.assertLessEqual(len(owners), 1, f"one completion was attributed to {owners}")
 
+    def test_resumed_watch_reports_round_elapsed_and_distinct_timestamps(self) -> None:
+        dispatched_at = "2026-01-01T00:00:00+00:00"
+        started_at = "2026-01-01T08:01:00.123456+08:00"
+        finished_at = "2026-01-01T00:30:00.670Z"
+        observed_at = "2026-01-01T01:09:00+00:00"
+        with mock.patch.object(bridge, "now_iso", return_value=dispatched_at):
+            token = self.dispatch()
+        report = self.rdir / "report.md"
+        report.write_text("Completed work", encoding="utf-8")
+        self.append_events(
+            {**self.event("task_started", "ours", started_at=0), "timestamp": started_at},
+            self.message(token, "ours"),
+            {**self.event("task_complete", "ours", completed_at=0, duration_ms=1739123),
+             "timestamp": finished_at},
+        )
+        ticks = itertools.count(100.0, 0.01)
+        with (mock.patch.object(bridge, "now_iso", return_value=observed_at),
+              mock.patch.object(bridge.time, "monotonic", side_effect=lambda: next(ticks))):
+            self.assertEqual(self.watch("--timeout", "0"), 0)
+
+        result = self.read_receipt("result.json")
+        self.assertEqual(result["dispatched_at"], dispatched_at)
+        self.assertEqual(result["turn_started_at"], started_at)
+        self.assertEqual(result["turn_completed_at"], finished_at)
+        self.assertEqual(result["completed_at"], observed_at)
+        self.assertGreater(result["watch_elapsed_sec"], 0)
+        self.assertLess(result["watch_elapsed_sec"], 1)
+        self.assertEqual(result["elapsed_sec"], 1800.67)
+        self.assertEqual(result["duration_ms"], 1739123)
+        self.assertEqual(result["report_digest"], bridge.stat_file_digest(report))
+
+    def test_watch_checkpoints_timing_across_resumes_and_delayed_correlation(self) -> None:
+        started_at = "2026-01-01T00:01:00+00:00"
+        with mock.patch.object(bridge, "now_iso", return_value="2026-01-01T00:00:00+00:00"):
+            token = self.dispatch()
+        self.append_events(
+            {**self.event("task_started", "other"), "timestamp": "2026-01-01T00:00:45Z"},
+            self.event("turn_started", "ours", started_at=1767225660),
+            self.message(token, "ours"),
+        )
+        with mock.patch.object(bridge, "now_iso", return_value="2026-01-01T00:04:00+00:00"):
+            self.assertEqual(self.watch("--timeout", "0"), 3)
+            self.assertEqual(self.watch("--timeout", "0"), 3)
+        checkpoint = self.read_receipt("dispatch.json")["checkpoint"]
+        self.assertEqual(checkpoint["turn_start_times"]["ours"], started_at)
+        timed_out = self.read_receipt("result.json")
+        self.assertEqual(timed_out["turn_started_at"], started_at)
+        self.assertIsNone(timed_out["turn_completed_at"])
+        self.assertEqual(timed_out["elapsed_sec"], 240.0)
+
+        self.append_events(self.event("task_complete", "ours", completed_at=1767226800))
+        self.assertEqual(self.watch("--timeout", "0"), 0)
+        result = self.read_receipt("result.json")
+        self.assertEqual(result["turn_started_at"], started_at)
+        self.assertEqual(result["turn_completed_at"], "2026-01-01T00:20:00+00:00")
+        self.assertEqual(result["elapsed_sec"], 1200.0)
+
+    def test_watch_checkpoints_start_seen_after_the_matching_marker(self) -> None:
+        token = self.dispatch()
+        self.append_events(self.message(token, "ours"))
+        self.assertEqual(self.watch("--timeout", "0"), 3)
+        self.append_events({**self.event("task_started", "ours"), "timestamp": "2026-01-01T00:01:00Z"})
+        self.assertEqual(self.watch("--timeout", "0"), 3)
+        checkpoint = self.read_receipt("dispatch.json")["checkpoint"]
+        self.assertEqual(checkpoint["offset"], self.log.stat().st_size)
+        self.assertEqual(checkpoint["turn_start_times"]["ours"], "2026-01-01T00:01:00Z")
+
+    def test_active_alias_prevents_wrong_anonymous_abort_and_settled_aliases_clear(self) -> None:
+        self.append_events(self.event("turn_started", "settled"), self.event("turn_complete", "settled"))
+        with mock.patch.object(bridge, "now_iso", return_value="2026-01-01T00:00:00+00:00"):
+            token = self.dispatch()
+        self.assertEqual(self.read_receipt("dispatch.json")["pre_active_turns"], [])
+        self.append_events(
+            {**self.event("task_started", "ours"), "timestamp": "2026-01-01T00:01:00Z"},
+            self.message(token, "ours"),
+            self.event("turn_started", "other"),
+            {**self.event("turn_aborted", None), "timestamp": "2026-01-01T00:15:00Z"},
+            {**self.event("turn_complete", "ours"), "timestamp": "2026-01-01T00:20:00Z"},
+        )
+        self.assertEqual(self.watch("--timeout", "0"), 0)
+        result = self.read_receipt("result.json")
+        self.assertEqual(result["turn_id"], "ours")
+        self.assertEqual(result["turn_completed_at"], "2026-01-01T00:20:00Z")
+        self.assertEqual(result["elapsed_sec"], 1200.0)
+
+    def use_legacy_checkpoint(self) -> None:
+        dispatch = self.read_receipt("dispatch.json")
+        checkpoint = dispatch["checkpoint"]
+        checkpoint.pop("turn_start_times", None)
+        checkpoint.pop("requires_explicit_abort", None)
+        checkpoint["active_turns"] = ["ours"]
+        dispatch["pre_active_turns"] = []
+        bridge._write_json_atomic(self.rdir / "dispatch.json", dispatch)
+        state_path = self.rdir.parents[1] / "state.json"
+        state = json.loads(state_path.read_bytes())
+        state["in_flight_rounds"][self.rdir.name] = dispatch
+        bridge._write_json_atomic(state_path, state)
+
+    def test_legacy_checkpoint_replays_turn_history_before_attributing_an_abort(self) -> None:
+        self.append_events(self.event("turn_started", "foreign"))
+        token = self.dispatch()
+        self.append_events(self.event("task_started", "ours", started_at=1767225600), self.message(token, "ours"))
+        self.assertEqual(self.watch("--timeout", "0"), 3)
+        self.use_legacy_checkpoint()
+
+        self.append_events(self.event("turn_aborted", None), self.event("turn_complete", "ours"))
+        self.assertEqual(self.watch("--timeout", "0"), 0)
+        result = self.read_receipt("result.json")
+        self.assertEqual(result["turn_id"], "ours")
+        self.assertEqual(result["turn_started_at"], "2026-01-01T00:00:00+00:00")
+
+    def test_legacy_resume_with_missing_history_requires_a_keyed_terminal(self) -> None:
+        self.check_legacy_resume_without_checkpoint_history(keep_dispatch_prefix=False)
+
+    def test_legacy_resume_with_only_dispatch_prefix_requires_a_keyed_terminal(self) -> None:
+        self.check_legacy_resume_without_checkpoint_history(keep_dispatch_prefix=True)
+
+    def check_legacy_resume_without_checkpoint_history(self, *, keep_dispatch_prefix: bool) -> None:
+        prefix = self.log.read_bytes() if keep_dispatch_prefix else b""
+        token = self.dispatch()
+        self.append_events(self.event("turn_started", "foreign"), self.message(token, "ours"))
+        self.assertEqual(self.watch("--timeout", "0"), 3)
+        self.use_legacy_checkpoint()
+        dispatch = self.read_receipt("dispatch.json")
+
+        self.log.write_bytes(prefix)
+        self.append_events(self.message(token, "ours"), self.event("turn_aborted", None))
+        self.assertEqual(bridge.verify_file_fingerprint(self.log, dispatch["start_fingerprint"]), keep_dispatch_prefix)
+        self.assertFalse(bridge.verify_file_fingerprint(self.log, dispatch["checkpoint"]["fingerprint"]))
+        self.assertEqual(self.watch("--timeout", "0"), 3)
+        self.append_events(self.event("turn_aborted", None))
+        self.assertEqual(self.watch("--timeout", "0"), 3)
+        self.append_events(self.event("turn_aborted", "ours"))
+        self.assertEqual(self.watch("--timeout", "0"), 4)
+        self.assertEqual(self.read_receipt("result.json")["turn_id"], "ours")
+
+    def test_resume_keeps_confirmed_start_after_rollout_rewrite(self) -> None:
+        token = self.dispatch()
+        started = "2026-01-01T00:01:00Z"
+        self.append_events(
+            {**self.event("task_started", "unrelated"), "timestamp": "2026-01-01T00:00:20Z"},
+            {**self.event("task_started", "ours"), "timestamp": started},
+            self.message(token, "ours"),
+        )
+        self.assertEqual(self.watch("--timeout", "0"), 3)
+        self.log.write_bytes(b"")
+        self.append_events(self.event("task_complete", "unrelated"), self.event("task_complete", "ours"))
+        self.assertEqual(self.watch("--timeout", "0"), 0)
+        result = self.read_receipt("result.json")
+        self.assertEqual(result["turn_id"], "ours")
+        self.assertEqual(result["turn_started_at"], started)
+
+    def test_online_cursor_loss_keeps_only_the_previously_confirmed_start(self) -> None:
+        token = self.dispatch()
+        state = bridge.TurnWatchState(run_token=token)
+        for turn_id in ("unrelated", "ours"):
+            bridge.process_rollout_object(self.event("task_started", turn_id, started_at=1767225660), state)
+        bridge.process_rollout_object(self.message(token, "ours"), state)
+        state.lose_cursor()
+        self.assertFalse(bridge.process_rollout_object(self.event("task_complete", "unrelated"), state))
+        self.assertEqual(state.turn_start_times, {"ours": "2026-01-01T00:01:00+00:00"})
+        self.assertTrue(bridge.process_rollout_object(self.event("task_complete", "ours"), state))
+        self.assertEqual(TestResultTiming.summary(state)["turn_started_at"], "2026-01-01T00:01:00+00:00")
+
+    def test_standalone_watch_from_offset_uses_terminal_payload_start_and_report_digest(self) -> None:
+        self.append_events(self.event("task_started", "ours", started_at=1767225600.25))
+        offset = self.log.stat().st_size
+        self.append_events(self.event("task_complete", "ours", started_at=1767225600.25,
+                                      completed_at=1767226207.75))
+        report = self.repo / "standalone-report.md"
+        report.write_text("Standalone report", encoding="utf-8")
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc = self.cli("watch", "--from-offset", str(offset), "--report-file", str(report), "--timeout", "0", "--json")
+
+        self.assertEqual(rc, 0)
+        result = json.loads(stdout.getvalue())
+        self.assertIsNone(result["dispatched_at"])
+        self.assertEqual(result["turn_started_at"], "2026-01-01T00:00:00.250000+00:00")
+        self.assertEqual(result["turn_completed_at"], "2026-01-01T00:10:07.750000+00:00")
+        self.assertEqual(result["elapsed_sec"], 607.5)
+        self.assertEqual(result["report_digest"], bridge.stat_file_digest(report))
+
+    def test_blocking_dispatch_uses_dispatch_receipt_time_and_report_digest(self) -> None:
+        self.assertEqual(self.cli("prepare-round", "--round-id", "round-001", "--mode", "review"), 0)
+        report = self.rdir / "report.md"
+        run = subprocess.run
+
+        def enqueue(argv, **kwargs):
+            if argv[:2] == ["/usr/bin/true", "queue"]:
+                token = self.read_receipt("dispatch.json")["run_token"]
+                report.write_text("Review report", encoding="utf-8")
+                self.append_events(
+                    self.event("task_started", "ours", started_at=1767225660),
+                    self.message(token, "ours"),
+                    self.event("task_complete", "ours", completed_at=1767226800),
+                )
+            return run(argv, **kwargs)
+
+        dispatched_at = "2026-01-01T00:00:00+00:00"
+        with (mock.patch.object(bridge, "now_iso", side_effect=[dispatched_at, "2026-01-01T01:00:00+00:00"]),
+              mock.patch.object(bridge.subprocess, "run", side_effect=enqueue)):
+            self.assertEqual(self.cli("dispatch", "--round-id", "round-001", "--timeout", "0", "--json"), 0)
+        result = self.read_receipt("result.json")
+        self.assertEqual(result["dispatched_at"], dispatched_at)
+        self.assertEqual(result["elapsed_sec"], 1200.0)
+        self.assertGreaterEqual(result["watch_elapsed_sec"], 0)
+        self.assertEqual(result["report_digest"], bridge.stat_file_digest(report))
+
+    def test_reverify_preserves_original_timing_and_refreshes_report_digest(self) -> None:
+        with mock.patch.object(bridge, "now_iso", return_value="2026-01-01T00:00:00+00:00"):
+            token = self.dispatch(mode="review")
+        self.append_events(
+            self.event("task_started", "ours", started_at=1767225660),
+            self.message(token, "ours"),
+            self.event("task_complete", "ours", completed_at=1767226800),
+        )
+        self.assertEqual(self.watch("--timeout", "0"), 7)
+        original = self.read_receipt("result.json")
+        report = self.rdir / "report.md"
+        report.write_text("Completed review", encoding="utf-8")
+        self.assertEqual(self.watch("--reverify-report"), 0)
+        result = self.read_receipt("result.json")
+        for field in ("dispatched_at", "turn_started_at", "turn_completed_at", "completed_at",
+                      "elapsed_sec", "watch_elapsed_sec"):
+            self.assertEqual(result[field], original[field], field)
+        self.assertEqual(result["initial_delivery_status"], "missing_or_stale_report")
+        self.assertEqual(result["delivery_status"], "verified")
+        self.assertNotEqual(result["report_digest"], original["report_digest"])
+        self.assertEqual(result["report_digest"], bridge.stat_file_digest(report))
+
     def test_resume_after_interrupted_terminal_commit(self) -> None:
         token = self.dispatch()
         self.append_events(
             self.message(token),
-            self.event("task_started", "ours", turn_attribution={"turn_trigger": "queue"}),
-            self.event("task_complete", "ours"),
+            self.event("task_started", "ours", turn_attribution={"turn_trigger": "queue"}, started_at=1767225660),
+            self.event("turn_complete", "ours", completed_at=1767226800),
         )
         with mock.patch.object(bridge, "commit_round_result", side_effect=OSError("interrupted")) as commit:
             self.assertEqual(self.watch(), 1)
             self.assertEqual(commit.call_args.kwargs["result"]["status"], "task_complete")
         self.assertEqual(self.watch(), 0)
-        self.assertEqual(self.read_receipt("result.json")["turn_id"], "ours")
+        result = self.read_receipt("result.json")
+        self.assertEqual(result["turn_id"], "ours")
+        self.assertEqual(result["turn_started_at"], "2026-01-01T00:01:00+00:00")
+        self.assertEqual(result["turn_completed_at"], "2026-01-01T00:20:00+00:00")
 
     def test_watch_surfaces_post_replace_checkpoint_sync_failure(self) -> None:
         token = self.dispatch()
