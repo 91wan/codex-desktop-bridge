@@ -1509,6 +1509,8 @@ class DesktopDirectTests(unittest.TestCase):
             ("keyed", [event("task_started", "one"), event("task_complete", "one")], b"", None),
             ("open-alias", [event("turn_started", "one")], b"", "turn_in_progress"),
             ("closed-aliases", [event("turn_started", "one"), event("turn_complete", "one")], b"", None),
+            ("error-closed", [event("task_started", "one"),
+                              event("task_complete", "one", error={"message": "Fixture failure"})], b"", None),
             ("aliased-start", [event("turn_started", "one"), event("task_complete", "one")], b"", None),
             ("aliased-completion", [event("task_started", "one"), event("turn_complete", "one")], b"", None),
             ("malformed-alias", [event("turn_started", [])], b"", "rollout_unverified"),
@@ -1728,7 +1730,7 @@ class DesktopDirectTests(unittest.TestCase):
             return {"type": "response_item", "payload": {"type": "message", "role": "user", "content": text,
                                                         "internal_chat_message_metadata_passthrough": {"turn_id": turn}}}
 
-        for case in ("ours", "marker-before-start", "foreign-marker", "foreign-turn", "pre-offset"):
+        for case in ("ours", "ours-with-error", "marker-before-start", "foreign-marker", "foreign-turn", "pre-offset"):
             with self.subTest(case=case):
                 original.write_bytes(prefix)
                 if case == "pre-offset":
@@ -1738,6 +1740,8 @@ class DesktopDirectTests(unittest.TestCase):
                 def wait(*, timeout):
                     text = marker.replace(request_id, "b" * 32) if case == "foreign-marker" else marker
                     records = [event("task_started", "ours"), message(text, "ours"), event("task_complete", "ours")]
+                    if case == "ours-with-error":
+                        records[-1] = event("turn_complete", "ours", error={"message": "Fixture failure"})
                     if case == "marker-before-start":
                         records[:2] = reversed(records[:2])
                     if case == "foreign-turn":
@@ -1748,9 +1752,11 @@ class DesktopDirectTests(unittest.TestCase):
                     return 0
 
                 with self.queue_process(wait=wait), mock.patch.object(bridge.secrets, "token_hex", return_value=request_id):
-                    reason = "archive_unconfirmed" if case in ("ours", "marker-before-start") else "timeout"
+                    reason = "archive_unconfirmed" if case in ("ours", "ours-with-error", "marker-before-start") else "timeout"
                     result = self.receipt(self.archive("--timeout", "0.6"), 6, "recovery_required", reason)
                 self.assertEqual(result["request_id"], request_id)
+                self.assertTrue(result["bound"])
+                self.assertEqual(self.get_field("archived"), 0)
                 self.assertEqual(self.slot.read_bytes(), initial)
 
     def test_self_archive_correlates_unkeyed_user_message_only_to_sole_eligible_queue_turn(self):
@@ -2528,7 +2534,7 @@ class DesktopDirectTests(unittest.TestCase):
         config.write_text('model = "fixture-default"\n[profiles.demo]\nmodel = "fixture-profile"\n')
         result = self.invoke("doctor", "--json")
         self.assertEqual(result.rc, 0)
-        self.assertEqual(result.json["plugin_version"], "2.2.2")
+        self.assertEqual(result.json["plugin_version"], bridge.BRIDGE_VERSION)
         self.assertEqual(result.json["default_model"], "fixture-default")
         self.assertTrue(result.json["ready_for"]["direct_self_archive"])
         self.change("DROP TABLE thread_spawn_edges")
@@ -2601,7 +2607,10 @@ class DesktopDirectTests(unittest.TestCase):
             check(reason="snapshot_busy")
         self.append_archive_events(original, self.archive_event("task_started", "open"))
         check(reason="turn_in_progress")
-        self.append_archive_events(original, self.archive_event("task_complete", "open"))
+        self.append_archive_events(
+            original, self.archive_event("turn_complete", "open", error={"message": "Fixture failure"}),
+        )
+        check("self_archive")
         self.add_spawned_thread(thread, project="protected")
         check(reason="archive_descendant_bound")
         _seed_queue_db(self.codex, [("fixture", thread, "{}", 1)])

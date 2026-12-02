@@ -1403,6 +1403,8 @@ class TestResultTiming(unittest.TestCase):
                 self.assertEqual(result["elapsed_sec"], expected)
                 self.assertEqual(result["completed_at"], observed_at)
                 self.assertEqual(result["turn_completed_at"], early_end if terminal == early_end else None)
+                self.assertIsNone(result["error_code"])
+                self.assertIsNone(result["error_message"])
 
     def test_anonymous_abort_recovers_only_a_unique_standalone_start(self) -> None:
         started = "2026-01-01T00:00:00Z"
@@ -1458,6 +1460,69 @@ class TestResultTiming(unittest.TestCase):
                 self.assertEqual(result["elapsed_sec"], 0.04)
                 json.dumps(result, allow_nan=False)
 
+    def test_task_error_variants_keep_structured_attribution(self) -> None:
+        cases = (
+            (None, None, None),
+            ({}, None, None),
+            ("", None, None),
+            (" \n ", None, None),
+            ([], None, None),
+            (False, None, None),
+            (0, None, None),
+            (" Unavailable. \n", None, "Unavailable."),
+            ({"message": "Service unavailable.\nTry later. "}, None, "Service unavailable.\nTry later. "),
+            ({"codex_error_info": "apiKeySpendLimitExceeded", "message": "Spend cap reached."},
+             "apiKeySpendLimitExceeded", "Spend cap reached."),
+            ({"codex_error_info": "rateLimitExceeded"}, "rateLimitExceeded", None),
+            ({"codex_error_info": {"type": " usage_limit "}}, "usage_limit", None),
+            ({"codex_error_info": {"http_connection_failed": {"status": 503}}}, "http_connection_failed", None),
+            ({"codex_error_info": {"type": 1}, "code": "secondary"}, "type", None),
+            ({"codex_error_info": {}, "code": " fallback ", "type": "other"}, "fallback", None),
+            ({"codex_error_info": " ", "code": 2, "type": "quota_error"}, "quota_error", None),
+            ({"message": "", "detail": [1, True]}, None, '{"message":"","detail":[1,true]}'),
+            (["Problem", 2], None, '["Problem",2]'),
+            (True, None, "true"),
+            (42, None, "42"),
+        )
+        for error, code, message in cases:
+            with self.subTest(error=error):
+                state = bridge.TurnWatchState(target_turn_id="ours")
+                self.assertTrue(bridge.process_rollout_object({
+                    "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "ours", "error": error},
+                }, state))
+                expected = "task_error" if code is not None or message is not None else "task_complete"
+                self.assertEqual(state.terminal_status, expected)
+                result = self.summary(state)
+                self.assertEqual((result["status"], result["error_code"], result["error_message"]),
+                                 (expected, code, message))
+                self.assertEqual(bridge._exit_code_for_result(result), 8 if expected == "task_error" else 0)
+                if code in ("apiKeySpendLimitExceeded", "rateLimitExceeded", "usage_limit"):
+                    self.assertIn(code, result["note"])
+                    self.assertIn("Pause automatic retries", result["note"])
+
+    def test_result_summary_reclassifies_legacy_task_complete_error(self) -> None:
+        message = "First line.\n" + "Long provider detail. " * 40
+        state = bridge.TurnWatchState(
+            terminal_status="task_complete",
+            terminal_event={"type": "event_msg", "payload": {
+                "type": "turn_complete", "turn_id": "ours", "error": {"message": message},
+            }},
+        )
+        result = self.summary(state)
+        self.assertEqual(result["status"], "task_error")
+        self.assertEqual(result["error_message"], message)
+        self.assertIn("First line. Long provider detail.", result["note"])
+        self.assertNotIn("\n", result["note"])
+        self.assertLess(len(result["note"]), 320)
+
+    def test_task_error_is_a_result_status_only(self) -> None:
+        state = bridge.TurnWatchState(run_token="fixture", remembered_turn_id="ours", active_turns={"ours"})
+        record = {"type": "event_msg", "payload": {"type": "task_error", "turn_id": "ours"}}
+        self.assertFalse(bridge._is_explicit_terminal(record, "ours"))
+        self.assertFalse(bridge.process_rollout_object(record, state))
+        self.assertEqual(state.active_turns, {"ours"})
+        self.assertIsNone(state.target_turn_id)
+
     @staticmethod
     def summary(state, dispatched_at=None):
         return bridge.build_result_summary(
@@ -1474,6 +1539,7 @@ class TestConcurrentRoundRecovery(unittest.TestCase):
         "invalid thread-store request: no rollout found for thread id thread-a (code -32603)"
     )
     QUEUE_USAGE = "Usage: codex queue [OPTIONS] --thread <THREAD> --message <TEXT>"
+    POLICY_ERROR = {"message": "Synthetic provider stopped the turn.", "codex_error_info": "cyber_policy"}
 
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory()
@@ -1529,6 +1595,148 @@ class TestConcurrentRoundRecovery(unittest.TestCase):
         with self.log.open("a", encoding="utf-8") as output:
             for event in events:
                 output.write(json.dumps(event) + "\n")
+
+    def assert_policy_error(self, result: dict) -> None:
+        self.assertEqual(result["status"], "task_error")
+        self.assertEqual(result["delivery_status"], "not_applicable")
+        self.assertEqual(result["initial_delivery_status"], "not_applicable")
+        self.assertEqual(result["error_code"], self.POLICY_ERROR["codex_error_info"])
+        self.assertEqual(result["error_message"], self.POLICY_ERROR["message"])
+        self.assertIn(result["error_code"], result["note"])
+        self.assertIn(result["error_message"], result["note"])
+        self.assertIn("provider policy block", result["note"])
+        self.assertIn("Verify the workspace state", result["note"])
+
+    def test_blocking_dispatch_persists_task_error_with_report_and_timing(self) -> None:
+        self.assertEqual(self.cli("prepare-round", "--round-id", "round-001", "--mode", "impl"), 0)
+        report = self.rdir / "report.md"
+        run = subprocess.run
+
+        def enqueue(argv, **kwargs):
+            if argv[:2] == ["/usr/bin/true", "queue"]:
+                token = self.read_receipt("dispatch.json")["run_token"]
+                report.write_text("Partial fixture report", encoding="utf-8")
+                self.append_events(
+                    self.event("task_started", "ours", started_at=1767225660),
+                    self.message(token, "ours"),
+                    self.event("task_complete", "ours", error=self.POLICY_ERROR,
+                               completed_at=1767226800, duration_ms=1140000),
+                )
+            return run(argv, **kwargs)
+
+        dispatched_at = "2026-01-01T00:00:00+00:00"
+        observed_at = "2026-01-01T01:00:00+00:00"
+        stdout = io.StringIO()
+        with (mock.patch.object(bridge, "now_iso", side_effect=[dispatched_at, observed_at]),
+              mock.patch.object(bridge.subprocess, "run", side_effect=enqueue),
+              contextlib.redirect_stdout(stdout)):
+            rc = self.cli("dispatch", "--round-id", "round-001", "--timeout", "0", "--json")
+        self.assertEqual(rc, 8)
+        result = self.read_receipt("result.json")
+        self.assertEqual(json.loads(stdout.getvalue()), result)
+        self.assert_policy_error(result)
+        self.assertTrue(result["report_exists"])
+        self.assertTrue(result["report_updated"])
+        self.assertEqual(result["report_digest"], bridge.stat_file_digest(report))
+        self.assertEqual(result["dispatched_at"], dispatched_at)
+        self.assertEqual(result["completed_at"], observed_at)
+        self.assertEqual(result["turn_started_at"], "2026-01-01T00:01:00+00:00")
+        self.assertEqual(result["turn_completed_at"], "2026-01-01T00:20:00+00:00")
+        self.assertEqual(result["elapsed_sec"], 1200.0)
+        self.assertGreaterEqual(result["watch_elapsed_sec"], 0)
+        self.assertEqual(result["duration_ms"], 1140000)
+        state = bridge.load_state(self.handoff, "project")
+        self.assertEqual(state["in_flight_rounds"], {})
+        self.assertEqual(state["last_round"]["status"], "task_error")
+        self.assertEqual(self.read_receipt("dispatch.json")["phase"], "finalized")
+
+    def test_resume_inflight_settles_task_error_and_preserves_receipt(self) -> None:
+        token = self.dispatch(mode="review")
+        self.append_events(
+            self.message("project:foreign:fixture", "other"),
+            self.event("task_complete", "other", error="Unrelated problem"),
+            self.event("turn_started", "ours", started_at=1767225660),
+            self.message(token, "ours"),
+            self.event("turn_complete", "ours", error=self.POLICY_ERROR, completed_at=1767226800, duration_ms=1140000),
+        )
+        self.assertEqual(self.watch("--timeout", "0"), 8)
+        original = self.read_receipt("result.json")
+        self.assert_policy_error(original)
+        self.assertFalse(original["report_exists"])
+        self.assertFalse(original["report_updated"])
+        self.assertEqual(original["turn_id"], "ours")
+        self.assertEqual(original["turn_started_at"], "2026-01-01T00:01:00+00:00")
+        self.assertEqual(original["turn_completed_at"], "2026-01-01T00:20:00+00:00")
+        self.assertEqual(original["duration_ms"], 1140000)
+        self.assertEqual(bridge.load_state(self.handoff, "project")["in_flight_rounds"], {})
+
+        (self.rdir / "report.md").write_text("Late report", encoding="utf-8")
+        self.assertEqual(self.watch("--reverify-report"), 8)
+        for status, delivery in (("timeout", "not_applicable"), ("task_complete", "verified")):
+            with self.subTest(late_status=status):
+                saved, _ = bridge.commit_round_result(
+                    bridges_dir=self.handoff, project="project", round_id="round-001", rdir=self.rdir,
+                    run_token=token, dispatch_seq=original["dispatch_seq"],
+                    result={**original, "status": status, "delivery_status": delivery},
+                )
+                self.assertEqual(saved, original)
+        self.assertEqual(self.read_receipt("result.json"), original)
+
+    def test_resume_inflight_restores_current_and_legacy_task_error_checkpoints(self) -> None:
+        token = self.dispatch()
+        prefix = self.log.read_bytes()
+        self.append_events(
+            self.message(token),
+            self.event("turn_started", "ours", turn_attribution={"turn_trigger": "queue"}, started_at=1767225660),
+            self.event("turn_complete", "ours", error=self.POLICY_ERROR, completed_at=1767226800),
+        )
+        with mock.patch.object(bridge, "commit_round_result", side_effect=OSError("fixture interruption")):
+            self.assertEqual(self.watch(), 1)
+        dispatch = self.read_receipt("dispatch.json")
+        self.assertEqual(dispatch["checkpoint"]["terminal_status"], "task_error")
+        self.log.write_bytes(prefix)
+        follower = bridge.RolloutFollower(self.log, 0, self.home, "thread-a")
+        try:
+            current = follower.open_for_resume(dispatch)
+            self.assertEqual(current.terminal_status, "task_error")
+        finally:
+            follower.close()
+
+        dispatch["checkpoint"]["terminal_status"] = "task_complete"
+        bridge._write_json_atomic(self.rdir / "dispatch.json", dispatch)
+        self.assertEqual(self.watch(), 8)
+        result = self.read_receipt("result.json")
+        self.assert_policy_error(result)
+        self.assertEqual(result["turn_started_at"], "2026-01-01T00:01:00+00:00")
+        self.assertEqual(result["turn_completed_at"], "2026-01-01T00:20:00+00:00")
+        self.assertEqual(bridge.load_state(self.handoff, "project")["in_flight_rounds"], {})
+
+    def test_standalone_watch_from_offset_reports_task_error(self) -> None:
+        self.append_events(self.event("task_started", "ours", started_at=1767225660))
+        offset = self.log.stat().st_size
+        self.append_events(self.event(
+            "turn_complete", "ours", error=self.POLICY_ERROR, started_at=1767225660,
+            completed_at=1767226800, duration_ms=1140000,
+        ))
+        args = ("--from-offset", str(offset), "--timeout", "0")
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.assertEqual(self.cli("watch", *args, "--json"), 8)
+        result = json.loads(stdout.getvalue())
+        self.assert_policy_error(result)
+        self.assertIsNone(result["dispatched_at"])
+        self.assertEqual(result["turn_started_at"], "2026-01-01T00:01:00+00:00")
+        self.assertEqual(result["turn_completed_at"], "2026-01-01T00:20:00+00:00")
+        self.assertEqual(result["elapsed_sec"], 1140.0)
+        self.assertGreaterEqual(result["watch_elapsed_sec"], 0)
+        self.assertEqual(result["duration_ms"], 1140000)
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.assertEqual(self.cli("watch", *args), 8)
+        self.assertRegex(stdout.getvalue(), r"- error_code:\s+cyber_policy")
+        self.assertIn("- error_message:", stdout.getvalue())
+        self.assertIn(result["error_message"], stdout.getvalue())
 
     def test_anonymous_bridge_messages_cannot_both_own_one_completion(self) -> None:
         tokens = ["project:r1:a", "project:r2:b"]

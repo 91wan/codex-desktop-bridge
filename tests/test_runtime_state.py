@@ -812,6 +812,39 @@ class RuntimeStateTests(unittest.TestCase):
         self.assertEqual(code, 0, error)
         self.assertEqual(json.loads(output)["round_id"], "round-002")
 
+    def test_task_error_reconciles_as_settled_and_gc_preserves_unverified_round(self):
+        project = self.bind()
+        failed = self.round(project, "failed", phase="queued")
+        dispatch_path = failed / "dispatch.json"
+        dispatch = self.read(dispatch_path)
+        result = {
+            **dispatch, "status": "task_error", "delivery_status": "not_applicable",
+            "error_code": "rateLimitExceeded", "report_updated": True, "completed_at": "2025-01-01T00:00:00+00:00",
+        }
+        bridge._write_json_atomic(failed / "result.json", result)
+        state_path = project / "state.json"
+        bridge._write_json_atomic(state_path, {
+            **self.read(state_path), "in_flight_rounds": {failed.name: dispatch},
+        })
+
+        state = bridge.load_state(self.root, "alpha")
+        self.assertEqual(self.read(dispatch_path)["phase"], "finalized")
+        self.assertEqual(state["in_flight_rounds"], {})
+        self.assertEqual(state["last_round"]["status"], "task_error")
+        self.assertEqual(self.json_cli("status", "--project", "alpha")["last_round"]["status"], "task_error")
+
+        aborted = self.round(project, "interrupted", delivery="not_applicable")
+        aborted_result = aborted / "result.json"
+        bridge._write_json_atomic(aborted_result, {**self.read(aborted_result), "status": "turn_aborted"})
+        last = self.round(project, "last")
+        bridge._write_json_atomic(state_path, {**state, "last_round": {"round_id": last.name}})
+        applied = self.json_cli("gc", "--project", "alpha", "--apply", "--older-than-days", "0")
+        rows = {row["round_id"]: (row["status"], row["reason"]) for row in applied["rounds"]}
+        self.assertEqual(rows[failed.name], ("skipped", "unverified report"))
+        self.assertEqual(rows[failed.name], rows[aborted.name])
+        self.assertEqual(self.read(failed / "result.json"), result)
+        self.assertFalse((project / "archive").exists())
+
     def test_gc_duplicate_archive_is_never_overwritten(self):
         project = self.bind()
         rdir = self.round(project, "one")

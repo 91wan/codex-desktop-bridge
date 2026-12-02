@@ -100,7 +100,13 @@ Dispatch and resumed watches write `result.json`. A standalone `watch --from-off
 
 Resuming a legacy checkpoint replays available turn history from the dispatch boundary. A watch with an unverified history requires an explicit turn ID to attribute an abort to the round.
 
-`watch --reverify-report` refreshes report verification and its digest while preserving the receipt's timing fields.
+For a finalized `task_complete` round, `watch --reverify-report` refreshes report verification and its digest while preserving the receipt's timing fields.
+
+## Turn-level errors
+
+A matched `task_complete` or `turn_complete` rollout event carrying a non-empty error settles the round as `status: "task_error"` with exit `8`. The bridge also classifies the saved terminal event when resuming an older checkpoint.
+
+New receipts and standalone watch JSON include `error_code` and `error_message`. The fields are `null` when unavailable and for other statuses. For `task_error`, both `delivery_status` and `initial_delivery_status` are `not_applicable`. The receipt records `report_exists`, `report_updated`, and `report_digest` from the observed report. See [turn-level recovery](recovery.md#recover-a-turn-level-error) before retrying.
 
 ## Review and rework
 

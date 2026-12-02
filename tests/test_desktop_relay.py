@@ -222,7 +222,7 @@ class DesktopRelayTests(unittest.TestCase):
 
     def finish_relay(
         self, argv, *, child_factory=None, archive_value=None, output_transform=None, report_transform=None,
-        creation_outcome=None, record_native=True, launcher_terminal="task_complete",
+        creation_outcome=None, record_native=True, launcher_terminal="task_complete", launcher_error=None,
     ):
         claim = self.read_state()["desktop_relay"]
         self.assertEqual(claim["launcher_thread_id"], self.launcher)
@@ -279,12 +279,15 @@ class DesktopRelayTests(unittest.TestCase):
             {"type": "response_item", "payload": tool_call},
             {"type": "response_item", "payload": tool_output},
         ) if record_native else ()
+        terminal = event(launcher_terminal, turn_id=turn_id)
+        if launcher_error is not None:
+            terminal["payload"]["error"] = launcher_error
         with self.launcher_rollout.open("ab") as stream:
             stream.write(wire(
                 event("task_started", turn_id=turn_id, turn_attribution={"turn_trigger": "queue"}),
                 trigger,
                 *native_items,
-                event(launcher_terminal, turn_id=turn_id),
+                terminal,
             ))
         return self.accepted(argv)
 
@@ -866,6 +869,83 @@ class DesktopRelayTests(unittest.TestCase):
         digest = bridge.stat_file_digest(receipt.with_name("report.md"))
         self.assertTrue(digest["non_empty"])
         self.assertEqual(saved["report_digest"], digest)
+
+    def test_launcher_task_error_cannot_prove_creation_or_explicit_attach(self):
+        children = []
+
+        def record_child(claim):
+            child = self.child_rollout(claim)
+            children.append(child)
+            return child
+
+        def queue(argv):
+            return self.finish_relay(
+                argv, child_factory=record_child, launcher_terminal="turn_complete",
+                launcher_error={"codex_error_info": "cyber_policy", "message": "Fixture policy block"},
+            )
+
+        first = self.assert_result(self.new("--timeout", "2", queue=queue), 6, "recovery_required")
+        claim = self.read_state()["desktop_relay"]
+        rdir = self.state_path("launcher").parent / "rounds" / claim["launcher_round_id"]
+        saved = json.loads((rdir / "result.json").read_bytes())
+        self.assertEqual(saved["status"], "task_error")
+        self.assertEqual(saved["error_code"], "cyber_policy")
+        self.assertEqual(saved["delivery_status"], "not_applicable")
+        self.assertTrue(saved["report_updated"])
+        dispatch = json.loads((rdir / "dispatch.json").read_bytes())
+        self.assertEqual(dispatch["phase"], "finalized")
+        self.assertIsNone(bridge._prove_relay_launch(self.codex, dispatch, claim))
+
+        attached = self.new("--attach-thread", children[0], "--request-id", first["request_id"],
+                            "--created-after", str(first["requested_at_ms"]), via=None)
+        self.assert_result(attached, 6, "recovery_required")
+        self.assertFalse(self.read_state().get("bound"))
+        self.assertEqual(self.read_state()["desktop_relay"], claim)
+        self.assertEqual(len(self.queue_calls), 1)
+
+    def test_launcher_task_error_retains_partial_report_facts(self):
+        partial = '{"status":'
+
+        def queue(argv):
+            return self.finish_relay(
+                argv, launcher_error="Fixture spend cap", report_transform=lambda _proof: partial,
+            )
+
+        outcome = self.assert_result(self.new("--timeout", "2", queue=queue), 6, "recovery_required")
+        rdir = self.state_path("launcher").parent / "rounds" / outcome["launcher_round_id"]
+        saved = json.loads((rdir / "result.json").read_bytes())
+        self.assertEqual(saved["status"], "task_error")
+        self.assertEqual(saved["delivery_status"], "not_applicable")
+        self.assertTrue(saved["report_exists"])
+        self.assertTrue(saved["report_updated"])
+        self.assertEqual(saved["report_digest"], {
+            "exists": True, "size": len(partial.encode()), "non_empty": True,
+            "sha256": hashlib.sha256(partial.encode()).hexdigest(),
+        })
+        self.assertEqual(saved["report_preview"], partial)
+        claim = self.read_state()["desktop_relay"]
+        with self.assertRaises(ValueError):
+            bridge._read_relay_report(rdir / "report.md", claim)
+
+    def test_launcher_task_error_cannot_prove_archive_with_archived_readback(self):
+        target, _ = self.put_thread()
+        self.bind("target", target)
+
+        def queue(argv):
+            return self.finish_relay(argv, archive_value=1, launcher_error="Fixture provider failure")
+
+        first = self.assert_result(self.archive("--timeout", "2", queue=queue), 6, "recovery_required")
+        original = self.read_state()
+        self.assertTrue(original["bound"])
+        self.assertEqual(original["thread_id"], target)
+        rdir = self.state_path("launcher").parent / "rounds" / first["launcher_round_id"]
+        saved = json.loads((rdir / "result.json").read_bytes())
+        self.assertEqual(saved["status"], "task_error")
+        self.assertEqual(saved["error_message"], "Fixture provider failure")
+        resumed = self.assert_result(self.archive("--resume-relay", "--timeout", "2"), 6, "recovery_required")
+        self.assertEqual(resumed["request_id"], first["request_id"])
+        self.assertEqual(self.read_state(), original)
+        self.assertEqual(len(self.queue_calls), 1)
 
     def test_create_requires_readback_of_explicit_settings(self):
         def queue(argv):

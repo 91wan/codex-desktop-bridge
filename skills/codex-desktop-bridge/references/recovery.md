@@ -11,6 +11,11 @@ For work sent manually from Codex Desktop, use `watch --project PROJECT`. After 
 | `5` | Queue consumed with no correlated turn | Inspect the Desktop chat and bridge status before deciding whether to retry |
 | `6` | Dispatch acceptance uncertain | Resume the existing round by ID and check for acknowledgement |
 | `7` | Design or review report missing or stale | Ask for the expected report and recheck that round with `--reverify-report` |
+| `8` | Turn ended with `task_error` | Read `error_code` and `error_message` in the result |
+
+## Recover a turn-level error
+
+For `cyber_policy`, a provider policy block stopped the turn. Verify the workspace state before continuing. For spend, usage, or rate limits, pause automatic retries until quota or limits recover. Resuming by round ID returns the settled error receipt. Any report present on disk can help assess the workspace state.
 
 ## Recover a direct Desktop operation
 

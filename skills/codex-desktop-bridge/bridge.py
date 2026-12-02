@@ -81,7 +81,7 @@ try:
 except ImportError:  # Python 3.10
     tomllib = None
 
-BRIDGE_VERSION = "2.2.2"
+BRIDGE_VERSION = "2.2.3"
 _SELF_ARCHIVE_LINEAGE_COLUMNS = {"parent_thread_id", "child_thread_id", "status"}
 
 # Default paths
@@ -107,7 +107,8 @@ HEADER_TOKEN_RE = re.compile(r"^\[AGY-BRIDGE-RUN:([^\s\]]+)\]$")
 ANCHOR_WINDOW_BYTES = 512
 _RELAY_LOCK_DEADLINE: ContextVar[Optional[float]] = ContextVar("relay_lock_deadline", default=None)
 
-TERMINAL_STATUSES = frozenset({"task_complete", "turn_aborted"})
+_ROLLOUT_TERMINAL_EVENTS = frozenset({"task_complete", "turn_aborted"})
+TERMINAL_STATUSES = _ROLLOUT_TERMINAL_EVENTS | {"task_error"}
 PHASE_RANK = {
     "intent": 1,
     "unknown": 2,
@@ -1713,6 +1714,10 @@ def read_report_snapshot(path: Optional[Path]) -> tuple[dict[str, Any], Optional
         raw = path.read_bytes()
     except OSError:
         return {"exists": False, "size": 0, "non_empty": False, "sha256": None}, None
+    return _report_snapshot_from_bytes(raw)
+
+
+def _report_snapshot_from_bytes(raw: bytes) -> tuple[dict[str, Any], str]:
     encoding = "utf-8"
     if raw.startswith((codecs.BOM_UTF32_BE, codecs.BOM_UTF32_LE)):
         encoding = "utf-32"
@@ -1795,6 +1800,38 @@ _TIMING_TIMESTAMP_RE = re.compile(
 
 def _rollout_event_type(value: Any) -> Optional[str]:
     return _ROLLOUT_EVENT_ALIASES.get(value, value) if isinstance(value, str) else None
+
+
+def _extract_task_error(payload: dict[str, Any]) -> tuple[Optional[str], Optional[str]]:
+    """Extract the provider code and message from a turn completion."""
+    error = payload.get("error")
+    if isinstance(error, str):
+        return None, error.strip() or None
+    if not error:
+        return None, None
+    if isinstance(error, dict):
+        info = error.get("codex_error_info")
+        if isinstance(info, dict):
+            variant = info.get("type")
+            if isinstance(variant, str) and variant.strip():
+                info = variant
+            else:
+                info = next((key for key in info if isinstance(key, str) and key.strip()), None)
+        code = next(
+            (value.strip() for value in (info, error.get("code"), error.get("type"))
+             if isinstance(value, str) and value.strip()),
+            None,
+        )
+        message = error.get("message")
+        if isinstance(message, str) and message.strip():
+            return code, message
+        if code is not None:
+            return code, None
+    return None, json.dumps(error, separators=(",", ":"))
+
+
+def _task_completion_status(payload: dict[str, Any]) -> str:
+    return "task_error" if any(_extract_task_error(payload)) else "task_complete"
 
 
 def _parse_timing_timestamp(value: Any) -> Optional[dt.datetime]:
@@ -1950,7 +1987,7 @@ class TurnWatchState:
     non_object_lines_skipped: int = 0
     matched_at: Optional[float] = None
     terminal_event: Optional[dict[str, Any]] = None
-    terminal_status: Optional[str] = None  # "task_complete" | "turn_aborted"
+    terminal_status: Optional[str] = None  # A member of TERMINAL_STATUSES.
     standalone_abort_turn_id: Optional[str] = None
     checkpoint_warning: Optional[str] = None
     queued_message_id: Optional[str] = None
@@ -2037,7 +2074,7 @@ def _is_explicit_terminal(obj: Any, turn_id: str) -> bool:
         return False
     payload = obj.get("payload")
     return (
-        isinstance(payload, dict) and _rollout_event_type(payload.get("type")) in TERMINAL_STATUSES
+        isinstance(payload, dict) and _rollout_event_type(payload.get("type")) in _ROLLOUT_TERMINAL_EVENTS
         and payload.get("turn_id") == turn_id
     )
 
@@ -2204,7 +2241,7 @@ def process_rollout_object(obj: Any, st: TurnWatchState) -> bool:
                     st.matched_at = time.monotonic()
         return False
 
-    if top_type == "event_msg" and ptype in TERMINAL_STATUSES:
+    if top_type == "event_msg" and ptype in _ROLLOUT_TERMINAL_EVENTS:
         tid = payload.get("turn_id")
         if (
             st.target_turn_id is None
@@ -2221,18 +2258,9 @@ def process_rollout_object(obj: Any, st: TurnWatchState) -> bool:
             if turn_id in st.active_queue_turns:
                 st.active_queue_turns.remove(turn_id)
 
-        if st.run_token is None:
-            st.terminal_status = "task_complete"
-            st.terminal_event = obj
-            return True
-
-        if st.target_turn_id is not None and turn_id == st.target_turn_id:
-            st.terminal_status = "task_complete"
-            st.terminal_event = obj
-            return True
-
         if (
-            st.target_turn_id is None
+            st.run_token is not None
+            and st.target_turn_id is None
             and st.tentative_turn_id is not None
             and turn_id == st.tentative_turn_id
             and turn_id not in st.foreign_turn_ids
@@ -2241,7 +2269,9 @@ def process_rollout_object(obj: Any, st: TurnWatchState) -> bool:
             st.tentative_turn_id = None
             st.pending_correlation = False
             st.pending_since = None
-            st.terminal_status = "task_complete"
+
+        if st.run_token is None or (st.target_turn_id is not None and turn_id == st.target_turn_id):
+            st.terminal_status = _task_completion_status(payload)
             st.terminal_event = obj
             return True
 
@@ -2524,12 +2554,14 @@ class RolloutFollower:
             turn_id: timestamp for turn_id, timestamp in stored_starts.items()
             if isinstance(turn_id, str) and _parse_timing_timestamp(timestamp) is not None
         } if current_checkpoint else {}
-        terminal = checkpoint.get("terminal_status")
         event = checkpoint.get("terminal_event")
         payload = event.get("payload") if isinstance(event, dict) and event.get("type") == "event_msg" else None
+        wire_terminal = _rollout_event_type(payload.get("type")) if isinstance(payload, dict) else None
+        terminal = _task_completion_status(payload) if wire_terminal == "task_complete" else wire_terminal
         if (
-            target and terminal in TERMINAL_STATUSES and isinstance(payload, dict)
-            and _rollout_event_type(payload.get("type")) == terminal
+            target and wire_terminal in _ROLLOUT_TERMINAL_EVENTS and isinstance(payload, dict)
+            # Older checkpoints stored the completion event type even when it carried an error.
+            and checkpoint.get("terminal_status") in (wire_terminal, terminal)
             and (payload.get("turn_id") == target or (
                 current_checkpoint and not requires_explicit_abort
                 and terminal == "turn_aborted" and payload.get("turn_id") is None
@@ -2931,7 +2963,7 @@ class RolloutFollower:
         """
         Block via macOS kqueue until terminal event, watchdog failure, or timeout.
         Returns one of:
-          'task_complete', 'turn_aborted', 'queue_not_consumed',
+          'task_complete', 'task_error', 'turn_aborted', 'queue_not_consumed',
           'queue_consumed_uncorrelated', 'dispatch_outcome_unknown', 'timeout'.
         """
         assert self.watcher is not None
@@ -3125,7 +3157,9 @@ class RolloutFollower:
 def evaluate_report_freshness(
     report_path: Optional[Path],
     report_before_meta: Optional[dict[str, Any]],
-    *, relay: Optional[dict[str, Any]] = None,
+    *,
+    relay: Optional[dict[str, Any]] = None,
+    require_valid_relay_report: bool = True,
 ) -> tuple[bool, Optional[bool], Optional[str], dict[str, Any]]:
     """
     Single-read atomic report evaluation: hash, non_empty (Unicode/BOM aware), and text preview
@@ -3134,7 +3168,7 @@ def evaluate_report_freshness(
     if relay is None:
         after, report_text = read_report_snapshot(report_path)
     else:
-        after, report_text = _relay_report_snapshot(report_path, relay)
+        after, report_text = _relay_report_snapshot(report_path, relay, require_valid=require_valid_relay_report)
     exists = bool(after["exists"])
 
     if report_path is None:
@@ -3175,6 +3209,15 @@ def build_result_summary(
 ) -> dict[str, Any]:
     terminal_event = watch_state.terminal_event or {}
     term_payload = terminal_event.get("payload", {})
+    error_code = error_message = None
+    if status in ("task_complete", "task_error") and _rollout_event_type(term_payload.get("type")) == "task_complete":
+        error_code, error_message = _extract_task_error(term_payload)
+        if error_code is not None or error_message is not None:
+            status = "task_error"
+    if status == "task_error":
+        note = _interpret_status_note(
+            status=status, project=project, error_code=error_code, error_message=error_message,
+        )
     turn_id = term_payload.get("turn_id") or watch_state.target_turn_id
     timing_turn_id = turn_id or watch_state.standalone_abort_turn_id
     turn_started_at = watch_state.turn_start_times.get(timing_turn_id) if isinstance(timing_turn_id, str) else None
@@ -3183,7 +3226,7 @@ def build_result_summary(
     turn_completed_at = _rollout_timestamp(terminal_event.get("timestamp"), term_payload.get("completed_at"))
 
     report_exists, report_updated, report_text, report_after_meta = evaluate_report_freshness(
-        report_path, report_before_meta, relay=relay,
+        report_path, report_before_meta, relay=relay, require_valid_relay_report=status != "task_error",
     )
 
     note = _with_checkpoint_warning(note, watch_state.checkpoint_warning)
@@ -3237,6 +3280,8 @@ def build_result_summary(
         "turn_id": turn_id,
         "duration_ms": term_payload.get("duration_ms"),
         "abort_reason": term_payload.get("reason") if status == "turn_aborted" else None,
+        "error_code": error_code,
+        "error_message": error_message,
         "compactions_during_turn": watch_state.compactions,
         "non_object_lines_skipped": watch_state.non_object_lines_skipped,
         "task_path": str(task_path) if task_path else None,
@@ -3276,6 +3321,8 @@ def _exit_code_for_result(result: dict[str, Any]) -> int:
         return 5
     if status == "dispatch_outcome_unknown":
         return 6
+    if status == "task_error":
+        return 8
     return 1
 
 
@@ -3367,9 +3414,9 @@ def commit_round_result(
                 if existing.get("status") in TERMINAL_STATUSES or ex_seq >= inc_seq:
                     return existing, result_path
             elif existing.get("status") in TERMINAL_STATUSES:
-                # Both terminal for same token: never downgrade a higher delivery_status!
+                # Keep a settled task error when report evidence changes.
                 if (
-                    not incoming_terminal or existing.get("reverified_at")
+                    not incoming_terminal or existing.get("status") == "task_error" or existing.get("reverified_at")
                     or _delivery_rank(existing.get("delivery_status")) >= _delivery_rank(result.get("delivery_status"))
                 ):
                     if queue_id and ex_tok == run_token and ex_seq in (0, inc_seq) and queue_id != existing.get("queued_message_id"):
@@ -3424,6 +3471,10 @@ def print_result_for_agent(result: dict[str, Any], result_json_path: Optional[Pa
     print(f"- compactions:    {result['compactions_during_turn']}")
     if result.get("abort_reason"):
         print(f"- abort_reason:   {result['abort_reason']}")
+    if result.get("error_code") is not None:
+        print(f"- error_code:     {result['error_code']}")
+    if result.get("error_message") is not None:
+        print(f"- error_message:  {result['error_message']}")
     if result.get("note"):
         print(f"- note:           {result['note']}")
     if result.get("task_path"):
@@ -3805,7 +3856,7 @@ def _parse_relay_report(text: str, claim: dict[str, Any]) -> dict[str, Any]:
     return report
 
 
-def _read_relay_report(path: Path, claim: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str]:
+def _read_relay_report_bytes(path: Path, claim: dict[str, Any]) -> bytes:
     parents = path.parent, path.parent.parent, path.parent.parent.parent
     if (len(path.parents) > 4 and parents[0].name == claim.get("launcher_round_id")
             and parents[1].name in ("rounds", "archive") and parents[2].name == claim.get("launcher_project")
@@ -3825,14 +3876,23 @@ def _read_relay_report(path: Path, claim: dict[str, Any]) -> tuple[dict[str, Any
             if (len(raw) != before.st_size or len(raw) > RELAY_REPORT_LIMIT or after.st_nlink != 1 or current.st_nlink != 1
                     or not (_file_identity(before) == _file_identity(after) == _file_identity(current))):
                 raise ValueError("Desktop relay report changed while reading.")
+    return raw
+
+
+def _read_relay_report(path: Path, claim: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str]:
+    raw = _read_relay_report_bytes(path, claim)
     content = raw.decode("utf-8", errors="strict")
     report = _parse_relay_report(content, claim)
     return report, {"exists": True, "size": len(raw), "non_empty": True, "sha256": hashlib.sha256(raw).hexdigest()}, content
 
 
-def _relay_report_snapshot(path: Optional[Path], claim: dict[str, Any]) -> tuple[dict[str, Any], Optional[str]]:
+def _relay_report_snapshot(
+    path: Optional[Path], claim: dict[str, Any], *, require_valid: bool,
+) -> tuple[dict[str, Any], Optional[str]]:
     if path is not None:
         try:
+            if not require_valid:
+                return _report_snapshot_from_bytes(_read_relay_report_bytes(path, claim))
             _, digest, content = _read_relay_report(path, claim)
             return digest, content
         except (OSError, ValueError, RecursionError):
@@ -5182,8 +5242,10 @@ def _relay_rollout_result(stream: BinaryIO, dispatch: dict[str, Any], claim: dic
         member = payload.get("type")
         if kind == "event_msg" and payload.get("turn_id") == expected_turn:
             terminal = _rollout_event_type(member)
-            if terminal in TERMINAL_STATUSES:
-                return projection if marker_seen and terminal == "task_complete" else None
+            if terminal in _ROLLOUT_TERMINAL_EVENTS:
+                if marker_seen and terminal == "task_complete" and _task_completion_status(payload) == "task_complete":
+                    return projection
+                return None
         if kind != "response_item":
             continue
         metadata = payload.get("internal_chat_message_metadata_passthrough")
@@ -6008,6 +6070,8 @@ def _finish_desktop_relay(
         _relay_wait_budget(deadline, 0.0)
         if dispatch is None or dispatch.get("phase") != "finalized":
             raise DesktopTaskError("launcher_pending", "The original launcher round has no finalized outcome.")
+        if result and result.get("status") == "task_error":
+            raise DesktopTaskError("native_result_unproven", "The reserved launcher turn ended with an error.")
         _validate_round_snapshot(project_dir(root, project), target_state, settled=True)
 
         if target is None:
@@ -8868,15 +8932,36 @@ def _interpret_status_note(
     *,
     status: str,
     project: str,
-    round_id: Optional[str],
-    queued_msg_id: Optional[str],
-    timeout_sec: float,
-    start_timeout_sec: float,
-    correlation_grace_sec: float,
+    round_id: Optional[str] = None,
+    queued_msg_id: Optional[str] = None,
+    timeout_sec: float = 0,
+    start_timeout_sec: float = 0,
+    correlation_grace_sec: float = 0,
+    error_code: Optional[str] = None,
+    error_message: Optional[str] = None,
 ) -> Optional[str]:
-    rid_flag = f" --round-id {round_id}" if round_id else ""
     if status == "task_complete":
         return None
+    if status == "task_error":
+        code = f" ({error_code})" if error_code else ""
+        summary = " ".join(error_message.split()) if error_message else ""
+        if len(summary) > 200:
+            summary = summary[:197].rstrip() + "..."
+        if summary:
+            summary = " " + summary
+        if error_code == "cyber_policy":
+            return (
+                f"Codex turn stopped due to a provider policy block{code}."
+                f" Verify the workspace state before continuing.{summary}"
+            )
+        note = f"Codex turn stopped with an error{code}."
+        limit_code = (error_code or "").casefold()
+        if limit_code.endswith(("limitexceeded", "_limit_exceeded")) or limit_code in (
+            "rate_limit", "usage_limit", "spend_limit",
+        ):
+            note += " Pause automatic retries until quota or limits recover."
+        return note + summary
+    rid_flag = f" --round-id {round_id}" if round_id else ""
     if status == "queue_not_consumed":
         return (
             f"Queued message {queued_msg_id} remained unconsumed in queue_1.sqlite after {start_timeout_sec}s "
