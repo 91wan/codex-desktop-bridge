@@ -76,6 +76,14 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator, Literal, Optional, Protocol
 from urllib.parse import quote, urlencode
 
+try:
+    import tomllib
+except ImportError:  # Python 3.10
+    tomllib = None
+
+BRIDGE_VERSION = "2.2.2"
+_SELF_ARCHIVE_LINEAGE_COLUMNS = {"parent_thread_id", "child_thread_id", "status"}
+
 # Default paths
 SOURCE_FILE = Path(__file__).absolute()
 PACKAGE_DIR = SOURCE_FILE.resolve().parent
@@ -243,6 +251,7 @@ def _copy_sqlite_snapshot(source: Path, target: Path) -> bool:
         raise SQLiteSnapshotError("missing")
     journal = source.with_name(source.name + "-journal")
     journal_before = _sqlite_source_identity(journal)
+    deadline = _RELAY_LOCK_DEADLINE.get()
     with contextlib.ExitStack() as closer:
         journal_stream = None
         if journal_before is not None:
@@ -275,7 +284,9 @@ def _copy_sqlite_snapshot(source: Path, target: Path) -> bool:
             remaining = identity[2]
             with copy.open("xb") as output:
                 while remaining:
+                    _relay_wait_budget(deadline, 0.0)
                     block = stream.read(min(remaining, 1024 * 1024))
+                    _relay_wait_budget(deadline, 0.0)
                     if not block:
                         return False
                     output.write(block)
@@ -1458,13 +1469,14 @@ def _restore_rework_reservation(state: dict[str, Any], record: dict[str, Any]) -
         state["batch_loops"][batch] = len(tokens)
 
 
-def reconcile_project_state_unlocked(bridges_dir: Path, project: str, state: dict[str, Any], *, write: bool = True) -> bool:
+def reconcile_project_state_unlocked(bridges_dir: Path, project: str, state: dict[str, Any], *, write: bool = True, keep_preview: bool = False) -> bool:
     """
     Idempotently reconcile `state.json`, per-round `dispatch.json`, and `result.json` under lock.
     Fixes partial-crash windows where `result.json` or `dispatch.json` committed before `state.json`!
     Returns True if state or sidecar repair is needed. With write=False, repairs are only simulated.
+    Pass keep_preview=True to retain the simulated changes in the supplied state.
     """
-    if not write:
+    if not write and not keep_preview:
         state = deepcopy(state)
     pdir = project_dir(bridges_dir, project)
     rounds = _round_parent(pdir, "rounds")
@@ -4066,7 +4078,7 @@ def _doctor_sqlite_checks(raw_home: Optional[str], add: Callable[..., None]) -> 
         if codex_home is None:
             raise SQLiteSnapshotError("unreadable")
         with open_ro_sqlite_snapshot(codex_home / "state_5.sqlite") as snapshot:
-            with_state = {name: _table_columns(snapshot, name) for name in ("threads", "projects", "project_roots")}
+            with_state = {name: _table_columns(snapshot, name) for name in ("threads", "projects", "project_roots", "thread_spawn_edges")}
     except SQLiteSnapshotError as exc:
         add("state_db", "error", "sqlite", f"State snapshot: {exc.code}.", "Check the selected CODEX_HOME and retry.")
     except sqlite3.Error:
@@ -4085,6 +4097,12 @@ def _doctor_sqlite_checks(raw_home: Optional[str], add: Callable[..., None]) -> 
         ("state_threads_attached_parent", "attached_thread_parent_id" in columns, "threads.attached_thread_parent_id column"),
     ):
         add(check_id, "ok" if present else "warning", "sqlite", f"{label} {'present' if present else 'unavailable'}.")
+
+    add("state_threads_archive_timestamp", "ok" if "archived_at" in columns else "warning", "sqlite",
+        "The archive timestamp column is required for direct self-archive.")
+    lineage = _SELF_ARCHIVE_LINEAGE_COLUMNS <= with_state.get("thread_spawn_edges", set())
+    add("state_thread_spawn_edges", "ok" if lineage else "warning", "sqlite",
+        "The spawn lineage columns are required for direct self-archive.")
 
     try:
         if codex_home is None:
@@ -4143,6 +4161,229 @@ def _doctor_runtime_checks(args: argparse.Namespace, add: Callable[..., None]) -
     return not migration_required
 
 
+_CONFIG_TOKEN = re.compile(
+    r"""(?P<comment>\#[^\n]*)|(?P<newline>\n)|(?P<space>[ \t]+)"""
+    r"""|(?P<string>"{3}(?:\\[\s\S]|(?!"{3})[^\\])*"{3,5}|'{3}(?:(?!'{3})[\s\S])*'{3,5}"""
+    r"""|"(?:\\[^\n]|[^"\\\n])*"|'[^'\n]*')"""
+    r"""|(?P<bare>[A-Za-z0-9_+:-]+)|(?P<punct>[.={},\[\]])|(?P<invalid>.)"""
+)
+
+
+_TOML_DIGITS = r"[0-9](?:_?[0-9])*"
+_TOML_DECIMAL = r"[+-]?(?:0|[1-9](?:_?[0-9])*)"
+_TOML_NUMBER = re.compile(
+    rf"(?:{_TOML_DECIMAL}(?:[.]{_TOML_DIGITS})?(?:[eE][+-]?{_TOML_DIGITS})?"
+    r"|[+-]?(?:inf|nan)|0x[0-9a-fA-F](?:_?[0-9a-fA-F])*"
+    r"|0o[0-7](?:_?[0-7])*|0b[01](?:_?[01])*)"
+)
+_TOML_DATETIME = re.compile(
+    r"(?:(?P<date>\d{4}-\d\d-\d\d)(?:[Tt ](?P<datetime>\d\d:\d\d:\d\d(?:[.]\d+)?(?:[Zz]|[+-]\d\d:\d\d)?))?"
+    r"|(?P<time>\d\d:\d\d:\d\d(?:[.]\d+)?))"
+)
+
+
+def _toml_scalar(raw: str) -> Optional[str]:
+    if raw.startswith(('"', "'")):
+        width = 3 if raw.startswith(('"""', "'''")) else 1
+        body = raw[width:-width]
+        if width == 3:
+            body = body.removeprefix("\n")
+        if re.search(r"[\x00-\x08\x0b-\x1f\x7f]", body) or (width == 1 and "\n" in body):
+            raise ValueError("Invalid TOML string")
+        return _toml_basic_string(body, multiline=width == 3) if raw[0] == '"' else body
+    if raw in ("true", "false") or _TOML_NUMBER.fullmatch(raw):
+        return None
+    match = _TOML_DATETIME.fullmatch(raw)
+    if match:
+        date, timestamp, clock = match.groups()
+        # Python 3.10's ISO parser accepts three or six fractional digits.
+        if timestamp:
+            timestamp = re.sub(r"[.](\d+)", lambda part: "." + part[1][:6].ljust(6, "0"), timestamp)
+            dt.datetime.fromisoformat(date + "T" + timestamp.replace("z", "+00:00").replace("Z", "+00:00"))
+        elif date:
+            dt.date.fromisoformat(date)
+        else:
+            dt.time.fromisoformat(re.sub(r"[.](\d+)", lambda part: "." + part[1][:6].ljust(6, "0"), clock))
+        return None
+    raise ValueError("Invalid TOML value")
+
+
+def _fallback_default_model(content: str) -> Optional[str]:
+    """Extract a root model from ordinary TOML assignments on Python 3.10."""
+    if re.search(r"[\x00-\x08\x0b-\x1f\x7f]", content):
+        raise ValueError("Invalid TOML control character")
+    model = None
+    all_keys = set()
+    declared_tables = set()
+    dotted_tables = set()
+    array_entries = {}
+    table = ()
+    stack = []
+    statement = []
+    offsets = []
+
+    def resolved_table(path: tuple[str, ...]) -> tuple:
+        resolved = ()
+        for part in path:
+            resolved += (part,)
+            if resolved in array_entries:
+                resolved += (array_entries[resolved],)
+        return resolved
+
+    def key_path(tokens: list[str]) -> tuple[str, ...]:
+        if not tokens or len(tokens) % 2 == 0 or any(dot != "." for dot in tokens[1::2]):
+            raise ValueError("Invalid TOML key")
+        keys = []
+        for key in tokens[::2]:
+            if key.startswith('"') and not key.startswith('"""'):
+                keys.append(_toml_basic_string(key[1:-1]))
+            elif key.startswith("'") and not key.startswith(chr(39) * 3):
+                keys.append(key[1:-1])
+            elif re.fullmatch(r"[A-Za-z0-9_-]+", key):
+                keys.append(key)
+            else:
+                raise ValueError("Invalid TOML key")
+        return tuple(keys)
+
+    def parse_value(tokens: list[str], start: int) -> tuple[int, Optional[str]]:
+        if start >= len(tokens):
+            raise ValueError("Missing TOML value")
+        token = tokens[start]
+        if token not in ("[", "{"):
+            end = start + 1
+            if not token.startswith(('"', "'")):
+                while end < len(tokens) and tokens[end] not in (",", "]", "}"):
+                    end += 1
+            raw = content[offsets[start][0]:offsets[end - 1][1]]
+            return end, _toml_scalar(raw)
+        close = "]" if token == "[" else "}"
+        pos = start + 1
+        keys = set()
+        while tokens[pos] != close:
+            if token == "{":
+                previous = offsets[pos - 1][1]
+                if "\n" in content[previous:offsets[pos][0]]:
+                    raise ValueError("Unexpected TOML inline table newline")
+                eq = tokens.index("=", pos)
+                key = key_path(tokens[pos:eq])
+                if "\n" in content[offsets[pos][0]:offsets[eq + 1][0]]:
+                    raise ValueError("Unexpected TOML inline table newline")
+                if any(key[:len(other)] == other or other[:len(key)] == key for other in keys):
+                    raise ValueError("Conflicting TOML inline keys")
+                keys.add(key)
+                pos = eq + 1
+            pos, _ = parse_value(tokens, pos)
+            if token == "{" and "\n" in content[offsets[pos - 1][1]:offsets[pos][0]]:
+                raise ValueError("Unexpected TOML inline table newline")
+            if tokens[pos] == close:
+                break
+            if tokens[pos] != "," or (token == "{" and tokens[pos + 1] == close):
+                raise ValueError("Invalid TOML collection")
+            pos += 1
+        if token == "{" and "\n" in content[offsets[pos - 1][1]:offsets[pos][0]]:
+            raise ValueError("Unexpected TOML inline table newline")
+        return pos + 1, None
+
+    def finish() -> None:
+        nonlocal model, table
+        if not statement:
+            return
+        if statement[0] == "[":
+            array_table = statement[:2] == ["[", "["]
+            width = 2 if array_table else 1
+            if (statement[-width:] != ["]"] * width
+                    or "\n" in content[offsets[0][0]:offsets[-1][1]]
+                    or (array_table and (offsets[0][1] != offsets[1][0] or offsets[-2][1] != offsets[-1][0]))):
+                raise ValueError("Invalid TOML table")
+            path = key_path(statement[width:-width])
+            parent = resolved_table(path[:-1])
+            name = parent + path[-1:]
+            if any(name[:size] in all_keys for size in range(1, len(name) + 1)):
+                raise ValueError("Conflicting TOML table")
+            if name in declared_tables or name in dotted_tables or (not array_table and name in array_entries):
+                raise ValueError("Duplicate TOML table")
+            if array_table:
+                array_entries[name] = object()
+                table = name + (array_entries[name],)
+            else:
+                declared_tables.add(name)
+                table = name
+            return
+        split = statement.index("=")
+        key = table + key_path(statement[:split])
+        if (key in declared_tables or key in array_entries
+                or any(key[:len(other)] == other or other[:len(key)] == key for other in all_keys)):
+            raise ValueError("Conflicting TOML assignment")
+        all_keys.add(key)
+        dotted_tables.update(key[:size] for size in range(len(table) + 1, len(key)))
+        end, value = parse_value(statement, split + 1)
+        if end != len(statement):
+            raise ValueError("Invalid TOML assignment")
+        if key == ("model",):
+            model = value
+
+    for match in _CONFIG_TOKEN.finditer(content + "\n"):
+        kind = match.lastgroup
+        token = match.group()
+        if kind == "invalid":
+            raise ValueError("Invalid TOML token")
+        if kind == "newline" and not stack:
+            finish()
+            statement.clear()
+            offsets.clear()
+        elif kind not in ("comment", "space", "newline"):
+            if token in ("[", "{"):
+                stack.append("]" if token == "[" else "}")
+            elif token in ("]", "}") and (not stack or stack.pop() != token):
+                raise ValueError("Invalid TOML delimiter")
+            statement.append(token)
+            offsets.append(match.span())
+    if stack:
+        raise ValueError("Unclosed TOML delimiter")
+    return model
+
+
+def _toml_basic_string(raw: str, *, multiline: bool = False) -> str:
+    escapes = {'"': '"', "\\": "\\", "b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r"}
+
+    def decode(match: re.Match) -> str:
+        token = match.group()[1:]
+        if multiline and "\n" in token:
+            return ""
+        if token in escapes:
+            return escapes[token]
+        if re.fullmatch(r"u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}", token):
+            char = chr(int(token[1:], 16))
+            char.encode("utf-8")
+            return char
+        raise ValueError("Invalid TOML escape")
+
+    continuation = r"[ \t]*\n[ \t\n]*|" if multiline else ""
+    return re.sub(r"\\" + r"(?:" + continuation + r"u.{0,4}|U.{0,8}|.|$)", decode, raw)
+
+
+def _default_codex_model(raw_home: Optional[str]) -> Optional[str]:
+    try:
+        home = _resolve_effective_codex_home(raw_home)
+        path = home / "config.toml"
+        with _desktop_parent_fd(home, path) as parent:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(fd)
+                limit = 1024 * 1024
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
+                    return None
+                raw = stream.read(limit + 1)
+                current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                if len(raw) != info.st_size or _file_identity(info) != _file_identity(current):
+                    return None
+        content = raw.decode("utf-8").replace("\r\n", "\n")
+        model = (tomllib.loads(content).get("model") if tomllib is not None else _fallback_default_model(content))
+        return model if isinstance(model, str) else None
+    except (OSError, ValueError, RuntimeError, IndexError):
+        return None
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     checks = []
 
@@ -4185,9 +4426,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                  and status.get("process_cleanup", "ok") == "ok" and all(
                      status[key] == "ok" for key in ("desktop_bundle", "app_server_capability", "state_threads_attached_parent")
                  )}
+    readiness["direct_self_archive"] = mac and python_ok and lsof and binding and local_home and all(
+        status[key] == "ok" for key in ("queue_db", "queue_capability", "state_threads_attached_parent",
+                                       "state_threads_archive_timestamp", "state_thread_spawn_edges")
+    )
     exit_code = int(not readiness["dispatch"])
     if args.json:
-        print(json.dumps({"checks": checks, "ready_for": readiness, "exit_code": exit_code}, ensure_ascii=False, indent=2))
+        print(json.dumps({"checks": checks, "ready_for": readiness, "exit_code": exit_code,
+                          "plugin_version": BRIDGE_VERSION, "default_model": _default_codex_model(args.codex_home)},
+                         ensure_ascii=False, indent=2))
     else:
         for check in checks:
             hint = f" {check['hint']}" if check["hint"] else ""
@@ -6399,7 +6646,7 @@ def _assert_direct_archive_subtree(
     problem = DesktopTaskError("archive_scope_unverified", "Desktop's native archive subtree could not be verified.")
     try:
         with open_ro_sqlite_snapshot(home / "state_5.sqlite") as connection:
-            if not {"parent_thread_id", "child_thread_id", "status"} <= _table_columns(connection, "thread_spawn_edges"):
+            if not _SELF_ARCHIVE_LINEAGE_COLUMNS <= _table_columns(connection, "thread_spawn_edges"):
                 raise problem
             rows = connection.execute(
                 "WITH RECURSIVE descendants(id) AS ("
@@ -6880,12 +7127,35 @@ def _wait_self_archive(
                 if archived == 0 and tail.completed(home, original, deadline) == completion:
                     break
                 settling = None
+        except SQLiteSnapshotError as exc:
+            if exc.code != "snapshot_busy":
+                raise
+            settling = None
         except DesktopTaskError as exc:
             if exc.reason not in ("archive_unconfirmed", "rollout_unverified", "target_busy"):
                 raise
             settling = None
         time.sleep(min(0.05, _direct_remaining(deadline)))
     raise DesktopTaskError("archive_unconfirmed", "The self-archive turn completed without archiving the bound chat.")
+
+
+def _direct_archive_preflight(
+    root: Path, home: Path, state: dict[str, Any],
+) -> tuple[tuple[int, int], int, str]:
+    expected_state = _direct_state_db_identity(home)
+    archived, value = _direct_archive_binding_row(root, home, state)
+    _direct_archive_rollout(home, state, archived, value)
+    _require_empty_relay_queue(home, state["thread_id"])
+    _assert_direct_state_db(home, expected_state)
+    return expected_state, archived, value
+
+
+def _verify_self_archive_scope(root: Path, home: Path, state: dict[str, Any], original: Path) -> None:
+    archived, current = _direct_archive_binding_row(root, home, state, self_archive=True)
+    if archived != 0 or _rollout_in_sessions(home, current) != original:
+        raise DesktopTaskError("binding_mismatch", "The catalog row changed before self-archive.")
+    _require_empty_relay_queue(home, state["thread_id"])
+    _assert_direct_archive_subtree(root, state["project"], home, state["thread_id"], require_lineage=True)
 
 
 def _archive_direct_chat(root: Path, project: str, home: Path, deadline: float, receipt: dict[str, Any]) -> None:
@@ -6899,11 +7169,7 @@ def _archive_direct_chat(root: Path, project: str, home: Path, deadline: float, 
             thread = state["thread_id"]
             target = DesktopTarget(_canonical_desktop_path(state.get("repo_path")) or "")
             state = _binding_slot(root, project, home, target, thread)
-            expected_state = _direct_state_db_identity(home)
-            archived, value = _direct_archive_binding_row(root, home, state)
-            _direct_archive_rollout(home, state, archived, value)
-            _require_empty_relay_queue(home, thread)
-            _assert_direct_state_db(home, expected_state)
+            expected_state, archived, value = _direct_archive_preflight(root, home, state)
             receipt.update(bound=True, thread_id=thread, thread_url=f"codex://threads/{thread}",
                            state_file=str(project_dir(root, project) / "state.json"))
 
@@ -6938,11 +7204,7 @@ def _archive_direct_chat(root: Path, project: str, home: Path, deadline: float, 
                 queue_argv = [str(queue_binary), "queue", "--thread", thread, "--message", prompt]
                 queue_env = dict(os.environ, CODEX_HOME=str(home))
                 recheck_binding()
-                archived, current = _direct_archive_binding_row(root, home, state, self_archive=True)
-                if archived != 0 or _rollout_in_sessions(home, current) != original:
-                    raise DesktopTaskError("binding_mismatch", "The catalog row changed before self-archive.")
-                _require_empty_relay_queue(home, thread)
-                _assert_direct_archive_subtree(root, project, home, thread, require_lineage=True)
+                _verify_self_archive_scope(root, home, state, original)
                 writer = _direct_writer_state(home, thread)
                 _assert_direct_state_db(home, expected_state)
                 _assert_self_archive_snapshot(home, original, identity)
@@ -6972,14 +7234,24 @@ def _archive_direct_chat(root: Path, project: str, home: Path, deadline: float, 
         # The project remains locked, allowing other projects to use the namespace.
         tail = _SelfArchiveTail(identity, _self_archive_marker(receipt["request_id"]), identity[2], target.root)
         _wait_self_archive(child, home, state, expected_state, original, tail, deadline)
-        with _namespace_lock(root):
-            recheck_binding()
-            _assert_direct_state_db(home, expected_state)
-            archived, value = _direct_archive_binding_row(root, home, state, self_archive=True)
-            if archived != 1:
-                raise DesktopTaskError("archive_unconfirmed", "Desktop did not confirm archived=1 for the exact bound UUID.")
-            _confirm_self_archive(home, thread, original, value)
-            unbind()
+        while True:
+            _direct_remaining(deadline)
+            with _namespace_lock(root):
+                recheck_binding()
+                _assert_direct_state_db(home, expected_state)
+                try:
+                    archived, value = _direct_archive_binding_row(root, home, state, self_archive=True)
+                    if archived != 1:
+                        raise DesktopTaskError("archive_unconfirmed", "Desktop did not confirm archived=1 for the exact bound UUID.")
+                    _direct_remaining(deadline)
+                    _confirm_self_archive(home, thread, original, value)
+                except SQLiteSnapshotError as exc:
+                    if exc.code != "snapshot_busy":
+                        raise
+                else:
+                    unbind()
+                    return
+            time.sleep(min(0.05, _direct_remaining(deadline)))
 
 
 def _direct_recovery(root: Path, home: Path, receipt: dict[str, Any], action: str) -> dict[str, str]:
@@ -7178,22 +7450,83 @@ def _require_binding(state: dict[str, Any]) -> None:
         raise RuntimeError(f"Project {state['project']!r} is unbound; run `bridge.py bind` first.")
 
 
-def _status_summary(state: dict[str, Any], codex_home_arg: Optional[str], *, live: bool) -> dict[str, Any]:
+def _status_direct_archive(root: Path, state: dict[str, Any], codex_home_arg: Optional[str]) -> str:
+    if not state["bound"]:
+        raise DesktopTaskError("unbound", "This bridge project has no Desktop chat binding.")
+    try:
+        home = _local_desktop_home(codex_home_arg)
+    except DesktopTaskError as exc:
+        raise DesktopTaskError("non_local_codex_home", str(exc)) from exc
+
+    project, thread = state["project"], state["thread_id"]
+    target = DesktopTarget(_canonical_desktop_path(state.get("repo_path")) or "")
+    deadline = time.monotonic() + 0.5
+    with _binding_command_lock(root, project, shared=True):
+        if _binding_slot(root, project, home, target, thread) != state:
+            raise DesktopTaskError("binding_mismatch", "The binding changed during status.")
+        expected_state, archived, value = _direct_archive_preflight(root, home, state)
+        if archived == 1:
+            _direct_idle(home, thread)
+            path = "already_archived"
+        else:
+            writer = _direct_writer_state(home, thread)
+            if writer == "idle":
+                _assert_direct_archive_subtree(root, project, home, thread)
+                _direct_idle(home, thread)
+                path = "app_server"
+            elif writer == "active":
+                original = _rollout_in_sessions(home, value)
+                if original is None:
+                    raise DesktopTaskError("rollout_unverified", "The catalog rollout is not an active session.")
+                identity = _self_archive_rollout_snapshot(home, original, thread, deadline)
+                _verify_self_archive_scope(root, home, state, original)
+                _assert_self_archive_snapshot(home, original, identity)
+                if _direct_writer_state(home, thread) != "active":
+                    raise DesktopTaskError("target_busy", "The Desktop writer changed during status.")
+                path = "self_archive"
+            else:
+                raise DesktopTaskError("target_busy", "The Desktop writer could not be verified.")
+        _assert_direct_state_db(home, expected_state)
+        return path
+
+
+def _status_summary(state: dict[str, Any], codex_home_arg: Optional[str], *, live: bool, root: Optional[Path] = None) -> dict[str, Any]:
     codex_home = _resolve_effective_codex_home(codex_home_arg or state.get("codex_home"))
     tid = state.get("thread_id")
     raw_rollout = state.get("rollout_path")
     rpath = Path(raw_rollout) if raw_rollout and live else None
     q_ok, q_items = get_queued_items_for_thread(codex_home, tid) if tid and live else (False, [])
-    lock_st = writer_lock_state(codex_home, tid) if state["bound"] else None
+    lock_st = None
+    if state["bound"]:
+        try:
+            lock_st = writer_lock_state(codex_home, tid)
+        except (OSError, RuntimeError, ValueError):
+            lock_st = "probe_failed"
+    rollout_size = None
+    if rpath is not None:
+        try:
+            rollout_size = rpath.stat().st_size
+        except OSError:
+            pass
+    eligible, path, reason = None, None, None
+    if live and root is not None:
+        try:
+            path = _status_direct_archive(root, state, codex_home_arg)
+        except (sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
+            reason = getattr(exc, "reason", getattr(exc, "code", "unsafe_or_unavailable"))
+        eligible = path is not None
     return {
+        "direct_archive_eligible": eligible,
+        "direct_archive_path": path,
+        "direct_archive_block_reason": reason,
         "project": state["project"],
         "bound": state["bound"],
         "thread_id": tid,
         "repo_path": state.get("repo_path"),
         "codex_home": str(codex_home),
         "rollout_path": raw_rollout,
-        "rollout_exists": bool(rpath and rpath.exists()) if live else None,
-        "rollout_size_bytes": rpath.stat().st_size if rpath and rpath.exists() else None,
+        "rollout_exists": rollout_size is not None if live else None,
+        "rollout_size_bytes": rollout_size,
         "desktop_lock_state": lock_st,
         "desktop_lock_active": lock_st == "active" if live or lock_st in ("idle", "active") else None,
         "queue_db_available": q_ok if live else None,
@@ -7211,8 +7544,15 @@ def _status_summary(state: dict[str, Any], codex_home_arg: Optional[str], *, liv
 def cmd_status(args: argparse.Namespace) -> int:
     if args.all:
         return _status_all(args)
-    state = load_state(args.bridges_dir, args.project, reconcile=True)
-    out = _status_summary(state, args.codex_home, live=True)
+    state = _read_state_unlocked(args.bridges_dir, args.project)
+    out = _status_summary(state, args.codex_home, live=True, root=args.bridges_dir)
+    try:
+        reconcile_project_state_unlocked(args.bridges_dir, args.project, state, write=False, keep_preview=True)
+    except (OSError, RuntimeError, ValueError):
+        pass
+    else:
+        for key in ("in_flight_rounds", "last_round", "round_seq", "dispatch_seq", "batch_loops"):
+            out[key] = state.get(key, out[key])
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
 

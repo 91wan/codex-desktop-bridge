@@ -2522,6 +2522,173 @@ class DesktopDirectTests(unittest.TestCase):
         self.assertFalse(self.state()["bound"])
         self.assertNotIn("thread/archive", self.methods())
 
+    def test_runtime_discovery_model_and_self_archive_readiness(self):
+        config = self.codex / "config.toml"
+        self.assertIsNone(self.invoke("doctor", "--json").json["default_model"])
+        config.write_text('model = "fixture-default"\n[profiles.demo]\nmodel = "fixture-profile"\n')
+        result = self.invoke("doctor", "--json")
+        self.assertEqual(result.rc, 0)
+        self.assertEqual(result.json["plugin_version"], "2.2.2")
+        self.assertEqual(result.json["default_model"], "fixture-default")
+        self.assertTrue(result.json["ready_for"]["direct_self_archive"])
+        self.change("DROP TABLE thread_spawn_edges")
+        self.assertFalse(self.invoke("doctor", "--json").json["ready_for"]["direct_self_archive"])
+
+    def test_runtime_discovery_model_python_310_fallback_and_unsafe_config(self):
+        config = self.codex / "config.toml"
+        cases = (
+            ('# model = "ignored"\n[profiles.demo]\nmodel = "nested"', None),
+            ('notes = """\nmodel = "ignored"\n"""\n"model" = "fixture\\u002dmodel" # comment', "fixture-model"),
+            ("features = [\n  'a', # comment\n  'b',\n]\nmodel = 'fixture-default'", "fixture-default"),
+            ('model = "one"\nmodel = "two"', None),
+            ('model = "valid"\n[broken', None),
+            ('model = "valid"\n[broken\n]', None),
+            ('model = "valid"\n[broken\r]', None),
+            ('model = "valid"\r\n[spaced]\r\nkey = 1', "valid"),
+            ('model = "valid"\n[ [broken] ]', None),
+            ('model = "valid"\n[ spaced ]\nkey = 1', "valid"),
+            ('model = "valid"\nother = [1,,2]', None),
+            ('model = "valid"\n[model]\nfield = 1', None),
+            ('model = "valid"\nother = 01', None),
+            ('model = "valid"\nother = 1 . 25', None),
+            ('model = "valid"\nother = { a=1,\nb=2 }', None),
+            ('model = "valid"\nother.key=1\n[other]', None),
+            ('model = """left' + 2 * chr(92) + '\nright"""', "left" + chr(92) + "\nright"),
+            ('model = "valid"\nother = { invalid = true, }', None),
+            ('model = "valid"\nother = { items = [1, 2], clock = 1979-05-27 07:32:00 }', "valid"),
+            ('model = "valid"\n[[rules]]\n[rules.child]\nkey = 1\n[[rules]]\n[rules.child]\nkey = 2', "valid"),
+            ('model = "unterminated', None),
+            ('model = false', None),
+        )
+        for parser in (bridge.tomllib, None):
+            with mock.patch.object(bridge, "tomllib", parser):
+                for content, expected in cases:
+                    with self.subTest(parser=parser, content=content):
+                        config.write_text(content)
+                        self.assertEqual(bridge._default_codex_model(str(self.codex)), expected)
+                config.unlink()
+                self.assertIsNone(bridge._default_codex_model(str(self.codex)))
+                target = self.base / "outside.toml"
+                target.write_text('model = "outside"')
+                config.symlink_to(target)
+                self.assertIsNone(bridge._default_codex_model(str(self.codex)))
+                config.unlink()
+
+    def test_runtime_discovery_status_paths_and_block_reasons(self):
+        thread = self.create_for_archive()
+        original = Path(self.get_field("rollout_path"))
+        initial = self.slot.read_bytes()
+
+        def check(path=None, reason=None, *, home=None, all_projects=False):
+            args = ("--all",) if all_projects else ("--project", "target")
+            before = self.slot.read_bytes()
+            with (mock.patch.object(bridge, "_discover_codex_binary", side_effect=AssertionError("CLI probe")),
+                  mock.patch.object(bridge, "_namespace_lock", side_effect=AssertionError("exclusive lock"))):
+                result = self.invoke("status", *args, "--json", home=home)
+            self.assertEqual(result.rc, 0, result.error)
+            row = result.json["projects"][0] if all_projects else result.json
+            self.assertEqual(row["direct_archive_eligible"], None if all_projects else path is not None)
+            self.assertEqual(row["direct_archive_path"], path)
+            self.assertEqual(row["direct_archive_block_reason"], reason)
+            self.assertEqual(self.slot.read_bytes(), before)
+
+        check("app_server")
+        check(all_projects=True)
+        check(reason="non_local_codex_home", home=self.base / "alternate")
+        self.writer = "active"
+        check("self_archive")
+        with mock.patch.object(bridge, "_direct_archive_binding_row", side_effect=bridge.SQLiteSnapshotError("snapshot_busy")):
+            check(reason="snapshot_busy")
+        self.append_archive_events(original, self.archive_event("task_started", "open"))
+        check(reason="turn_in_progress")
+        self.append_archive_events(original, self.archive_event("task_complete", "open"))
+        self.add_spawned_thread(thread, project="protected")
+        check(reason="archive_descendant_bound")
+        _seed_queue_db(self.codex, [("fixture", thread, "{}", 1)])
+        check(reason="queue_busy")
+        _seed_queue_db(self.codex, [])
+        self.slot.write_text(json.dumps({**self.state(), "in_flight_rounds": {"round-001": {"round_id": "round-001"}}}))
+        check(reason="in_flight")
+        self.slot.write_bytes(initial)
+        claim = {"action": "archive", "project": "target", "launcher_project": "launcher", "launcher_round_id": "round-001",
+                 "launcher_thread_id": str(uuid.uuid4()), "codex_home": str(self.codex), "request_id": uuid.uuid4().hex,
+                 "requested_at_ms": 1, "target": {"thread_id": thread}}
+        self.slot.write_text(json.dumps({**self.state(), "desktop_relay": claim}))
+        check(reason="relay_pending")
+        self.slot.write_bytes(initial)
+        self.move_self_archived_rollout(original)
+        self.change("UPDATE threads SET archived=1, archived_at=1 WHERE id=?", (thread,))
+        check(reason="target_busy")
+        self.writer = "idle"
+        check("already_archived")
+        self.slot.write_text(json.dumps({**self.state(), **bridge._UNBOUND_FIELDS}))
+        check(reason="unbound")
+
+    def test_runtime_discovery_self_archive_retries_snapshot_busy(self):
+        relocated = None
+        for phase, code, persistent, expected in (
+            ("wait", "snapshot_busy", False, None),
+            ("final", "snapshot_busy", False, None),
+            ("wait", "snapshot_busy", True, "timeout"),
+            ("final", "snapshot_busy", True, "timeout"),
+            ("wait", "corrupt", True, "corrupt"),
+            ("final", "corrupt", True, "corrupt"),
+        ):
+            with self.subTest(phase=phase, code=code, persistent=persistent):
+                # Restore the binding after each case so the same fixture can be reused.
+                if not self.slot.exists():
+                    thread = self.create_for_archive()
+                    initial = self.slot.read_bytes()
+                    original = Path(self.get_field("rollout_path"))
+                else:
+                    self.slot.write_bytes(initial)
+                    relocated.rename(original)
+                    self.change("UPDATE threads SET archived=0, archived_at=NULL WHERE id=?", (thread,))
+                self.writer = "active"
+                stage = None
+                faults = 0
+                row = bridge._relay_thread_row
+                confirm = bridge._confirm_self_archive
+
+                def wait(*, timeout):
+                    nonlocal stage, relocated
+                    relocated = self.move_self_archived_rollout(original)
+                    self.change("UPDATE threads SET archived=1, archived_at=1 WHERE id=?", (thread,))
+                    self.writer = "idle"
+                    stage = "wait"
+                    return 0
+
+                def read(*args, **kwargs):
+                    nonlocal faults
+                    if stage == phase and (persistent or not faults):
+                        faults += 1
+                        raise bridge.SQLiteSnapshotError(code)
+                    return row(*args, **kwargs)
+
+                def confirmed(*args, **kwargs):
+                    nonlocal stage
+                    confirm(*args, **kwargs)
+                    stage = "final"
+
+                with (self.queue_process(wait=wait) as (_, calls),
+                      mock.patch.object(bridge, "_relay_thread_row", side_effect=read),
+                      mock.patch.object(bridge, "_confirm_self_archive", side_effect=confirmed)):
+                    command = self.archive("--timeout", "0.45")
+                self.assertEqual(len(calls), 1)
+                if expected is None:
+                    result = self.receipt(command, 0, "archived")
+                    self.assertFalse(result["bound"])
+                    self.assertFalse(self.state()["bound"])
+                else:
+                    result = self.receipt(command, 6, "recovery_required", expected)
+                    self.assertTrue(result["bound"])
+                    self.assertEqual(self.slot.read_bytes(), initial)
+                self.assertEqual(self.get_field("archived"), 1)
+                if expected == "timeout":
+                    self.assertGreater(faults, 1)
+                else:
+                    self.assertEqual(faults, 1)
+
     def test_doctor_reports_direct_readiness_without_changing_legacy_checks(self):
         self.options["help"] = "--stdio-proxy"
         legacy = self.invoke("doctor", "--json")

@@ -2347,7 +2347,7 @@ class TestConcurrentRoundRecovery(unittest.TestCase):
                 self.assertEqual(self.watch("--reverify-report"), 0 if visible else 7)
                 self.assertIs(self.read_receipt("result.json")["report_digest"]["non_empty"], visible)
 
-    def test_status_repairs_a_reverification_interrupted_after_its_result_write(self) -> None:
+    def test_status_previews_a_reverification_interrupted_after_its_result_write(self) -> None:
         token = self.dispatch(mode="review")
         self.append_events(self.message(token, "ours"), self.event("task_complete", "ours"))
         self.assertEqual(self.watch(), 7)
@@ -2362,10 +2362,14 @@ class TestConcurrentRoundRecovery(unittest.TestCase):
         with mock.patch.object(bridge, "_write_state_unlocked", side_effect=interrupt_state):
             self.assertEqual(self.watch("--reverify-report"), 1)
         self.assertEqual(self.read_receipt("result.json")["delivery_status"], "verified")
-        self.assertEqual(self.cli("status"), 0)
-        state = bridge.load_state(self.handoff, "project", reconcile=False)
-        self.assertEqual(state["last_round"]["delivery_status"], "verified")
-        self.assertIs(state["last_round"]["report_updated"], True)
+        files = {path: path.read_bytes() for path in self.rdir.parent.parent.rglob("*.json")}
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(self.cli("status"), 0)
+        last = json.loads(output.getvalue())["last_round"]
+        self.assertEqual(last["delivery_status"], "verified")
+        self.assertIs(last["report_updated"], True)
+        self.assertEqual({path: path.read_bytes() for path in files}, files)
 
     def test_reverification_cannot_restore_a_superseded_report_snapshot(self) -> None:
         token = self.dispatch(mode="review")

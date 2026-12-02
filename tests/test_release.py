@@ -126,7 +126,7 @@ class ReleaseLayoutTests(unittest.TestCase):
             manifest["description"],
             "Orchestrate and review tasks in live Codex Desktop chats from Antigravity via codex queue and macOS kqueue.",
         )
-        self.assertEqual(manifest["version"], "2.2.1")
+        self.assertEqual(manifest["version"], "2.2.2")
         self.assertEqual(manifest["author"], {"name": "91wan", "url": "https://github.com/91wan"})
         self.assertEqual(manifest["homepage"], PROJECT_URL)
         self.assertEqual(manifest["repository"], PROJECT_URL)
@@ -262,6 +262,7 @@ class ReleaseLayoutTests(unittest.TestCase):
         manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(json.loads(config["project"]["name"]), BRAND)
         self.assertEqual(json.loads(config["project"]["version"]), manifest["version"])
+        self.assertEqual(bridge.BRIDGE_VERSION, manifest["version"])
         self.assertEqual(json.loads(config["project"]["requires-python"]), ">=3.10")
         self.assertEqual(json.loads(config["project"]["dependencies"]), [])
         self.assertEqual(json.loads(config["project.scripts"][BRAND]), PACKAGE + ".bridge:main")
@@ -684,7 +685,9 @@ class DoctorTests(unittest.TestCase):
             code = bridge.main([*args, "doctor", "--json"])
         self.assertEqual(err.getvalue(), "")
         result = json.loads(out.getvalue())
-        self.assertEqual(set(result), {"checks", "ready_for", "exit_code"})
+        self.assertEqual(set(result), {"checks", "ready_for", "exit_code", "plugin_version", "default_model"})
+        self.assertEqual(result["plugin_version"], bridge.BRIDGE_VERSION)
+        self.assertIsInstance(result["ready_for"]["direct_self_archive"], bool)
         self.assertEqual(result["exit_code"], code)
         self.assertIn(code, (0, 1))
         for check in result["checks"]:
