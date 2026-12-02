@@ -73,7 +73,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Iterator, Optional, Protocol
+from typing import Any, BinaryIO, Callable, Iterator, Literal, Optional, Protocol
 from urllib.parse import quote, urlencode
 
 # Default paths
@@ -88,7 +88,7 @@ DESKTOP_CLI_LOCATIONS = (
     Path("Contents/Resources/codex"),
 )
 DESKTOP_ORIGINATORS = frozenset({"Codex Desktop", "codex-desktop-bridge"})
-DIRECT_CLIENT_VERSION = "2.1.0"
+DIRECT_CLIENT_VERSION = "2.2.0"
 APP_SERVER_LINE_LIMIT = 1024 * 1024
 APP_SERVER_OUTPUT_LIMIT = 4 * APP_SERVER_LINE_LIMIT
 TEMPLATES_DIR = PACKAGE_DIR / "templates"
@@ -4098,6 +4098,16 @@ def cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
+@contextlib.contextmanager
+def _binding_command_lock(root: Path, project: str, *, create: bool = False, shared: bool = False) -> Iterator[None]:
+    with contextlib.ExitStack() as locks:
+        try:
+            locks.enter_context(state_lock(root, project, create=create, nonblocking=True, shared=shared))
+        except BlockingIOError as exc:
+            raise DesktopTaskError("binding_busy", "binding_busy: retry after the bridge binding lock is released.") from exc
+        yield
+
+
 def cmd_bind(args: argparse.Namespace) -> int:
     codex_home = _resolve_effective_codex_home(args.codex_home)
     bridges_dir = args.bridges_dir
@@ -4108,21 +4118,28 @@ def cmd_bind(args: argparse.Namespace) -> int:
         _load_profile(bridges_dir, args.default_profile)
     cwd_hint = args.cwd or repo_path
 
-    info = resolve_thread_info(codex_home, thread_ref=args.thread, cwd_filter=cwd_hint)
-    if not info.get("rollout_path") or not os.path.exists(info["rollout_path"]):
-        raise FileNotFoundError(f"Rollout file not found for thread {info['id']}")
+    with contextlib.ExitStack() as locks:
+        existing_lock = _check_path_type(pdir / ".state.lock", directory=False)
+        if existing_lock:
+            # A self-archive may already have moved the rollout while holding this lock.
+            locks.enter_context(_binding_command_lock(bridges_dir, args.project))
+        info = resolve_thread_info(codex_home, thread_ref=args.thread, cwd_filter=cwd_hint)
+        if not info.get("rollout_path") or not os.path.exists(info["rollout_path"]):
+            raise FileNotFoundError(f"Rollout file not found for thread {info['id']}")
 
-    resolved_repo = repo_path or normalize_path_str(info.get("cwd"))
-    _assert_external_root(pdir, repo=resolved_repo, codex_home=str(codex_home))
-    with _namespace_lock(bridges_dir), state_lock(bridges_dir, args.project, create=True):
-        _assert_no_relay_activity(bridges_dir, args.project)
-        sfile = pdir / "state.json"
-        existing: dict[str, Any] = {}
-        if _check_path_type(sfile, directory=False):
-            existing = _read_state_unlocked(bridges_dir, args.project)
-            reconcile_project_state_unlocked(bridges_dir, args.project, existing)
-        saved, state = _save_binding(bridges_dir, args.project, codex_home, resolved_repo, info, existing,
-                                     args.max_auto_loops, default_profile=args.default_profile)
+        resolved_repo = repo_path or normalize_path_str(info.get("cwd"))
+        _assert_external_root(pdir, repo=resolved_repo, codex_home=str(codex_home))
+        with _namespace_lock(bridges_dir):
+            if not existing_lock:
+                locks.enter_context(_binding_command_lock(bridges_dir, args.project, create=True))
+            _assert_no_relay_activity(bridges_dir, args.project)
+            sfile = pdir / "state.json"
+            existing: dict[str, Any] = {}
+            if _check_path_type(sfile, directory=False):
+                existing = _read_state_unlocked(bridges_dir, args.project)
+                reconcile_project_state_unlocked(bridges_dir, args.project, existing)
+            saved, state = _save_binding(bridges_dir, args.project, codex_home, resolved_repo, info, existing,
+                                         args.max_auto_loops, default_profile=args.default_profile)
     print(json.dumps({"bound": True, "state_file": str(saved), "state": state}, ensure_ascii=False, indent=2))
     return 0
 
@@ -4387,6 +4404,54 @@ def _relay_time(value: Any, requested_at: int) -> bool:
     return type(value) in (float, int) and requested_at <= value * 1000 <= 10**15
 
 
+_DESKTOP_ENVIRONMENT_KIND = "environments.environment_context"
+
+
+def _desktop_user_text_items(content: Any) -> bool:
+    return isinstance(content, list) and bool(content) and all(
+        isinstance(item, dict) and item.get("type") == "input_text" and isinstance(item.get("text"), str)
+        for item in content
+    )
+
+
+def _desktop_user_provenance(metadata: Any, count: int) -> Optional[list[Any]]:
+    if not isinstance(metadata, dict) or "content_item_metadata" not in metadata:
+        return None
+    entries = metadata["content_item_metadata"]
+    if not isinstance(entries, list) or len(entries) != count or any(
+        not isinstance(entry, dict) or not isinstance(entry.get("provenance"), dict)
+        for entry in entries
+    ):
+        raise ValueError("Invalid Desktop user item provenance.")
+    return [entry["provenance"].get("type") for entry in entries]
+
+
+def _desktop_startup_user_items(
+    content: list[dict[str, Any]], kinds: Any, provenance: Optional[list[Any]], cwd: str, marker: str,
+) -> bool:
+    if not isinstance(kinds, list) or len(kinds) != len(content):
+        return False
+    for index, (item, kind) in enumerate(zip(content, kinds)):
+        owner = provenance[index] if provenance is not None else None
+        if item.get("kind") not in (None, kind):
+            return False
+        if kind == _DESKTOP_ENVIRONMENT_KIND:
+            if (provenance is not None and owner != "harness") or not _environment_preamble(item["text"], cwd):
+                return False
+        elif kind == "agents_md.instructions":
+            if owner != "agents_md" or "[CODEX-BRIDGE-NEW:" in item["text"] or marker in item["text"]:
+                return False
+        else:
+            return False
+    return True
+
+
+def _desktop_real_user_items(content: list[dict[str, Any]], kinds: Any, provenance: Optional[list[Any]]) -> bool:
+    return ((kinds in (None, []) or kinds == ["user.text"] * len(content))
+            and all(item.get("kind") is None for item in content)
+            and (provenance is None or provenance == ["user"] * len(content)))
+
+
 def _rollout_first_nonce(
     stream: BinaryIO, thread_id: str, marker: str, cwd: str, *, relay: Optional[dict[str, Any]] = None,
 ) -> str:
@@ -4470,51 +4535,20 @@ def _rollout_first_nonce(
                 return "rejected"
             if payload["role"] == "user":
                 content = payload.get("content")
-                if not isinstance(content, list) or not content or any(
-                    not isinstance(item, dict) or item.get("type") != "input_text" or not isinstance(item.get("text"), str)
-                    for item in content
-                ):
+                if not _desktop_user_text_items(content):
                     return "rejected"
-                provenance_types = None
-                if isinstance(metadata, dict) and "content_item_metadata" in metadata:
-                    item_metadata = metadata["content_item_metadata"]
-                    if not isinstance(item_metadata, list) or len(item_metadata) != len(content) or any(
-                        not isinstance(entry, dict) or not isinstance(entry.get("provenance"), dict)
-                        for entry in item_metadata
-                    ):
-                        return "rejected"
-                    provenance_types = [entry["provenance"].get("type") for entry in item_metadata]
-
-                environment_kind = "environments.environment_context"
-                agents_kind = "agents_md.instructions"
-                legacy_kinds = content_kinds in (None, [])
+                try:
+                    provenance_types = _desktop_user_provenance(metadata, len(content))
+                except ValueError:
+                    return "rejected"
                 startup_kinds = content_kinds
-                if legacy_kinds:
+                if content_kinds in (None, []):
                     # Legacy messages can only imply a singleton XML environment.
-                    startup_kinds = [environment_kind] if len(content) == 1 else []
-                if (isinstance(startup_kinds, list) and len(startup_kinds) == len(content)
-                        and all(item_kind in (environment_kind, agents_kind) for item_kind in startup_kinds)):
-                    for index, (item, item_kind) in enumerate(zip(content, startup_kinds)):
-                        provenance = provenance_types[index] if provenance_types is not None else None
-                        if item.get("kind") not in (None, item_kind):
-                            break
-                        if item_kind == environment_kind:
-                            if ((provenance_types is not None and provenance != "harness")
-                                    or not _environment_preamble(item["text"], cwd)):
-                                break
-                        elif (provenance != "agents_md" or "[CODEX-BRIDGE-NEW:" in item["text"]
-                                or marker in item["text"]):
-                            break
-                    else:
-                        continue
+                    startup_kinds = [_DESKTOP_ENVIRONMENT_KIND] if len(content) == 1 else []
+                if _desktop_startup_user_items(content, startup_kinds, provenance_types, cwd, marker):
+                    continue
 
-                if relay is not None:
-                    return "rejected"
-                if (not legacy_kinds and content_kinds != ["user.text"] * len(content)) or any(
-                    item.get("kind") is not None for item in content
-                ):
-                    return "rejected"
-                if provenance_types is not None and provenance_types != ["user"] * len(content):
+                if relay is not None or not _desktop_real_user_items(content, content_kinds, provenance_types):
                     return "rejected"
                 return "proven" if _first_line(content[0]["text"]) == marker else "rejected"
         elif kind not in ("turn_context", "world_state"):
@@ -5200,7 +5234,9 @@ def _pending_relay(root: Path, project: str) -> Optional[dict[str, Any]]:
     return None
 
 
-def _relay_thread_row(home: Path, state: dict[str, Any], *, exact: bool = False) -> tuple[int, str]:
+def _relay_thread_row(
+    home: Path, state: dict[str, Any], *, exact: bool = False, require_archive_timestamp: bool = False,
+) -> tuple[int, str]:
     thread = state.get("thread_id")
     if not _is_uuid(thread) or _canonical_desktop_path(state.get("codex_home")) != str(home):
         raise DesktopTaskError("binding_mismatch", "Relay requires an exact local Desktop UUID binding.")
@@ -5211,15 +5247,20 @@ def _relay_thread_row(home: Path, state: dict[str, Any], *, exact: bool = False)
             raise DesktopTaskError("schema_unavailable", "The state schema cannot verify the bound Desktop chat.")
         if exact and connection.execute("SELECT COUNT(*) FROM threads WHERE id COLLATE BINARY = ?", (thread,)).fetchone()[0] != 1:
             raise DesktopTaskError("binding_mismatch", "The bound UUID does not identify one local Desktop chat.")
+        if require_archive_timestamp and "archived_at" not in columns:
+            raise DesktopTaskError("schema_unavailable", "The state schema cannot verify a self-archive timestamp.")
+        timestamp = "archived_at" if require_archive_timestamp else "NULL"
         rows = connection.execute(
-            "SELECT archived, cwd, rollout_path FROM threads WHERE id COLLATE BINARY = ? "
+            f"SELECT archived, cwd, rollout_path, {timestamp} FROM threads WHERE id COLLATE BINARY = ? "
             "AND typeof(archived) = 'integer' AND archived IN (0, 1) AND source COLLATE BINARY = 'vscode' "
             "AND originator COLLATE BINARY IN (?, ?) AND attached_thread_parent_id IS NULL",
             (thread, *sorted(DESKTOP_ORIGINATORS)),
         ).fetchall()
     if len(rows) != 1 or not _absolute_text_path(rows[0][1]) or not _absolute_text_path(rows[0][2]):
         raise DesktopTaskError("binding_mismatch", "The bound UUID does not identify one local Desktop chat.")
-    archived, cwd, rollout = rows[0]
+    archived, cwd, rollout, archived_at = rows[0]
+    if require_archive_timestamp and archived == 1 and archived_at is None:
+        raise DesktopTaskError("archive_unconfirmed", "Desktop has not recorded an archive timestamp.")
     if _canonical_desktop_path(cwd) != _canonical_desktop_path(state.get("repo_path")):
         raise DesktopTaskError("binding_mismatch", "The bound Desktop chat moved to another workspace.")
     if archived == 0 and _canonical_desktop_path(rollout) != _canonical_desktop_path(state.get("rollout_path")):
@@ -6044,25 +6085,45 @@ def _direct_catalog(connection: sqlite3.Connection, target: DesktopTarget) -> tu
     return columns, _recheck_desktop_target(connection, target)
 
 
+@contextlib.contextmanager
+def _open_direct_rollout(home: Path, path: Path) -> Iterator[BinaryIO]:
+    with _desktop_parent_fd(home, path) as parent:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("Expected a regular rollout with one name.")
+            yield stream
+
+
+def _direct_rollout_identity(home: Path, path: Path) -> tuple[int, int, int, int, int]:
+    with _desktop_parent_fd(home, path) as parent:
+        return _file_identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False))
+
+
+def _direct_rollout_record(line: bytes) -> tuple[str, dict[str, Any]]:
+    if len(line) > APP_SERVER_LINE_LIMIT or not line.endswith(b"\n"):
+        raise ValueError("Expected a bounded, newline-terminated rollout record.")
+    item = _strict_json(line.decode("utf-8"))
+    if not isinstance(item, dict) or not isinstance(item.get("type"), str) or not isinstance(item.get("payload"), dict):
+        raise ValueError("Expected a typed rollout record.")
+    return item["type"], item["payload"]
+
+
+def _direct_session_meta(stream: BinaryIO, thread: str) -> None:
+    kind, payload = _direct_rollout_record(stream.readline(APP_SERVER_LINE_LIMIT + 1))
+    if kind != "session_meta" or payload.get("id") != thread:
+        raise ValueError("The rollout does not start with the exact session UUID.")
+
+
 def _direct_session_file(home: Path, path: Path, thread: str) -> None:
     problem = DesktopTaskError("rollout_unverified", "The exact Desktop rollout could not be verified.")
     try:
-        with _desktop_parent_fd(home, path) as parent:
-            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-            with os.fdopen(fd, "rb") as stream:
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    raise problem
-                line = stream.readline(APP_SERVER_LINE_LIMIT + 1)
-                if len(line) > APP_SERVER_LINE_LIMIT or not line.endswith(b"\n"):
-                    raise problem
-                item = _strict_json(line.decode("utf-8"))
-                payload = item.get("payload") if isinstance(item, dict) and item.get("type") == "session_meta" else None
-                if not isinstance(payload, dict) or payload.get("id") != thread:
-                    raise problem
-                with _desktop_parent_fd(home, path) as current:
-                    if _file_identity(info) != _file_identity(os.stat(path.name, dir_fd=current, follow_symlinks=False)):
-                        raise problem
+        with _open_direct_rollout(home, path) as stream:
+            identity = _file_identity(os.fstat(stream.fileno()))
+            _direct_session_meta(stream, thread)
+            if identity != _direct_rollout_identity(home, path):
+                raise problem
     except (OSError, ValueError, RecursionError) as exc:
         raise problem from exc
 
@@ -6117,23 +6178,30 @@ def _direct_created_row(
             "title": title if isinstance(title, str) else None}
 
 
-def _direct_idle(home: Path, thread: str) -> None:
+def _direct_writer_state(home: Path, thread: str) -> str:
     locks = home / "thread-writer-locks"
     try:
         if _check_path_type(locks, directory=True):
             _check_path_type(locks / f"{thread}.lock", directory=False)
-        writer = writer_lock_state(home, thread)
+        return writer_lock_state(home, thread)
     except (OSError, ValueError):
-        writer = "probe_failed"
-    if writer != "idle":
+        return "probe_failed"
+
+
+def _direct_idle(home: Path, thread: str) -> None:
+    if _direct_writer_state(home, thread) != "idle":
         raise DesktopTaskError("target_busy", "Switch away from this chat in Desktop and wait for its writer to become idle.")
 
 
-def _direct_archived_rollout(home: Path, original: Path, value: str, thread: str) -> None:
+def _direct_archived_rollout(
+    home: Path, original: Path, value: str, thread: str, *, require_relocated: bool = False,
+) -> None:
     if _rollout_in_sessions(home, value) == original:
         folder = home / "archived_sessions"
         # A catalog can retain its original recording path after the rollout is moved.
-        paths = {original, folder / original.name, folder / original.relative_to(home / "sessions")}
+        paths = {folder / original.name, folder / original.relative_to(home / "sessions")}
+        if not require_relocated:
+            paths.add(original)
         candidates = [path for path in paths if os.path.lexists(path)]
     else:
         path = _rollout_in_sessions(home, value, archived=True)
@@ -6143,27 +6211,24 @@ def _direct_archived_rollout(home: Path, original: Path, value: str, thread: str
     _direct_session_file(home, candidates[0], thread)
 
 
-def _direct_archive_row(
-    root: Path, home: Path, state: dict[str, Any], *, require_queue_db: bool = True, check_subtree: bool = False,
-) -> int:
+def _direct_archive_binding_row(
+    root: Path, home: Path, state: dict[str, Any], *, self_archive: bool = False,
+) -> tuple[int, str]:
     thread = state.get("thread_id")
-    archived, value = _relay_thread_row(home, state, exact=True)
+    row = _relay_thread_row(home, state, exact=True, require_archive_timestamp=self_archive)
     _assert_unique_thread_binding(root, state["project"], str(home), thread)
     workspace = _canonical_desktop_path(state.get("repo_path"))
     if workspace is None or _within_existing_path(Path(workspace), root):
         raise DesktopTaskError("binding_mismatch", "The binding does not identify an exact workspace outside the bridge runtime.")
-    original = _rollout_in_sessions(home, state.get("rollout_path"))
-    already_relocated = _rollout_in_sessions(home, state.get("rollout_path"), archived=True)
-    if archived == 1 and already_relocated is not None and _rollout_in_sessions(home, value, archived=True) == already_relocated:
-        _direct_session_file(home, already_relocated, thread)
-    elif original is None:
-        raise DesktopTaskError("rollout_unverified", "The binding has no safe Desktop sessions rollout.")
-    elif archived == 1:
-        _direct_archived_rollout(home, original, value, thread)
-    elif _rollout_in_sessions(home, value) == original:
-        _direct_session_file(home, original, thread)
-    else:
-        raise DesktopTaskError("rollout_unverified", "The catalog rollout differs from the bound Desktop rollout.")
+    return row
+
+
+def _direct_archive_row(
+    root: Path, home: Path, state: dict[str, Any], *, require_queue_db: bool = True, check_subtree: bool = False,
+) -> int:
+    thread = state["thread_id"]
+    archived, value = _direct_archive_binding_row(root, home, state)
+    _direct_archive_rollout(home, state, archived, value)
     if check_subtree and archived == 0:
         _assert_direct_archive_subtree(root, state["project"], home, thread)
     if require_queue_db:
@@ -6176,25 +6241,43 @@ def _direct_archive_row(
     return archived
 
 
-def _assert_direct_archive_subtree(root: Path, project: str, home: Path, thread: str) -> None:
+def _direct_archive_rollout(home: Path, state: dict[str, Any], archived: int, value: str) -> None:
+    thread = state["thread_id"]
+    original = _rollout_in_sessions(home, state.get("rollout_path"))
+    already_relocated = _rollout_in_sessions(home, state.get("rollout_path"), archived=True)
+    if archived == 1 and already_relocated is not None and _rollout_in_sessions(home, value, archived=True) == already_relocated:
+        _direct_session_file(home, already_relocated, thread)
+    elif original is None:
+        raise DesktopTaskError("rollout_unverified", "The binding has no safe Desktop sessions rollout.")
+    elif archived == 1:
+        _direct_archived_rollout(home, original, value, thread)
+    elif _rollout_in_sessions(home, value) == original:
+        _direct_session_file(home, original, thread)
+    else:
+        raise DesktopTaskError("rollout_unverified", "The catalog rollout differs from the bound Desktop rollout.")
+
+
+def _assert_direct_archive_subtree(
+    root: Path, project: str, home: Path, thread: str, *, require_lineage: bool = False,
+) -> None:
     protected = {}
     for state in _namespace_states(root):
         if state["project"] != project:
             identity = _binding_identity(state.get("codex_home"), state.get("thread_id"))
             if identity is not None and identity[0] == str(home):
                 protected[identity[1]] = state["project"]
-    if not protected:
+    if not protected and not require_lineage:
         return
-    problem = DesktopTaskError("archive_scope_unverified", "The app server's native archive subtree could not be verified.")
+    problem = DesktopTaskError("archive_scope_unverified", "Desktop's native archive subtree could not be verified.")
     try:
         with open_ro_sqlite_snapshot(home / "state_5.sqlite") as connection:
             if not {"parent_thread_id", "child_thread_id", "status"} <= _table_columns(connection, "thread_spawn_edges"):
                 raise problem
             rows = connection.execute(
                 "WITH RECURSIVE descendants(id) AS ("
-                "SELECT child_thread_id FROM thread_spawn_edges WHERE parent_thread_id = ? "
+                "SELECT child_thread_id FROM thread_spawn_edges WHERE parent_thread_id COLLATE NOCASE = ? "
                 "UNION SELECT edge.child_thread_id FROM thread_spawn_edges AS edge "
-                "JOIN descendants ON edge.parent_thread_id = descendants.id) SELECT id FROM descendants",
+                "JOIN descendants ON edge.parent_thread_id COLLATE NOCASE = descendants.id) SELECT id FROM descendants",
                 (thread.lower(),),
             ).fetchall()
     except (SQLiteSnapshotError, sqlite3.Error) as exc:
@@ -6379,39 +6462,399 @@ def _create_direct_chat(
         receipt["effective_title"] = info["name"]
 
 
-def _archive_direct_chat(root: Path, project: str, home: Path, deadline: float, receipt: dict[str, Any]) -> None:
-    state = _relay_target_state(root, project)
-    if not state["bound"]:
-        raise DesktopTaskError("unbound", "This bridge project has no Desktop chat binding.")
-    target = DesktopTarget(_canonical_desktop_path(state.get("repo_path")) or "")
-    state = _binding_slot(root, project, home, target, state.get("thread_id"))
-    expected_state = _direct_state_db_identity(home)
-    archived = _direct_archive_row(root, home, state)
-    _assert_direct_state_db(home, expected_state)
-    thread = state["thread_id"]
+_SELF_ARCHIVE_EVENT_ALIASES = {"turn_started": "task_started", "turn_complete": "task_complete"}
 
-    def recheck_archive(*, check_subtree: bool = False) -> int:
-        if _binding_slot(root, project, home, target, thread) != state:
-            raise DesktopTaskError("binding_mismatch", "The bound Desktop chat changed during direct archive.")
-        return _direct_archive_row(root, home, state, check_subtree=check_subtree)
 
-    receipt.update(bound=True, thread_id=thread, thread_url=f"codex://threads/{thread}",
-                   state_file=str(project_dir(root, project) / "state.json"))
-    if not archived:
-        binary = _select_direct_binary(home, deadline, receipt)
-        with _direct_app_server(binary, home, deadline, receipt) as server:
-            if recheck_archive(check_subtree=True) == 0:
-                _prove_app_server_state_db(server.child, home, expected_state, deadline, receipt)
-                server.request("thread/archive", {"threadId": thread},
-                               on_send=lambda: receipt.update(status="recovery_required"))
-        archived = recheck_archive()
+def _close_self_archive_turn(open_turns: set[Optional[str]], event: str, turn: Any) -> Optional[str]:
+    if turn is None:
+        if len(open_turns) != 1:
+            raise ValueError("The Desktop terminal has no unique open turn.")
+        if event == "turn_aborted":
+            turn = next(iter(open_turns))
+    elif not isinstance(turn, str) or not turn:
+        raise ValueError("Cannot identify the terminal Desktop turn.")
+    if turn not in open_turns:
+        raise ValueError("The Desktop terminal has no matching open turn.")
+    open_turns.remove(turn)
+    return turn
+
+
+def _self_archive_rollout_snapshot(home: Path, path: Path, thread: str, deadline: float) -> tuple[int, int, int, int, int]:
+    problem = DesktopTaskError("rollout_unverified", "The exact Desktop rollout could not prove a settled turn history.")
+    open_turns: set[Optional[str]] = set()
+    try:
+        with _open_direct_rollout(home, path) as stream:
+            identity = _file_identity(os.fstat(stream.fileno()))
+            _direct_session_meta(stream, thread)
+            while stream.tell() < identity[2]:
+                _direct_remaining(deadline)
+                kind, payload = _direct_rollout_record(stream.readline(APP_SERVER_LINE_LIMIT + 1))
+                if kind != "event_msg":
+                    continue
+                event = payload.get("type")
+                if not isinstance(event, str):
+                    raise problem
+                event = _SELF_ARCHIVE_EVENT_ALIASES.get(event, event)
+                if event not in ("task_started", "task_complete", "turn_aborted"):
+                    continue
+                turn = payload.get("turn_id")
+                if event == "task_started":
+                    if (turn is not None and (not isinstance(turn, str) or not turn)) or turn in open_turns:
+                        raise problem
+                    open_turns.add(turn)
+                else:
+                    _close_self_archive_turn(open_turns, event, turn)
+            if (stream.tell() != identity[2] or identity != _file_identity(os.fstat(stream.fileno()))
+                    or identity != _direct_rollout_identity(home, path)):
+                raise problem
+    except (OSError, ValueError, RecursionError) as exc:
+        raise problem from exc
+    if open_turns:
+        raise DesktopTaskError("turn_in_progress", "The Desktop rollout has an open turn.")
+    return identity
+
+
+def _assert_self_archive_snapshot(home: Path, rollout: Path, identity: tuple[int, int, int, int, int]) -> None:
+    try:
+        if _direct_rollout_identity(home, rollout) == identity:
+            return
+    except (OSError, ValueError):
+        pass
+    raise DesktopTaskError("rollout_unverified", "The Desktop rollout changed before self-archive.")
+
+
+def _self_archive_marker(request_id: str) -> str:
+    return f"[CODEX-BRIDGE-ARCHIVE:{request_id}] Archive this Codex Desktop chat."
+
+
+def _self_archive_prompt(thread: str, request_id: str) -> str:
+    program = _desktop_relay_program({"action": "archive", "request_id": request_id, "target": {"thread_id": thread}})
+    return (
+        _self_archive_marker(request_id) + "\n"
+        "Run only the exact program below in a single `functions.exec` call. Do not inspect files, edit code, "
+        "run shell commands, run preflight exec probes, call other tools, or repeat the call. "
+        "If the call returns, end the turn after the structured result.\n\n"
+        "```javascript\n" + program + "```\n"
+    )
+
+
+@dataclass(frozen=True)
+class _SelfArchiveSnapshot:
+    identity: tuple[int, int, int, int, int]
+    digest: bytes
+    completion: Optional[tuple[str, int]]
+
+
+@dataclass
+class _SelfArchiveTail:
+    identity: tuple[int, int, int, int, int]
+    marker: str
+    offset: int
+    cwd: str
+    snapshot: Optional[_SelfArchiveSnapshot] = None
+    usable: bool = True
+
+    def completed(self, home: Path, path: Path, deadline: float) -> Optional[tuple[str, int]]:
+        if not self.usable:
+            return None
+        try:
+            with _open_direct_rollout(home, path) as stream:
+                fd = stream.fileno()
+                observed = _file_identity(os.fstat(fd))
+                previous_end = self.snapshot.identity[2] if self.snapshot is not None else self.offset
+                if observed[:2] != self.identity[:2] or observed[2] < previous_end:
+                    raise ValueError("The rollout changed identity or was truncated.")
+                snapshot = self.snapshot
+                if snapshot is None or snapshot.identity != observed:
+                    snapshot = self._read_snapshot(stream, observed, previous_end, deadline)
+                if (snapshot is not None and observed == _file_identity(os.fstat(fd))
+                        and observed == _direct_rollout_identity(home, path)):
+                    self.snapshot = snapshot
+                    return snapshot.completion
+        except FileNotFoundError:
+            pass  # Desktop may be moving the rollout.
+        except (OSError, ValueError, RecursionError):
+            self.usable = False  # Only the authoritative storage readback can decide now.
+        return None
+
+    def _read_snapshot(
+        self, stream: BinaryIO, identity: tuple[int, int, int, int, int], previous_end: int, deadline: float,
+    ) -> Optional[_SelfArchiveSnapshot]:
+        evidence = _SelfArchiveEvidence(self.marker, self.cwd)
+        digest = hashlib.sha256()
+        stream.seek(self.offset)
+        offset = self.offset
+        while offset < identity[2]:
+            _direct_remaining(deadline)
+            line = stream.readline(min(APP_SERVER_LINE_LIMIT + 1, identity[2] - offset))
+            if len(line) <= APP_SERVER_LINE_LIMIT and not line.endswith(b"\n"):
+                return None  # A writer can still finish this record.
+            end = offset + len(line)
+            kind, payload = _direct_rollout_record(line)
+            digest.update(line)
+            if self.snapshot is not None and offset < previous_end <= end:
+                if end != previous_end or digest.digest() != self.snapshot.digest:
+                    raise ValueError("The previously observed rollout prefix changed.")
+            evidence.observe(kind, payload, end)
+            offset = end
+        completion = evidence.completion
+        if (evidence.open_turns or not evidence.request_closed
+                or (completion is not None and evidence.queue_eligibility.get(completion[0]) is False)):
+            completion = None
+        return _SelfArchiveSnapshot(identity, digest.digest(), completion)
+
+
+@dataclass
+class _SelfArchiveEvidence:
+    marker: str
+    cwd: str
+    open_turns: set[Optional[str]] = field(default_factory=set)
+    queue_eligibility: dict[str, bool] = field(default_factory=dict)
+    request_turn: Optional[str] = None
+    request_marker: Optional[Literal["keyed", "inferred"]] = None
+    request_closed: bool = False
+    completion: Optional[tuple[str, int]] = None
+
+    def _claim_request_turn(self, turn: str, marker: Optional[Literal["keyed", "inferred"]]) -> None:
+        if self.request_closed or (self.request_turn is not None and self.request_turn != turn):
+            raise ValueError("The self-archive request has a conflicting or closed turn claim.")
+        self.request_turn = turn
+        if self.request_marker != "keyed":
+            self.request_marker = marker
+
+    def _observe_user(self, message: Any, turn: Any) -> None:
+        keyed = isinstance(turn, str) and bool(turn)
+        if _first_line(message) == self.marker:
+            if keyed:
+                self._claim_request_turn(turn, "keyed")
+            elif turn is not None:
+                raise ValueError("The self-archive request has an invalid turn ID.")
+            else:
+                if len(self.open_turns) != 1 or None in self.open_turns:
+                    raise ValueError("The unkeyed self-archive request has no unique keyed open turn.")
+                sole = next(iter(self.open_turns))
+                self._claim_request_turn(sole, "inferred" if self.queue_eligibility.get(sole) is True else None)
+        elif keyed:
+            self.queue_eligibility[turn] = False
+        else:
+            # A competing message may belong to the keyed owner before its start is recorded.
+            pending = None if self.request_closed else self.request_turn
+            for active in self.open_turns | {pending}:
+                if active is not None:
+                    self.queue_eligibility[active] = False
+
+    def _observe_response_user(self, payload: dict[str, Any]) -> None:
+        metadata = payload.get("internal_chat_message_metadata_passthrough")
+        turn = metadata.get("turn_id") if isinstance(metadata, dict) else None
+        kinds = metadata.get("content_item_kinds") if isinstance(metadata, dict) else None
+        content = payload.get("content")
+        message = None
+        if metadata is None or isinstance(metadata, dict):
+            if isinstance(content, str) and kinds in (None, []) and "content_item_metadata" not in (metadata or {}):
+                message = content
+            elif _desktop_user_text_items(content):
+                try:
+                    provenance = _desktop_user_provenance(metadata, len(content))
+                except ValueError:
+                    pass  # Malformed metadata remains competing input.
+                else:
+                    if (isinstance(turn, str) and turn in self.open_turns and provenance is not None
+                            and not any("[CODEX-BRIDGE-ARCHIVE:" in item["text"] for item in content)
+                            and _desktop_startup_user_items(content, kinds, provenance, self.cwd, self.marker)):
+                        return
+                    if _desktop_real_user_items(content, kinds, provenance):
+                        message = content[0]["text"]
+        keyed = isinstance(turn, str) and bool(turn)
+        if message is None and keyed and turn not in self.open_turns:
+            # An unattached malformed record can also belong to a currently open turn.
+            self._observe_user(None, None)
+        self._observe_user(message, turn)
+
+    def observe(self, kind: str, payload: dict[str, Any], offset: int) -> None:
+        event = payload.get("type")
+        turn = payload.get("turn_id")
+        if kind == "response_item" and event == "message" and payload.get("role") == "user":
+            self._observe_response_user(payload)
+        if kind != "event_msg":
+            return
+        if not isinstance(event, str):
+            raise ValueError("Expected a typed Desktop event.")
+        event = _SELF_ARCHIVE_EVENT_ALIASES.get(event, event)
+        if event == "user_message":
+            self._observe_user(payload.get("message"), turn)
+        elif event == "task_started":
+            if (turn is not None and (not isinstance(turn, str) or not turn)) or turn in self.open_turns:
+                raise ValueError("Cannot identify the open Desktop turns.")
+            if self.request_closed and self.request_turn == turn:
+                raise ValueError("The claimed self-archive turn was reopened.")
+            # Keep the ownership claim when a new start invalidates sole-turn proof.
+            if self.request_marker == "inferred":
+                self.request_marker = None
+            self.open_turns.add(turn)
+            if turn is not None and "turn_attribution" in payload:
+                attribution = payload["turn_attribution"]
+                is_queue = isinstance(attribution, dict) and attribution.get("turn_trigger") == "queue"
+                self.queue_eligibility.setdefault(turn, is_queue)
+        elif event in ("task_complete", "turn_aborted"):
+            turn = _close_self_archive_turn(self.open_turns, event, turn)
+            if turn is not None:
+                eligible = self.queue_eligibility.pop(turn, None)
+                if turn == self.request_turn:
+                    matched = eligible is not False and (
+                        self.request_marker == "keyed" or (eligible is True and self.request_marker == "inferred")
+                    )
+                    self.request_closed = True
+                    self.request_marker = None
+                    if matched and event == "task_complete":
+                        self.completion = (turn, offset)
+
+
+def _confirm_self_archive(home: Path, thread: str, original: Path, value: str) -> None:
+    _direct_idle(home, thread)
+    _direct_archived_rollout(home, original, value, thread, require_relocated=True)
+    problem = DesktopTaskError("rollout_unverified", "The self-archived rollout must leave the active sessions directory.")
+    try:
+        _direct_rollout_identity(home, original)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
+        raise problem from exc
+    else:
+        raise problem
+
+
+def _wait_self_archive(
+    child: subprocess.Popen, home: Path, state: dict[str, Any], expected_state: tuple[int, int],
+    original: Path, tail: _SelfArchiveTail, deadline: float,
+) -> None:
+    try:
+        result = child.wait(timeout=_direct_remaining(deadline))
+    except subprocess.TimeoutExpired as exc:
+        raise DesktopTaskError("timeout", "The self-archive queue command timed out.") from exc
+    if result != 0:
+        raise DesktopTaskError("queue_failed", f"The self-archive queue command exited with status {result}.")
+    settling: Optional[tuple[tuple[str, int], float]] = None
+    while True:
+        _direct_remaining(deadline)
         _assert_direct_state_db(home, expected_state)
-        if archived != 1:
-            raise DesktopTaskError("archive_unconfirmed", "Desktop did not confirm archived=1 for the exact bound UUID.")
-    receipt.update(status="recovery_required", desktop_archived=True)
-    state.update(_UNBOUND_FIELDS)
-    saved = _write_direct_state(root, project, state, deadline)
-    receipt.update(status="archived", bound=False, state_file=str(saved))
+        try:
+            archived, value = _relay_thread_row(home, state, exact=True, require_archive_timestamp=True)
+            if archived == 1:
+                _confirm_self_archive(home, state["thread_id"], original, value)
+                _assert_direct_state_db(home, expected_state)
+                return
+            completion = tail.completed(home, original, deadline)
+            now = time.monotonic()
+            if completion is None:
+                settling = None
+            elif settling is None or completion != settling[0]:
+                settling = (completion, now)
+            elif now - settling[1] >= 0.2:
+                _assert_direct_state_db(home, expected_state)
+                archived, _ = _relay_thread_row(home, state, exact=True, require_archive_timestamp=True)
+                if archived == 0 and tail.completed(home, original, deadline) == completion:
+                    break
+                settling = None
+        except DesktopTaskError as exc:
+            if exc.reason not in ("archive_unconfirmed", "rollout_unverified", "target_busy"):
+                raise
+            settling = None
+        time.sleep(min(0.05, _direct_remaining(deadline)))
+    raise DesktopTaskError("archive_unconfirmed", "The self-archive turn completed without archiving the bound chat.")
+
+
+def _archive_direct_chat(root: Path, project: str, home: Path, deadline: float, receipt: dict[str, Any]) -> None:
+    with contextlib.ExitStack() as project_lock:
+        with _namespace_lock(root, nonblocking=True):
+            project_lock.enter_context(_binding_command_lock(root, project))
+            _direct_remaining(deadline)
+            state = _relay_target_state(root, project)
+            if not state["bound"]:
+                raise DesktopTaskError("unbound", "This bridge project has no Desktop chat binding.")
+            thread = state["thread_id"]
+            target = DesktopTarget(_canonical_desktop_path(state.get("repo_path")) or "")
+            state = _binding_slot(root, project, home, target, thread)
+            expected_state = _direct_state_db_identity(home)
+            archived, value = _direct_archive_binding_row(root, home, state)
+            _direct_archive_rollout(home, state, archived, value)
+            _require_empty_relay_queue(home, thread)
+            _assert_direct_state_db(home, expected_state)
+            receipt.update(bound=True, thread_id=thread, thread_url=f"codex://threads/{thread}",
+                           state_file=str(project_dir(root, project) / "state.json"))
+
+            def recheck_binding() -> None:
+                if _binding_slot(root, project, home, target, thread) != state:
+                    raise DesktopTaskError("binding_mismatch", "The bound Desktop chat changed during direct archive.")
+
+            def unbind() -> None:
+                _assert_direct_state_db(home, expected_state)
+                receipt.update(status="recovery_required", desktop_archived=True)
+                saved = _write_direct_state(root, project, {**state, **_UNBOUND_FIELDS}, deadline)
+                receipt.update(status="archived", bound=False, state_file=str(saved))
+
+            if archived == 1:
+                receipt.update(archive_path="already_archived")
+                _direct_idle(home, thread)
+                unbind()
+                return
+
+            writer = _direct_writer_state(home, thread)
+            if writer == "active":
+                original = _rollout_in_sessions(home, value)
+                if original is None:
+                    raise DesktopTaskError("rollout_unverified", "The catalog rollout is outside the active Desktop sessions.")
+                identity = _self_archive_rollout_snapshot(home, original, thread, deadline)
+                try:
+                    queue_binary, _ = _discover_codex_binary()
+                except FileNotFoundError as exc:
+                    raise DesktopTaskError("queue_unavailable", str(exc)) from exc
+                request_id = secrets.token_hex(16)
+                prompt = _self_archive_prompt(thread, request_id)
+                queue_argv = [str(queue_binary), "queue", "--thread", thread, "--message", prompt]
+                queue_env = dict(os.environ, CODEX_HOME=str(home))
+                recheck_binding()
+                archived, current = _direct_archive_binding_row(root, home, state, self_archive=True)
+                if archived != 0 or _rollout_in_sessions(home, current) != original:
+                    raise DesktopTaskError("binding_mismatch", "The catalog row changed before self-archive.")
+                _require_empty_relay_queue(home, thread)
+                _assert_direct_archive_subtree(root, project, home, thread, require_lineage=True)
+                writer = _direct_writer_state(home, thread)
+                _assert_direct_state_db(home, expected_state)
+                _assert_self_archive_snapshot(home, original, identity)
+            if writer == "idle":
+                receipt.update(archive_path="app_server")
+                binary = _select_direct_binary(home, deadline, receipt)
+                with _direct_app_server(binary, home, deadline, receipt) as server:
+                    recheck_binding()
+                    if _direct_archive_row(root, home, state, check_subtree=True) == 0:
+                        _prove_app_server_state_db(server.child, home, expected_state, deadline, receipt)
+                        server.request("thread/archive", {"threadId": thread},
+                                       on_send=lambda: receipt.update(status="recovery_required"))
+                recheck_binding()
+                if _direct_archive_row(root, home, state) != 1:
+                    raise DesktopTaskError("archive_unconfirmed", "Desktop did not confirm archived=1 for the exact bound UUID.")
+                unbind()
+                return
+            if writer != "active":
+                raise DesktopTaskError("target_busy", "Switch away from this chat in Desktop and wait for its writer to become idle.")
+            _direct_remaining(deadline)
+            # An interruption inside Popen may occur after the CLI can enqueue the request.
+            receipt.update(status="recovery_required", archive_path="self_archive", request_id=request_id)
+            child = subprocess.Popen(queue_argv, env=queue_env, start_new_session=True, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            project_lock.callback(_force_reap_cli_process, child)
+
+        # The project remains locked, allowing other projects to use the namespace.
+        tail = _SelfArchiveTail(identity, _self_archive_marker(receipt["request_id"]), identity[2], target.root)
+        _wait_self_archive(child, home, state, expected_state, original, tail, deadline)
+        with _namespace_lock(root):
+            recheck_binding()
+            _assert_direct_state_db(home, expected_state)
+            archived, value = _direct_archive_binding_row(root, home, state, self_archive=True)
+            if archived != 1:
+                raise DesktopTaskError("archive_unconfirmed", "Desktop did not confirm archived=1 for the exact bound UUID.")
+            _confirm_self_archive(home, thread, original, value)
+            unbind()
 
 
 def _direct_recovery(root: Path, home: Path, receipt: dict[str, Any], action: str) -> dict[str, str]:
@@ -6425,6 +6868,11 @@ def _direct_recovery(root: Path, home: Path, receipt: dict[str, Any], action: st
         recovery["instruction"] = "Inspect the exact available evidence in Desktop. Do not rerun new-task --direct."
     elif receipt.get("bound") is False:
         recovery["instruction"] = "Check the visible unbound state before taking any further archive action."
+    elif receipt.get("archive_path") == "self_archive":
+        recovery["instruction"] = ("The queued request can still execute. Do not resend it, send other work to the target, "
+                                   "or bind any spawned descendant while the outcome is unknown. "
+                                   "Confirm the exact chat is archived and its writer is idle "
+                                   "before rerunning archive --direct to clear the binding.")
     else:
         recovery["instruction"] = ("Confirm that the exact chat appears in Desktop's archived chats, then rerun "
                                    "archive --direct to clear its binding. Do not retry while the archive outcome is unknown.")
@@ -6465,9 +6913,7 @@ def _cmd_desktop_direct(args: argparse.Namespace, action: str) -> int:
                     _activate_direct_chat(bundle, home, receipt["thread_id"], receipt["thread_url"], deadline)
                     receipt.update(status="bound", activation="active", desktop_lock_active=True)
             else:
-                with _namespace_lock(root, nonblocking=True), state_lock(root, args.project, nonblocking=True):
-                    _direct_remaining(deadline)
-                    _archive_direct_chat(root, args.project, home, deadline, receipt)
+                _archive_direct_chat(root, args.project, home, deadline, receipt)
         except BlockingIOError as exc:
             if receipt["status"] != "rejected":
                 raise
@@ -7620,9 +8066,7 @@ def _print_dispatch_preview(args: argparse.Namespace, plan: DispatchPlan) -> Non
 def cmd_dispatch(args: argparse.Namespace) -> int:
     bridges_dir = args.bridges_dir
     pdir = project_dir(bridges_dir, args.project)
-    lock = (state_lock(bridges_dir, args.project, shared=True, nonblocking=True) if args.dry_run
-            else state_lock(bridges_dir, args.project))
-    with lock:
+    with _binding_command_lock(bridges_dir, args.project, shared=args.dry_run):
         state = _read_state_unlocked(bridges_dir, args.project)
         _require_binding(state)
         _assert_no_relay_activity(bridges_dir, args.project)
@@ -8381,7 +8825,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_archive.add_argument("--project", required=True, metavar="BRIDGE_KEY")
     archive_mode = p_archive.add_mutually_exclusive_group(required=True)
     archive_mode.add_argument("--via", metavar="LAUNCHER_PROJECT", help="Use a distinct active launcher chat")
-    archive_mode.add_argument("--direct", action="store_true", help="Archive directly through the local Codex app server")
+    archive_mode.add_argument("--direct", action="store_true", help="Archive through the local app server or queue self-archive for a verified turn-idle chat")
     p_archive.add_argument("--resume-relay", action="store_true", help="Resume the previous archive without queuing another request")
     p_archive.add_argument("--timeout", metavar="SECONDS", help="Positive deadline (30 seconds direct, 180 seconds via relay)")
     p_archive.add_argument("--json", action="store_true")

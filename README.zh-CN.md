@@ -128,7 +128,7 @@ Antigravity 会检查就绪状态，创建并绑定 Desktop 聊天、派发 Mark
     bridge watch --project example-project --resume-inflight --round-id ROUND_ID
     ```
 
-5. 用户要求归档已收尾的 Desktop 聊天时，先在 Desktop 切离目标聊天，确认 writer 空闲、队列为空。优先用直连归档，也可用独立且符合条件的 launcher 归档同一个空闲目标。成功后解除绑定并保留轮次历史。
+5. 用户要求归档轮次已收尾且队列为空的 Desktop 聊天时，优先用直连归档。Writer 空闲时走 app server 快速路径。Writer 活跃时，桥接先核实 rollout 中没有未结束的轮次，再向目标聊天排入一条自归档请求。轮次正在运行或 rollout 无法核实时会拒绝自归档。使用独立 launcher 时，目标 writer 必须空闲。归档成功后解除绑定并保留轮次历史。
 
     ```bash
     bridge archive --project example-project --direct --json
@@ -136,7 +136,7 @@ Antigravity 会检查就绪状态，创建并绑定 Desktop 聊天、派发 Mark
     bridge archive --project example-project --via existing-launcher --json
     ```
 
-    Codex 的原生归档请求可能一并归档目标派生的聊天。发送原生请求前，先处理同一桥接运行目录和 Codex 主目录中的独立派生聊天绑定。若目标已归档，直连可只解除它的本地绑定。Launcher 归档结果不明确时，沿用原选择参数并加 `--resume-relay`。只需解除已收尾项目的绑定时，可用 `unbind`。先用 `gc` 预览，再决定是否应用。
+    Codex 的原生归档请求可能一并归档目标派生的聊天。发送前，桥接会检查同一运行目录和 Codex 主目录中的派生聊天是否已有独立绑定。轮次和队列检查只反映检查时的状态。从最后一次检查到入队之间，仍可通过 Desktop 或其他 CLI 在目标聊天中启动任务。从发起自归档到结果明确前，请勿向目标聊天发送其他消息或任务。自归档执行期间请勿绑定这些派生聊天。直连回执中的 `archive_path` 标明所走路径，自归档会附带 `request_id`。若返回 `recovery_required`，排队的请求仍可能执行。结果未明时，请勿重发请求或绑定派生聊天。确认目标已归档且 writer 空闲后，可再次运行直连归档来解除本地绑定。Launcher 归档结果不明确时，沿用原选择参数并加 `--resume-relay`。只需解除已收尾项目的绑定时，可用 `unbind`。先用 `gc` 预览，再决定是否应用。
 
     ```bash
     bridge unbind --project example-project

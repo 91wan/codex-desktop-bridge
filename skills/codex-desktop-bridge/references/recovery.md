@@ -20,7 +20,9 @@ If native creation may have occurred before a binding was confirmed, use the ret
 
 If the receipt includes `process_cleanup: unverified`, the bridge stopped because it could not confirm that the CLI probe or app-server process and its group had exited. When the receipt includes recovery instructions, use them for the original command.
 
-If direct archive cannot confirm the outcome, inspect the original chat and binding. Once the exact target is confirmed idle and archived, the direct archive command can finish clearing its remaining binding without calling the native archive again. For a writer still active or uncertain, switch away in Desktop and check the idle status before continuing. Follow the returned recovery instructions if a binding update needs confirmation.
+If direct archive cannot confirm the outcome, inspect the exact chat and binding from the receipt. When `archive_path` is `self_archive` and the receipt reports `recovery_required` (exit 6), retain its `request_id`. A queued request can execute after the command times out or is interrupted. While the outcome is unknown, do not resend it, send other work to the target, or bind any spawned descendant. Desktop can interrupt the self-archiving turn during a successful archive. Check Desktop storage and the writer state for confirmation.
+
+Once the exact target is confirmed archived and its writer is idle, rerun `archive --project PROJECT --direct --json` to finish clearing the remaining binding through `already_archived`. If the receipt reports that unbind is already visible and durability is uncertain, check the binding state before taking further archive action.
 
 ## Recover a Desktop launcher relay
 

@@ -17,6 +17,7 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+from xml.sax.saxutils import escape
 
 from _loader import bridge
 from test_bridge import _seed_queue_db
@@ -64,9 +65,25 @@ if sys.argv[1:] == ["--fixture-help"]:
         time.sleep(20)
     sys.exit(0)
 
-assert sys.argv[1:] == ["app-server", "--stdio"]
 home = BASE / "home" / ".codex"
 assert Path(os.environ["CODEX_HOME"]) == home
+if sys.argv[1:2] == ["queue"]:
+    _, thread_flag, thread, message_flag, message = sys.argv[1:]
+    assert thread_flag == "--thread" and message_flag == "--message" and thread == options["id"]
+    log(queue=sys.argv[1:], home=str(home), pid=os.getpid(), executable=os.environ["FIXTURE_EXECUTABLE"])
+    assert options.get("self_archive_queue"), "Unexpected queue invocation"
+    with sqlite3.connect(home / "state_5.sqlite") as connection:
+        original = Path(connection.execute("SELECT rollout_path FROM threads WHERE id=?", (thread,)).fetchone()[0])
+        with original.open("a", encoding="utf-8") as stream:
+            for event in ("task_started", "turn_aborted"):
+                stream.write(json.dumps({"type": "event_msg", "payload": {"type": event, "turn_id": "queue-turn"}}) + "\n")
+        archived = home / "archived_sessions" / original.name
+        archived.parent.mkdir()
+        original.rename(archived)
+        connection.execute("UPDATE threads SET archived=1, archived_at=1 WHERE id=?", (thread,))
+    sys.exit(0)
+
+assert sys.argv[1:] == ["app-server", "--stdio"]
 log(pid=os.getpid(), home=str(home), executable=os.environ["FIXTURE_EXECUTABLE"])
 if options.get("ignore_term"):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -194,6 +211,9 @@ for line in sys.stdin:
                     ))
                 for current in victims:
                     old = Path(connection.execute("SELECT rollout_path FROM threads WHERE id = ?", (current,)).fetchone()[0])
+                    if options.get("archive_catalog") == "unmoved":
+                        connection.execute("UPDATE threads SET archived=1 WHERE id=?", (current,))
+                        continue
                     path = home / "archived_sessions" / "nested" / old.name
                     if options.get("archive_catalog") == "original":
                         path = home / "archived_sessions" / old.name
@@ -238,7 +258,10 @@ esac
 
 class DesktopDirectTests(unittest.TestCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory()
+        self.make_fixture()
+
+    def make_fixture(self, *, scratch_dir=None):
+        scratch = tempfile.TemporaryDirectory(dir=scratch_dir)
         self.addCleanup(scratch.cleanup)
         self.base = Path(scratch.name).resolve()
         self.home = self.base / "home"
@@ -266,7 +289,7 @@ class DesktopDirectTests(unittest.TestCase):
                 CREATE TABLE project_roots(project_id TEXT, path TEXT, position INTEGER);
                 CREATE TABLE threads (
                     id TEXT PRIMARY KEY, name TEXT, title TEXT, rollout_path TEXT, updated_at INTEGER,
-                    originator TEXT, source TEXT, cwd TEXT, first_user_message TEXT, archived,
+                    originator TEXT, source TEXT, cwd TEXT, first_user_message TEXT, archived, archived_at,
                     project_id TEXT, attached_thread_parent_id TEXT, model TEXT, reasoning_effort TEXT
                 );
                 CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT PRIMARY KEY, status TEXT);
@@ -460,7 +483,7 @@ class DesktopDirectTests(unittest.TestCase):
         url = f"codex://threads/{thread}"
         self.assertEqual(self.requests(), [
             {"method": "initialize", "id": 1, "params": {"clientInfo": {"name": "codex-desktop-bridge",
-                "title": "Codex Desktop Bridge", "version": "2.1.0"}, "capabilities": {}}},
+                "title": "Codex Desktop Bridge", "version": "2.2.0"}, "capabilities": {}}},
             {"method": "initialized", "params": {}},
             {"method": "thread/start", "id": 2, "params": {"cwd": str(self.workspace), "ephemeral": False,
                 "model": "fixture-model", "config": {"model_reasoning_effort": "high"}}},
@@ -1184,6 +1207,8 @@ class DesktopDirectTests(unittest.TestCase):
         self.workspace.rmdir()
         result = self.receipt(self.archive(), 0, "archived")
         self.assertEqual(result["archive_mode"], "direct")
+        self.assertEqual(result["archive_path"], "app_server")
+        self.assertNotIn("request_id", result)
         self.assertEqual(result["thread_id"], thread)
         self.assertEqual(result["state_file"], str(self.slot))
         self.assertEqual(self.requests()[-1], {"id": 2, "method": "thread/archive", "params": {"threadId": thread}})
@@ -1193,13 +1218,27 @@ class DesktopDirectTests(unittest.TestCase):
         self.assertIsNone(self.state()["thread_id"])
         self.check_reaped()
 
+    def test_app_server_archive_retains_legacy_active_rollout_fallback(self):
+        self.create_for_archive()
+        original = Path(self.get_field("rollout_path"))
+        self.options["archive_catalog"] = "unmoved"
+        result = self.receipt(self.archive(), 0, "archived")
+        self.assertEqual(result["archive_path"], "app_server")
+        self.assertEqual(self.methods().count("thread/archive"), 1)
+        self.assertTrue(original.is_file())
+        self.assertFalse(self.state()["bound"])
+        self.check_reaped()
+
     def test_archive_already_archived_uses_no_cli_and_unbound_refusal_has_no_victim(self):
         thread = self.create_for_archive()
         self.change("UPDATE threads SET archived=1 WHERE id=?", (thread,))
+        self.change("ALTER TABLE threads DROP COLUMN archived_at")
         before = len(self.events())
         self.selected_cli.unlink()
         self.bundle_cli.unlink()
-        self.receipt(self.archive(), 0, "archived")
+        archived = self.receipt(self.archive(), 0, "archived")
+        self.assertEqual(archived["archive_path"], "already_archived")
+        self.assertNotIn("request_id", archived)
         result = self.receipt(self.archive(), 1, "rejected", "unbound")
         self.assertNotIn("thread_id", result)
         self.assertEqual(len(self.events()), before)
@@ -1353,20 +1392,1052 @@ class DesktopDirectTests(unittest.TestCase):
         self.receipt(self.archive(), 1, "rejected", "unbound")
         self.assertEqual(self.methods().count("thread/archive"), 1)
 
-    def test_archive_refuses_active_unknown_queue_and_inflight(self):
+    @staticmethod
+    def archive_event(event, turn=None, **fields):
+        return {"type": "event_msg", "payload": {"type": event, "turn_id": turn, **fields}}
+
+    @staticmethod
+    def append_archive_events(rollout, *events):
+        with rollout.open("a", encoding="utf-8") as stream:
+            for event in events:
+                stream.write(json.dumps(event) + "\n")
+
+    @contextlib.contextmanager
+    def queue_process(self, *, wait=None, launch=None):
+        start = subprocess.Popen
+        child = mock.Mock(spec=start)
+        child.wait.side_effect = wait
+        child.wait.return_value = 0
+        child.poll.return_value = 0
+        calls = []
+
+        def spawn(argv, **kwargs):
+            if argv[1:2] != ["queue"]:
+                return start(argv, **kwargs)
+            calls.append(argv)
+            self.assertEqual(kwargs["env"]["CODEX_HOME"], str(self.codex))
+            if launch is not None:
+                launch()
+            return child
+
+        with mock.patch.object(bridge.subprocess, "Popen", side_effect=spawn):
+            yield child, calls
+
+    def move_self_archived_rollout(self, original):
+        archived = self.codex / "archived_sessions" / original.name
+        archived.parent.mkdir(exist_ok=True)
+        original.rename(archived)
+        return archived
+
+    def test_self_archive_queues_once_in_exact_never_run_target_and_accepts_interruption(self):
+        thread = self.create_for_archive()
+        original = Path(self.get_field("rollout_path"))
+        self.writer = "active"
+        self.options["self_archive_queue"] = True
+
+        # The simulated Desktop releases its writer only after the native queue worker commits.
+        def desktop_writer(home, victim):
+            if self.get_field("archived", victim) == 1:
+                self.writer = "idle"
+            return self.writer
+
+        before = len(self.events())
+        with mock.patch.object(bridge, "_direct_writer_state", side_effect=desktop_writer):
+            result = self.receipt(self.archive(), 0, "archived")
+        self.assertEqual(result["archive_path"], "self_archive")
+        self.assertFalse(result["bound"])
+        self.assertTrue(result["desktop_archived"])
+        self.assertEqual(result["thread_id"], thread)
+        self.assertEqual(result["thread_url"], f"codex://threads/{thread}")
+        self.assertEqual(result["state_file"], str(self.slot))
+        self.assertRegex(result["request_id"], r"^[a-f0-9]{32}$")
+        (queued,) = self.events()[before:]
+        self.assertEqual(queued["executable"], str(self.selected_cli))
+        self.assertEqual(queued["home"], str(self.codex))
+        self.assertEqual(queued["queue"][:4], ["queue", "--thread", thread, "--message"])
+        prompt = queued["queue"][4]
+        lines = prompt.splitlines()
+        self.assertEqual(lines[0], f"[CODEX-BRIDGE-ARCHIVE:{result['request_id']}] Archive this Codex Desktop chat.")
+        for guard in ("single", "Do not inspect files", "edit code", "run shell commands", "preflight exec probes"):
+            self.assertIn(guard, prompt)
+        self.assertEqual(prompt.count("tools.mcp__codex_app__set_thread_archived("), 1)
+        self.assertIn(json.dumps(thread), prompt)
+        self.assertIn('threadId: request.thread, hostId: "local", source: "codex", archived: true', prompt)
+        self.assertIn("text(JSON.stringify(await run()))", prompt)
+        self.assertEqual(self.get_field("archived_at"), 1)
+        self.assertFalse(original.exists())
+        relocated = self.codex / "archived_sessions" / original.name
+        records = [json.loads(line) for line in relocated.read_bytes().splitlines()]
+        self.assertEqual(records[-1]["payload"]["type"], "turn_aborted")
+        self.assertNotIn("task_complete", [record["payload"].get("type") for record in records])
+        self.assertFalse(self.state()["bound"])
+        self.check_reaped()
+
+    def test_self_archive_normalizes_builtin_macos_rollout_aliases(self):
+        for scratch_dir in ("/var/tmp", "/tmp"):
+            with self.subTest(scratch_dir=scratch_dir):
+                self.make_fixture(scratch_dir=scratch_dir)
+                thread = self.create_for_archive()
+                original = Path(self.get_field("rollout_path"))
+                aliased = Path("/") / original.relative_to("/private")
+                self.assertTrue(aliased.is_relative_to(scratch_dir))
+                self.assertEqual(aliased.resolve(strict=True), original)
+                self.slot.write_text(json.dumps({**self.state(), "rollout_path": str(aliased)}))
+                self.change("UPDATE threads SET rollout_path=? WHERE id=?", (str(aliased), thread))
+                self.writer = "active"
+
+                def wait(*, timeout):
+                    self.move_self_archived_rollout(original)
+                    self.change("UPDATE threads SET archived=1, archived_at=1 WHERE id=?", (thread,))
+                    self.writer = "idle"
+                    return 0
+
+                with self.queue_process(wait=wait) as (_, calls):
+                    result = self.receipt(self.archive(), 0, "archived")
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(result["archive_path"], "self_archive")
+                self.assertFalse(self.state()["bound"])
+
+    def test_self_archive_turn_history_admits_only_settled_records(self):
+        self.create_for_archive()
+        self.writer = "active"
+        original = Path(self.get_field("rollout_path"))
+        initial = self.slot.read_bytes()
+        prefix = original.read_bytes()
+        event = self.archive_event
+        cases = (
+            ("keyed", [event("task_started", "one"), event("task_complete", "one")], b"", None),
+            ("open-alias", [event("turn_started", "one")], b"", "turn_in_progress"),
+            ("closed-aliases", [event("turn_started", "one"), event("turn_complete", "one")], b"", None),
+            ("aliased-start", [event("turn_started", "one"), event("task_complete", "one")], b"", None),
+            ("aliased-completion", [event("task_started", "one"), event("turn_complete", "one")], b"", None),
+            ("malformed-alias", [event("turn_started", [])], b"", "rollout_unverified"),
+            ("interleaved", [event("task_started", "one"), event("task_started", "two"),
+                             event("task_complete", "one"), event("turn_aborted", "two")], b"", None),
+            ("legacy", [event("task_started"), event("turn_aborted")], b"", None),
+            ("sole-keyed-legacy-abort", [event("task_started", "sole"),
+                                         {"type": "event_msg", "payload": {"type": "turn_aborted"}}], b"", None),
+            ("keyed-anonymous-completion", [event("task_started", "sole"),
+                                            event("task_complete")], b"", "rollout_unverified"),
+            ("keyed-ambiguous-abort", [event("task_started", "one"), event("task_started", "two"),
+                                      event("turn_aborted"), event("task_complete", "one")], b"", "rollout_unverified"),
+            ("known-open", [event("task_started", "one"), event("task_started", "two"),
+                            event("task_complete", "one")], b"", "turn_in_progress"),
+            ("legacy-open", [event("task_started")], b"", "turn_in_progress"),
+            ("wrong-key", [event("task_started", "one"), event("task_complete", "two")], b"", "rollout_unverified"),
+            ("ambiguous", [event("task_started"), event("task_started", "one"),
+                           event("turn_aborted"), event("task_complete", "one")], b"", "rollout_unverified"),
+            ("malformed", [], b"{broken}\n", "rollout_unverified"),
+            ("untyped-event", [], b'{"type":"event_msg","payload":{}}\n', "rollout_unverified"),
+            ("truncated", [], b'{"type":"event_msg","payload":{}}', "rollout_unverified"),
+            ("utf8", [], b"\xff\n", "rollout_unverified"),
+            ("oversize", [], b" " * bridge.APP_SERVER_LINE_LIMIT + b"\n", "rollout_unverified"),
+        )
+        with self.queue_process() as (child, calls):
+            child.wait.return_value = 17
+            for case, events, raw, reason in cases:
+                with self.subTest(case=case):
+                    original.write_bytes(prefix)
+                    self.append_archive_events(original, *events)
+                    with original.open("ab") as stream:
+                        stream.write(raw)
+                    previous = len(calls)
+                    if reason is None:
+                        self.receipt(self.archive(), 6, "recovery_required", "queue_failed")
+                        self.assertEqual(len(calls), previous + 1)
+                    else:
+                        result = self.receipt(self.archive(), 1, "rejected", reason)
+                        self.assertNotIn("request_id", result)
+                        self.assertEqual(len(calls), previous)
+                    self.assertEqual(self.slot.read_bytes(), initial)
+
+    def test_self_archive_rejects_symlink_and_missing_preflight_schema(self):
+        self.create_for_archive()
+        self.writer = "active"
+        original = Path(self.get_field("rollout_path"))
+        initial = self.slot.read_bytes()
+        saved = original.with_suffix(".saved")
+        original.rename(saved)
+        original.symlink_to(saved)
+        with self.queue_process() as (_, calls):
+            self.receipt(self.archive(), 1, "rejected", "rollout_unverified")
+            original.unlink()
+            saved.rename(original)
+            self.change("ALTER TABLE threads DROP COLUMN archived_at")
+            self.receipt(self.archive(), 1, "rejected", "schema_unavailable")
+            self.assertEqual(calls, [])
+        self.assertEqual(self.slot.read_bytes(), initial)
+
+    def test_self_archive_rejects_prebound_descendant_and_unverified_lineage(self):
+        thread = self.create_for_archive()
+        self.writer = "active"
+        child = self.add_spawned_thread(thread, project="protected")
+        self.change("UPDATE thread_spawn_edges SET parent_thread_id=? WHERE child_thread_id=?", (thread.upper(), child))
+        initial = self.slot.read_bytes()
+        with self.queue_process() as (_, calls):
+            result = self.receipt(self.archive(), 1, "rejected", "archive_descendant_bound")
+            self.assertEqual(result["descendant_project"], "protected")
+            self.assertEqual(self.get_field("archived", child), 0)
+            self.change("DROP TABLE thread_spawn_edges")
+            self.receipt(self.archive(), 1, "rejected", "archive_scope_unverified")
+            self.assertEqual(calls, [])
+        self.assertEqual(self.slot.read_bytes(), initial)
+
+    def test_self_archive_rechecks_queue_rollout_database_and_writer_before_launch(self):
+        self.create_for_archive()
+        self.writer = "active"
+        original = Path(self.get_field("rollout_path"))
+        initial = self.slot.read_bytes()
+        check = bridge._assert_direct_archive_subtree
+
+        def replace_rollout(*args, **kwargs):
+            check(*args, **kwargs)
+            replacement = original.with_suffix(".replacement")
+            replacement.write_bytes(original.read_bytes())
+            replacement.replace(original)
+
+        with self.queue_process() as (_, calls):
+            with mock.patch.object(bridge, "_direct_writer_state", side_effect=["active", "unknown"]):
+                self.receipt(self.archive(), 1, "rejected", "target_busy")
+            with mock.patch.object(bridge, "_assert_direct_archive_subtree", side_effect=replace_rollout):
+                self.receipt(self.archive(), 1, "rejected", "rollout_unverified")
+
+            def fill_queue(*args, **kwargs):
+                _seed_queue_db(self.codex, [("late", self.options["id"], "{}", 1)])
+                return self.selected_cli, "fixture"
+
+            with mock.patch.object(bridge, "_discover_codex_binary", side_effect=fill_queue):
+                self.receipt(self.archive(), 1, "rejected", "queue_busy")
+            _seed_queue_db(self.codex, [])
+
+            def replace_database(*args, **kwargs):
+                check(*args, **kwargs)
+                replacement = self.db.with_suffix(".replacement")
+                replacement.write_bytes(self.db.read_bytes())
+                replacement.replace(self.db)
+
+            with mock.patch.object(bridge, "_assert_direct_archive_subtree", side_effect=replace_database):
+                self.receipt(self.archive(), 1, "rejected", "state_store_changed")
+            self.assertEqual(calls, [])
+        self.assertEqual(self.slot.read_bytes(), initial)
+
+    def test_self_archive_rechecks_writer_and_falls_back_to_app_server(self):
+        self.create_for_archive()
+        with (self.queue_process() as (_, calls),
+              mock.patch.object(bridge, "_direct_writer_state", side_effect=["active", "idle", "idle", "idle"])):
+            result = self.receipt(self.archive(), 0, "archived")
+        self.assertEqual(calls, [])
+        self.assertEqual(result["archive_path"], "app_server")
+        self.assertNotIn("request_id", result)
+        self.assertEqual(self.methods().count("thread/archive"), 1)
+
+    def test_self_archive_launch_holds_both_locks_but_wait_allows_unrelated_bind(self):
+        thread = self.create_for_archive()
+        friend = self.add_spawned_thread(str(uuid.uuid4()))
+        original = Path(self.get_field("rollout_path"))
+        self.writer = "active"
+        before = self.slot.read_bytes()
+
+        def launch():
+            with self.assertRaises(BlockingIOError), bridge._namespace_lock(self.runtime, nonblocking=True):
+                self.fail("launch must hold the namespace")
+            with self.assertRaises(BlockingIOError), bridge.state_lock(self.runtime, "target", nonblocking=True):
+                self.fail("launch must hold the target project lock")
+
+        def wait(*, timeout):
+            self.move_self_archived_rollout(original)
+            self.change("UPDATE threads SET archived=1, archived_at=1 WHERE id=?", (thread,))
+            self.writer = "idle"
+            with mock.patch.object(bridge, "resolve_thread_info", side_effect=AssertionError("must check lock first")):
+                bind = self.invoke("bind", "--project", "target", "--thread", thread, "--repo", str(self.workspace))
+            dispatch = self.invoke("dispatch", "--project", "target", "--task-text", "fixture", "--json")
+            for result in (bind, dispatch):
+                self.assertEqual(result.rc, 1, (result.output, result.error))
+                self.assertIn("binding_busy", result.error)
+            self.receipt(self.archive(), 1, "rejected", "binding_busy")
+            unrelated = self.invoke("bind", "--project", "friend", "--thread", friend, "--repo", str(self.workspace))
+            self.assertEqual(unrelated.rc, 0, unrelated.error)
+            self.assertEqual(unrelated.json["state"]["thread_id"], friend)
+            self.assertEqual(self.slot.read_bytes(), before)
+            return 0
+
+        with self.queue_process(wait=wait, launch=launch) as (_, calls):
+            self.receipt(self.archive(), 0, "archived")
+        self.assertEqual(len(calls), 1)
+
+    def test_self_archive_waits_for_relocation_and_writer_after_sqlite_commit(self):
+        thread = self.create_for_archive()
+        original = Path(self.get_field("rollout_path"))
+        self.writer = "active"
+        initial = self.slot.read_bytes()
+        confirm = bridge._confirm_self_archive
+        pending = []
+
+        def wait(*, timeout):
+            self.change("UPDATE threads SET archived=1, archived_at=1 WHERE id=?", (thread,))
+            return 0
+
+        def observe(*args):
+            self.assertEqual(self.slot.read_bytes(), initial)
+            try:
+                confirm(*args)
+            except bridge.DesktopTaskError as exc:
+                pending.append(exc.reason)
+                if exc.reason == "rollout_unverified":
+                    self.move_self_archived_rollout(original)
+                elif exc.reason == "target_busy":
+                    self.writer = "idle"
+                raise
+
+        with self.queue_process(wait=wait), mock.patch.object(bridge, "_confirm_self_archive", side_effect=observe) as confirmation:
+            self.receipt(self.archive(), 0, "archived")
+        self.assertEqual(pending, ["target_busy", "rollout_unverified"])
+        self.assertEqual(confirmation.call_count, 4)
+
+    def test_self_archive_requires_post_enqueue_timestamp_even_after_writer_and_move(self):
+        thread = self.create_for_archive()
+        original = Path(self.get_field("rollout_path"))
+        self.writer = "active"
+        initial = self.slot.read_bytes()
+
+        def wait(*, timeout):
+            self.move_self_archived_rollout(original)
+            self.change("UPDATE threads SET archived=1 WHERE id=?", (thread,))
+            self.writer = "idle"
+            return 0
+
+        with self.queue_process(wait=wait) as (_, calls):
+            result = self.receipt(self.archive("--timeout", "0.5"), 6, "recovery_required", "timeout")
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(result["bound"])
+        self.assertEqual(self.get_field("archived"), 1)
+        self.assertIsNone(self.get_field("archived_at"))
+        self.assertEqual(self.slot.read_bytes(), initial)
+
+    def test_self_archive_detects_only_matching_post_offset_completion(self):
+        self.create_for_archive()
+        self.writer = "active"
+        original = Path(self.get_field("rollout_path"))
+        initial = self.slot.read_bytes()
+        event = self.archive_event
+        prefix = original.read_bytes()
+        request_id = "a" * 32
+        marker = f"[CODEX-BRIDGE-ARCHIVE:{request_id}] Archive this Codex Desktop chat."
+
+        def message(text, turn):
+            return {"type": "response_item", "payload": {"type": "message", "role": "user", "content": text,
+                                                        "internal_chat_message_metadata_passthrough": {"turn_id": turn}}}
+
+        for case in ("ours", "marker-before-start", "foreign-marker", "foreign-turn", "pre-offset"):
+            with self.subTest(case=case):
+                original.write_bytes(prefix)
+                if case == "pre-offset":
+                    self.append_archive_events(original, event("task_started", "old"), message(marker, "old"),
+                                               event("task_complete", "old"))
+
+                def wait(*, timeout):
+                    text = marker.replace(request_id, "b" * 32) if case == "foreign-marker" else marker
+                    records = [event("task_started", "ours"), message(text, "ours"), event("task_complete", "ours")]
+                    if case == "marker-before-start":
+                        records[:2] = reversed(records[:2])
+                    if case == "foreign-turn":
+                        records[-1:] = [event("task_started", "other"), event("task_complete", "other")]
+                    if case == "pre-offset":
+                        records = [event("task_started", "new"), event("task_complete", "new")]
+                    self.append_archive_events(original, *records)
+                    return 0
+
+                with self.queue_process(wait=wait), mock.patch.object(bridge.secrets, "token_hex", return_value=request_id):
+                    reason = "archive_unconfirmed" if case in ("ours", "marker-before-start") else "timeout"
+                    result = self.receipt(self.archive("--timeout", "0.6"), 6, "recovery_required", reason)
+                self.assertEqual(result["request_id"], request_id)
+                self.assertEqual(self.slot.read_bytes(), initial)
+
+    def test_self_archive_correlates_unkeyed_user_message_only_to_sole_eligible_queue_turn(self):
+        thread = self.create_for_archive()
+        self.writer = "active"
+        original = Path(self.get_field("rollout_path"))
+        initial = self.slot.read_bytes()
+        prefix = original.read_bytes()
+        request_id = "a" * 32
+        marker = f"[CODEX-BRIDGE-ARCHIVE:{request_id}] Archive this Codex Desktop chat."
+        event = self.archive_event
+        queued = event("task_started", "sole", turn_attribution={"turn_trigger": "queue"})
+        done = event("task_complete", "sole")
+        trigger = {"type": "event_msg", "payload": {"type": "user_message", "message": marker + "\nRun it."}}
+        foreign = {"type": "event_msg", "payload": {"type": "user_message", "message": marker.replace(request_id, "b" * 32)}}
+        other = event("task_started", "other")
+        legacy = event("task_started")
+        tool_output = {"type": "response_item", "payload": {"type": "custom_tool_call_output", "output": marker}}
+        explicit_other = event("user_message", "other", message=marker)
+        cases = (
+            ("sole-queue", [queued, trigger, done], "archive_unconfirmed"),
+            ("aliased-start", [event("turn_started", "sole", turn_attribution={"turn_trigger": "queue"}),
+                               trigger, done], "archive_unconfirmed"),
+            ("aliased-completion", [queued, trigger, event("turn_complete", "sole")], "archive_unconfirmed"),
+            ("desktop-user", [event("task_started", "sole"), trigger, done], "timeout"),
+            ("overlap", [queued, other, trigger, done], "timeout"),
+            ("legacy-overlap", [queued, legacy, trigger, done], "timeout"),
+            ("late-overlap", [queued, trigger, other, done], "timeout"),
+            ("foreign-marker", [queued, foreign, done], "timeout"),
+            ("foreign-before", [queued, foreign, trigger, done], "timeout"),
+            ("keyed-foreign-before-start", [event("user_message", "sole", message="Other request"),
+                                           queued, trigger, done], "timeout"),
+            ("foreign-after", [queued, trigger, foreign, done], "timeout"),
+            ("tool-output", [queued, tool_output, done], "timeout"),
+            ("different-explicit-owner-before", [queued, explicit_other, trigger, done], "timeout"),
+            ("different-explicit-owner-after", [queued, trigger, explicit_other, done], "timeout"),
+            ("before-start", [trigger, queued, done], "timeout"),
+            ("completion-of-reused-turn", [queued, trigger, event("turn_aborted"), queued, done], "timeout"),
+        )
+        for case, records, reason in cases:
+            with self.subTest(case=case):
+                original.write_bytes(prefix)
+
+                def wait(*, timeout):
+                    self.append_archive_events(original, *records)
+                    return 0
+
+                with self.queue_process(wait=wait) as (_, calls):
+                    with mock.patch.object(bridge.secrets, "token_hex", return_value=request_id):
+                        result = self.receipt(self.archive("--timeout", "0.55"), 6, "recovery_required", reason)
+                    self.assertEqual(len(calls), 1)
+                self.assertEqual(result["request_id"], request_id)
+                self.assertTrue(result["bound"])
+                self.assertEqual(self.get_field("archived", thread), 0)
+                self.assertEqual(self.slot.read_bytes(), initial)
+
+    def test_self_archive_distinguishes_typed_startup_from_competing_user_input(self):
+        thread = self.create_for_archive()
+        self.writer = "active"
+        original = Path(self.get_field("rollout_path"))
+        initial = self.slot.read_bytes()
+        prefix = original.read_bytes()
+        request_id = "a" * 32
+        marker = f"[CODEX-BRIDGE-ARCHIVE:{request_id}] Archive this Codex Desktop chat."
+        event = self.archive_event
+        queued = event("task_started", "sole", turn_attribution={"turn_trigger": "queue"})
+        trigger = {"type": "event_msg", "payload": {"type": "user_message", "message": marker}}
+        done = event("task_complete", "sole")
+        environment = ('<environment_context><environments><environment id="local" primary="true">'
+                       f"<cwd>{escape(str(self.workspace))}</cwd><shell>zsh</shell>"
+                       "</environment></environments></environment_context>")
+        context_texts = ["Synthetic repository instructions", environment]
+        context_kinds = ["agents_md.instructions", "environments.environment_context"]
+        context_provenance = [{"type": "agents_md"}, {"type": "harness", "hook": False}]
+
+        def response(texts, kinds, provenance, *, turn="sole"):
+            metadata = {"turn_id": turn, "content_item_kinds": kinds}
+            if provenance is not None:
+                metadata["content_item_metadata"] = [{"provenance": item} for item in provenance]
+            return {"type": "response_item", "payload": {
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": text} for text in texts],
+                "internal_chat_message_metadata_passthrough": metadata,
+            }}
+
+        startup = response(context_texts, context_kinds, context_provenance)
+        keyed = response([marker], ["user.text"], [{"type": "user"}])
+        cases = (
+            ("native-startup", [startup, trigger], "archive_unconfirmed"),
+            ("typed-keyed-marker", [startup, keyed], "archive_unconfirmed"),
+            ("missing-provenance", [response(context_texts, context_kinds, None), trigger], "timeout"),
+            ("unaligned-provenance", [response(context_texts, context_kinds, context_provenance[:1]), trigger], "timeout"),
+            ("forged-provenance", [response(context_texts, context_kinds, [{"type": "user"}, {"type": "harness"}]),
+                                   trigger], "timeout"),
+            ("wrong-workspace", [response([context_texts[0], environment.replace(
+                escape(str(self.workspace)), escape(str(self.base)))], context_kinds, context_provenance), trigger], "timeout"),
+            ("unanchored-startup", [response(context_texts, context_kinds, context_provenance, turn=None),
+                                    trigger], "timeout"),
+            ("different-startup-turn", [response(context_texts, context_kinds, context_provenance, turn="other"),
+                                        trigger], "timeout"),
+            ("environment-only-missing-provenance", [response([environment], context_kinds[1:], None),
+                                                    trigger], "timeout"),
+            ("mixed-keyed-marker", [response([marker, environment], ["user.text", context_kinds[1]],
+                                             [{"type": "user"}, context_provenance[1]])], "timeout"),
+            ("forged-keyed-marker", [response([marker], ["user.text"], [{"type": "harness"}])], "timeout"),
+            ("unknown-kind-marker", [response([marker], ["unknown.startup"], [{"type": "user"}])], "timeout"),
+            ("startup-with-marker", [response([marker, environment], context_kinds, context_provenance),
+                                     trigger], "timeout"),
+        )
+        for case, records, reason in cases:
+            with self.subTest(case=case):
+                original.write_bytes(prefix)
+
+                def wait(*, timeout):
+                    self.append_archive_events(original, queued, *records, done)
+                    return 0
+
+                with self.queue_process(wait=wait) as (_, calls):
+                    with mock.patch.object(bridge.secrets, "token_hex", return_value=request_id):
+                        result = self.receipt(self.archive("--timeout", "0.65"), 6, "recovery_required", reason)
+                    self.assertEqual(len(calls), 1)
+                self.assertTrue(result["bound"])
+                self.assertEqual(self.get_field("archived", thread), 0)
+                self.assertEqual(self.slot.read_bytes(), initial)
+
+    def test_self_archive_malformed_user_provenance_disqualifies_turn_before_and_after_start(self):
+        cases = (
+            ("before-start", 0, "sole", True),
+            ("after-start", 1, "sole", True),
+            ("unknown-owner", 1, "other", True),
+            ("matching", 1, None, False),
+            ("verified-startup", 1, None, True),
+        )
+        for case, position, malformed_owner, include_context in cases:
+            with self.subTest(case=case):
+                self.make_fixture()
+                thread = self.create_for_archive()
+                self.writer = "active"
+                initial = self.slot.read_bytes()
+                request_id = "a" * 32
+                marker = f"[CODEX-BRIDGE-ARCHIVE:{request_id}] Archive this Codex Desktop chat."
+                event = self.archive_event
+                records = [
+                    event("turn_started", "sole", turn_attribution={"turn_trigger": "queue"}),
+                    {"type": "event_msg", "payload": {"type": "user_message", "message": marker}},
+                    event("task_complete", "sole"),
+                ]
+                if include_context:
+                    context = f"<environment_context><cwd>{escape(str(self.workspace))}</cwd></environment_context>"
+                    metadata = {"turn_id": malformed_owner or "sole",
+                                "content_item_kinds": ["environments.environment_context"],
+                                "content_item_metadata": ([{}] if malformed_owner
+                                                          else [{"provenance": {"type": "harness"}}])}
+                    records.insert(position, {"type": "response_item", "payload": {
+                        "type": "message", "role": "user", "content": [{"type": "input_text", "text": context}],
+                        "internal_chat_message_metadata_passthrough": metadata,
+                    }})
+
+                execution = self.archive_with_delayed_readback(thread, records, request_id)
+                if malformed_owner:
+                    result = self.receipt(execution, 0, "archived")
+                    self.assertFalse(result["bound"])
+                    self.assertEqual(self.get_field("archived", thread), 1)
+                else:
+                    result = self.receipt(execution, 6, "recovery_required", "archive_unconfirmed")
+                    self.assertTrue(result["bound"])
+                    self.assertEqual(self.get_field("archived", thread), 0)
+                    self.assertEqual(self.slot.read_bytes(), initial)
+
+    def archive_with_delayed_readback(self, thread, records, request_id, *, tail_writes=(), archive_delay=0.65):
+        original = Path(self.get_field("rollout_path"))
+        elapsed = 0.0
+        pending_archive = False
+        writes = iter(tail_writes)
+        next_write = next(writes, None)
+
+        def append_due_bytes():
+            nonlocal next_write
+            while next_write is not None and next_write[0] <= elapsed:
+                with original.open("ab") as stream:
+                    stream.write(next_write[1])
+                next_write = next(writes, None)
+
+        def wait(*, timeout):
+            nonlocal pending_archive
+            self.append_archive_events(original, *records)
+            append_due_bytes()
+            pending_archive = True
+            return 0
+
+        def advance(delay):
+            nonlocal elapsed, pending_archive
+            elapsed += delay
+            append_due_bytes()
+            if pending_archive and elapsed >= archive_delay:
+                pending_archive = False
+                self.move_self_archived_rollout(original)
+                self.change("UPDATE threads SET archived=1, archived_at=1 WHERE id=?", (thread,))
+                self.writer = "idle"
+
+        with (self.queue_process(wait=wait) as (_, calls),
+              mock.patch.object(bridge.secrets, "token_hex", return_value=request_id),
+              mock.patch.object(bridge, "time", wraps=bridge.time) as clock):
+            clock.monotonic.side_effect = lambda: elapsed
+            clock.sleep.side_effect = advance
+            result = self.archive("--timeout", "1")
+            self.assertEqual(len(calls), 1)
+        return result
+
+    def test_self_archive_tail_requires_terminals_to_match_open_turns(self):
+        request_id = "a" * 32
+        marker = f"[CODEX-BRIDGE-ARCHIVE:{request_id}] Archive this Codex Desktop chat."
+        event = self.archive_event
+        queued = event("turn_started", "sole", turn_attribution={"turn_trigger": "queue"})
+        trigger = {"type": "event_msg", "payload": {"type": "user_message", "message": marker}}
+        keyed_trigger = event("user_message", "sole", message=marker)
+        done = event("task_complete", "sole")
+        other = event("task_started", "other")
+        malformed = {"type": "response_item", "payload": {
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Unknown input"}],
+            "internal_chat_message_metadata_passthrough": {"turn_id": "sole", "content_item_metadata": [{}]},
+        }}
+        cases = (
+            ("unkeyed-orphan", [malformed, event("task_complete"), queued, trigger, done], False),
+            ("keyed-orphan", [malformed, event("task_complete", "sole"), queued, trigger, done], False),
+            ("aliased-orphan", [malformed, event("turn_complete"), queued, trigger, done], False),
+            ("orphan-other-id", [event("task_complete", "other"), queued, trigger, done], False),
+            ("mismatched-keyed", [queued, event("task_complete", "other"), trigger, done], False),
+            ("ambiguous-abort", [queued, other, event("turn_aborted"), keyed_trigger, done], False),
+            ("unkeyed-complete-for-keyed", [queued, event("task_complete"), keyed_trigger, done], False),
+            ("matching-keyed", [queued, keyed_trigger, event("turn_complete", "sole")], True),
+            ("matched-terminal-retires-evidence", [malformed, queued, event("turn_aborted", "sole"),
+                                                  queued, trigger, done], True),
+            ("legacy-complete", [event("task_started"), event("task_complete"), queued, trigger, done], True),
+            ("compatible-abort", [other, event("turn_aborted"), queued, trigger, done], True),
+        )
+        for case, records, expects_early_failure in cases:
+            with self.subTest(case=case):
+                self.make_fixture()
+                thread = self.create_for_archive()
+                self.writer = "active"
+                initial = self.slot.read_bytes()
+                execution = self.archive_with_delayed_readback(thread, records, request_id)
+                if expects_early_failure:
+                    result = self.receipt(execution, 6, "recovery_required", "archive_unconfirmed")
+                    self.assertTrue(result["bound"])
+                    self.assertEqual(self.get_field("archived", thread), 0)
+                    self.assertEqual(self.slot.read_bytes(), initial)
+                else:
+                    result = self.receipt(execution, 0, "archived")
+                    self.assertFalse(result["bound"])
+                    self.assertEqual(self.get_field("archived", thread), 1)
+
+    def test_self_archive_keyed_markers_respect_competing_input_in_all_orders(self):
+        request_id = "a" * 32
+        marker = f"[CODEX-BRIDGE-ARCHIVE:{request_id}] Archive this Codex Desktop chat."
+        event = self.archive_event
+
+        def user_response(text, kind, item_metadata):
+            return {"type": "response_item", "payload": {
+                "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}],
+                "internal_chat_message_metadata_passthrough": {
+                    "turn_id": "sole", "content_item_kinds": [kind], "content_item_metadata": [item_metadata],
+                },
+            }}
+
+        user_provenance = {"provenance": {"type": "user"}}
+        keyed_trigger = user_response(marker, "user.text", user_provenance)
+        done = event("task_complete", "sole")
+        cases = (
+            ("malformed-before-start", "malformed", 0, False),
+            ("malformed-before-marker", "malformed", 1, False),
+            ("malformed-after-marker", "malformed", 2, False),
+            ("competing-before-start", "competing", 0, False),
+            ("competing-before-marker", "competing", 1, False),
+            ("competing-after-marker", "competing", 2, False),
+            ("startup-before-start", "startup", 0, False),
+            ("verified-startup-before-marker", "startup", 1, True),
+            ("verified-startup-after-marker", "startup", 2, True),
+            ("clean-keyed-without-queue-attribution", None, 0, True),
+        )
+        for case, input_kind, position, expects_early_failure in cases:
+            with self.subTest(case=case):
+                self.make_fixture()
+                thread = self.create_for_archive()
+                self.writer = "active"
+                initial = self.slot.read_bytes()
+                start = event("task_started", "sole")
+                records = [start, keyed_trigger, done]
+                if input_kind is not None:
+                    start["payload"]["turn_attribution"] = {"turn_trigger": "queue"}
+                    environment = f"<environment_context><cwd>{escape(str(self.workspace))}</cwd></environment_context>"
+                    inputs = {
+                        "malformed": user_response("Unknown input", "user.text", {}),
+                        "competing": user_response("Other request", "user.text", user_provenance),
+                        "startup": user_response(environment, "environments.environment_context",
+                                                 {"provenance": {"type": "harness"}}),
+                    }
+                    records.insert(position, inputs[input_kind])
+
+                execution = self.archive_with_delayed_readback(thread, records, request_id)
+                if expects_early_failure:
+                    result = self.receipt(execution, 6, "recovery_required", "archive_unconfirmed")
+                    self.assertTrue(result["bound"])
+                    self.assertEqual(self.get_field("archived", thread), 0)
+                    self.assertEqual(self.slot.read_bytes(), initial)
+                else:
+                    result = self.receipt(execution, 0, "archived")
+                    self.assertFalse(result["bound"])
+                    self.assertEqual(self.get_field("archived", thread), 1)
+
+    def test_self_archive_early_completion_requires_one_compatible_request_owner(self):
+        request_id = "a" * 32
+        marker = f"[CODEX-BRIDGE-ARCHIVE:{request_id}] Archive this Codex Desktop chat."
+        event = self.archive_event
+        queued = event("task_started", "first", turn_attribution={"turn_trigger": "queue"})
+        other_queued = event("task_started", "second", turn_attribution={"turn_trigger": "queue"})
+        composer = event("task_started", "first", turn_attribution={"turn_trigger": "composer"})
+        unkeyed = event("user_message", message=marker)
+        keyed = event("user_message", "first", message=marker)
+        other_keyed = event("user_message", "second", message=marker)
+        done = event("task_complete", "first")
+        other_done = event("task_complete", "second")
+        cases = (
+            ("missing-attribution", [event("task_started", "first"), keyed, done], True),
+            ("missing-attribution-marker-first", [keyed, event("task_started", "first"), done], True),
+            ("composer", [composer, keyed, done], False),
+            ("composer-marker-first", [keyed, composer, done], False),
+            ("null-attribution", [event("task_started", "first", turn_attribution=None), keyed, done], False),
+            ("missing-trigger", [event("task_started", "first", turn_attribution={}), keyed, done], False),
+            ("unknown-trigger", [event("task_started", "first", turn_attribution={"turn_trigger": "unknown"}),
+                                 keyed, done], False),
+            ("malformed-trigger", [event("task_started", "first", turn_attribution={"turn_trigger": ["queue"]}),
+                                   keyed, done], False),
+            ("contradictory-starts", [queued, keyed, composer, done], False),
+            ("two-keyed-owners", [queued, keyed, other_queued, other_keyed, done, other_done], False),
+            ("two-keyed-owners-reversed", [other_keyed, queued, keyed, other_queued, other_done, done], False),
+            ("inferred-then-keyed-owner", [queued, unkeyed, other_queued, other_keyed, other_done, done], False),
+            ("keyed-then-inferred-owner", [queued, other_keyed, unkeyed, other_queued, other_done, done], False),
+            ("ambiguous-unkeyed-then-keyed", [queued, other_queued, unkeyed, keyed, done], False),
+            ("duplicate-markers-same-owner", [queued, unkeyed, keyed, done], True),
+            ("keyed-owner-with-resolved-overlap", [queued, other_queued, keyed, done, other_done], True),
+            ("keyed-corroboration-after-overlap", [queued, unkeyed, other_queued, keyed, done, other_done], True),
+            ("matched-abort-keeps-historic-owner", [queued, keyed, event("turn_aborted", "first"),
+                                                   other_queued, other_keyed, other_done], False),
+        )
+        for case, records, expects_early_failure in cases:
+            with self.subTest(case=case):
+                self.make_fixture()
+                thread = self.create_for_archive()
+                self.writer = "active"
+                initial = self.slot.read_bytes()
+                execution = self.archive_with_delayed_readback(thread, records, request_id)
+                if expects_early_failure:
+                    result = self.receipt(execution, 6, "recovery_required", "archive_unconfirmed")
+                    self.assertTrue(result["bound"])
+                    self.assertEqual(self.get_field("archived", thread), 0)
+                    self.assertEqual(self.slot.read_bytes(), initial)
+                else:
+                    result = self.receipt(execution, 0, "archived")
+                    self.assertFalse(result["bound"])
+                    self.assertEqual(self.get_field("archived", thread), 1)
+
+    def test_self_archive_revalidates_the_complete_tail_before_early_failure(self):
+        request_id = "a" * 32
+        marker = f"[CODEX-BRIDGE-ARCHIVE:{request_id}] Archive this Codex Desktop chat."
+        event = self.archive_event
+        first = event("task_started", "first", turn_attribution={"turn_trigger": "queue"})
+        second = event("task_started", "second", turn_attribution={"turn_trigger": "queue"})
+        keyed = event("user_message", "first", message=marker)
+        other_keyed = event("user_message", "second", message=marker)
+        competing = event("user_message", message="Other user input")
+        done = event("task_complete", "first")
+        other_done = event("task_complete", "second")
+
+        def wire(*records):
+            return b"".join(json.dumps(record).encode("utf-8") + b"\n" for record in records)
+
+        clean = [first, keyed, done]
+        harmless = wire(event("token_count"))
+        cases = (
+            ("second-owner-in-snapshot", [first, second, keyed, done, other_keyed, other_done], (), None),
+            ("pending-keyed-owner-competes", [keyed, competing, first, done], (), None),
+            ("second-owner-during-settle", clean, ((0.1, wire(second, other_keyed, other_done)),), None),
+            ("competing-keyed-input-during-settle", clean,
+             ((0.1, wire(event("user_message", "first", message="Other user input"))),), None),
+            ("open-competitor-after-terminal", [first, second, keyed, done], (), None),
+            ("open-competitor-during-settle", clean, ((0.1, wire(second)),), None),
+            ("invalid-suffix", clean, ((0.0, b"{bad json}\n"),), None),
+            ("untyped-event-suffix", clean, ((0.0, wire({"type": "event_msg", "payload": {}})),), None),
+            ("partial-through-storage-confirmation", clean, ((0.1, harmless[:-1]),), None),
+            ("partial-resolves-during-settle", clean, ((0.1, harmless[:-1]), (0.4, harmless[-1:])), harmless),
+            ("resolved-competitor", [first, second, keyed, done, other_done], (), wire(other_done)),
+            ("clean", clean, (), wire(done)),
+        )
+        for case, records, writes, expected_suffix in cases:
+            with self.subTest(case=case):
+                self.make_fixture()
+                thread = self.create_for_archive()
+                self.writer = "active"
+                original = Path(self.get_field("rollout_path"))
+                initial = self.slot.read_bytes()
+                execution = self.archive_with_delayed_readback(
+                    thread, records, request_id, tail_writes=writes, archive_delay=0.9,
+                )
+                if expected_suffix is None:
+                    result = self.receipt(execution, 0, "archived")
+                    self.assertFalse(result["bound"])
+                    self.assertEqual(self.get_field("archived", thread), 1)
+                else:
+                    result = self.receipt(execution, 6, "recovery_required", "archive_unconfirmed")
+                    self.assertTrue(result["bound"])
+                    self.assertEqual(self.get_field("archived", thread), 0)
+                    self.assertEqual(self.slot.read_bytes(), initial)
+                    self.assertTrue(original.read_bytes().endswith(expected_suffix))
+
+    def test_self_archive_normalizes_user_records_and_keeps_the_historic_owner(self):
+        request_id = "a" * 32
+        marker = f"[CODEX-BRIDGE-ARCHIVE:{request_id}] Archive this Codex Desktop chat."
+        event = self.archive_event
+        first = event("task_started", "first", turn_attribution={"turn_trigger": "queue"})
+        second = event("task_started", "second", turn_attribution={"turn_trigger": "queue"})
+        keyed = event("user_message", "first", message=marker)
+        other_keyed = event("user_message", "second", message=marker)
+        competing = event("user_message", "first", message="Other request")
+        done = event("task_complete", "first")
+        other_done = event("task_complete", "second")
+        aborted = event("turn_aborted", "first")
+
+        def user_response(item_metadata):
+            return {"type": "response_item", "payload": {
+                "type": "message", "role": "user", "content": [{"type": "input_text", "text": marker}],
+                "internal_chat_message_metadata_passthrough": {
+                    "content_item_kinds": ["user.text"], "content_item_metadata": [item_metadata],
+                },
+            }}
+
+        def wire(*records):
+            return b"".join(json.dumps(record).encode("utf-8") + b"\n" for record in records)
+
+        response = user_response({"provenance": {"type": "user"}})
+        unkeyed = event("user_message", message=marker)
+        malformed = user_response({})
+        clean = [first, keyed, done]
+        disqualified = [first, keyed, competing, done]
+        cases = (
+            ("response-claims-sole-queue-turn", [first, response, done], (), True),
+            ("response-and-keyed-agree", [first, response, keyed, done], (), True),
+            ("keyed-and-response-agree", [first, keyed, response, done], (), True),
+            ("event-and-response-not-separate-owners", [first, unkeyed, response, done], (), True),
+            ("later-response-owner", [*clean, second, response, other_done], (), False),
+            ("later-event-owner", [*clean, second, unkeyed, other_done], (), False),
+            ("response-owner-during-settle", clean, ((0.1, wire(second, response, other_done)),), False),
+            ("disqualified-first-owner", [*disqualified, second, other_keyed, other_done], (), False),
+            ("disqualified-then-second-owner-in-append",
+             disqualified, ((0.1, wire(second, other_keyed, other_done)),), False),
+            ("reuse-after-claimed-abort", [first, keyed, competing, aborted, first, keyed, done], (), False),
+            ("malformed-response-with-marker", [first, keyed, malformed, done], (), False),
+        )
+        for case, records, writes, expects_early_failure in cases:
+            with self.subTest(case=case):
+                self.make_fixture()
+                thread = self.create_for_archive()
+                self.writer = "active"
+                initial = self.slot.read_bytes()
+                execution = self.archive_with_delayed_readback(thread, records, request_id, tail_writes=writes)
+                if expects_early_failure:
+                    result = self.receipt(execution, 6, "recovery_required", "archive_unconfirmed")
+                    self.assertTrue(result["bound"])
+                    self.assertEqual(self.get_field("archived", thread), 0)
+                    self.assertEqual(self.slot.read_bytes(), initial)
+                else:
+                    result = self.receipt(execution, 0, "archived")
+                    self.assertFalse(result["bound"])
+                    self.assertEqual(self.get_field("archived", thread), 1)
+
+    def test_self_archive_user_record_forms_share_turn_identity_rules(self):
+        request_id = "a" * 32
+        marker = f"[CODEX-BRIDGE-ARCHIVE:{request_id}] Archive this Codex Desktop chat."
+        event = self.archive_event
+        first = event("task_started", "first", turn_attribution={"turn_trigger": "queue"})
+        first_marker = event("user_message", "first", message=marker)
+        first_done = event("task_complete", "first")
+
+        def marker_record(form, identity, turn):
+            fields = {} if identity == "absent" else {"turn_id": turn if identity == "explicit" else 17}
+            if form == "event":
+                return {"type": "event_msg", "payload": {"type": "user_message", "message": marker, **fields}}
+            payload = {"type": "message", "role": "user", "content": marker,
+                       "internal_chat_message_metadata_passthrough": fields}
+            if form == "array":
+                payload["content"] = [{"type": "input_text", "text": marker}]
+                fields.update(content_item_kinds=["user.text"], content_item_metadata=[{"provenance": {"type": "user"}}])
+            return {"type": "response_item", "payload": payload}
+
+        forms = ("event", "string", "array")
+        cases = [(form, identity, context) for form in forms
+                 for identity in ("explicit", "absent", "invalid") for context in ("single", "second-owner")]
+        cases.extend((form, identity, "same-owner") for form in forms for identity in ("absent", "invalid"))
+        cases.extend((form, "explicit", "malformed-attribution") for form in forms)
+        for form, identity, context in cases:
+            with self.subTest(form=form, identity=identity, context=context):
+                self.make_fixture()
+                thread = self.create_for_archive()
+                self.writer = "active"
+                initial = self.slot.read_bytes()
+                turn = "second" if context == "second-owner" else "first"
+                attribution = {"turn_trigger": ["queue"] if context == "malformed-attribution" else "queue"}
+                records = [first, first_marker, first_done] if context == "second-owner" else []
+                records.append(event("task_started", turn, turn_attribution=attribution))
+                if context == "same-owner":
+                    records.append(first_marker)
+                records.extend((marker_record(form, identity, turn), event("task_complete", turn)))
+
+                execution = self.archive_with_delayed_readback(thread, records, request_id)
+                if identity != "invalid" and context in ("single", "same-owner"):
+                    result = self.receipt(execution, 6, "recovery_required", "archive_unconfirmed")
+                    self.assertTrue(result["bound"])
+                    self.assertEqual(self.get_field("archived", thread), 0)
+                    self.assertEqual(self.slot.read_bytes(), initial)
+                else:
+                    result = self.receipt(execution, 0, "archived")
+                    self.assertFalse(result["bound"])
+                    self.assertEqual(self.get_field("archived", thread), 1)
+
+    def test_self_archive_rechecks_rollout_after_prompt_assembly(self):
+        self.create_for_archive()
+        self.writer = "active"
+        original = Path(self.get_field("rollout_path"))
+        initial = self.slot.read_bytes()
+        program = bridge._desktop_relay_program
+
+        def assemble(claim):
+            script = program(claim)
+            self.append_archive_events(original, self.archive_event("task_started", "late"))
+            return script
+
+        with self.queue_process() as (child, calls):
+            child.wait.return_value = 17
+            with mock.patch.object(bridge, "_desktop_relay_program", side_effect=assemble) as build:
+                result = self.receipt(self.archive(), 1, "rejected", "rollout_unverified")
+            build.assert_called_once()
+            self.assertEqual(calls, [])
+        self.assertTrue(result["bound"])
+        self.assertNotIn("request_id", result)
+        self.assertEqual(self.slot.read_bytes(), initial)
+
+    def test_self_archive_preserves_binding_on_queue_wait_and_launch_uncertainty(self):
+        self.create_for_archive()
+        self.writer = "active"
+        initial = self.slot.read_bytes()
+        for failing_stage, exception, reason in (
+            ("wait", subprocess.TimeoutExpired("queue", 1), "timeout"),
+            ("wait", KeyboardInterrupt(), "interrupted"),
+            ("launch", KeyboardInterrupt(), "interrupted"),
+            ("launch", OSError("fixture launch failure"), "unsafe_or_unavailable"),
+        ):
+            with self.subTest(stage=failing_stage, reason=reason):
+                def interrupted(**kwargs):
+                    raise exception
+
+                effects = {failing_stage: interrupted}
+                with self.queue_process(**effects) as (_, calls):
+                    result = self.receipt(self.archive(), 6, "recovery_required", reason)
+                self.assertEqual(len(calls), 1)
+                self.assertTrue(result["bound"])
+                self.assertEqual(result["archive_path"], "self_archive")
+                self.assertIn(result["request_id"], calls[0][-1])
+                guidance = result["recovery"]["instruction"]
+                self.assertIn("Do not resend", guidance)
+                self.assertIn("send other work to the target", guidance)
+                self.assertIn("spawned descendant", guidance)
+                self.assertEqual(self.slot.read_bytes(), initial)
+
+    def test_self_archive_delayed_execution_after_timeout_can_only_clean_up_existing_archive(self):
+        thread = self.create_for_archive()
+        original = Path(self.get_field("rollout_path"))
+        self.writer = "active"
+        initial = self.slot.read_bytes()
+        with self.queue_process() as (_, calls):
+            uncertain = self.receipt(self.archive("--timeout", "0.5"), 6, "recovery_required", "timeout")
+            self.assertTrue(uncertain["bound"])
+            self.assertEqual(self.slot.read_bytes(), initial)
+            self.move_self_archived_rollout(original)
+            self.change("UPDATE threads SET archived=1, archived_at=1 WHERE id=?", (thread,))
+            self.writer = "idle"
+            recovered = self.receipt(self.archive(), 0, "archived")
+            self.assertEqual(recovered["archive_path"], "already_archived")
+            self.assertEqual(len(calls), 1)
+        self.assertFalse(self.state()["bound"])
+
+    def test_self_archive_reproves_rollout_after_wait_and_preserves_binding_on_change(self):
+        thread = self.create_for_archive()
+        original = Path(self.get_field("rollout_path"))
+        self.writer = "active"
+        initial = self.slot.read_bytes()
+        wait_for_storage = bridge._wait_self_archive
+
+        def wait(*, timeout):
+            self.move_self_archived_rollout(original)
+            self.change("UPDATE threads SET archived=1, archived_at=1 WHERE id=?", (thread,))
+            self.writer = "idle"
+            return 0
+
+        def replace_after_wait(*args):
+            wait_for_storage(*args)
+            archived = self.codex / "archived_sessions" / original.name
+            archived.write_text(json.dumps({"type": "session_meta", "payload": {"id": str(uuid.uuid4())}}) + "\n")
+
+        with self.queue_process(wait=wait) as (_, calls):
+            with mock.patch.object(bridge, "_wait_self_archive", side_effect=replace_after_wait):
+                self.receipt(self.archive(), 6, "recovery_required", "rollout_unverified")
+            self.assertEqual(len(calls), 1)
+        self.assertEqual(self.slot.read_bytes(), initial)
+
+    def test_self_archive_refuses_move_back_to_sessions_during_final_rollout_selection(self):
+        thread = self.create_for_archive()
+        original = Path(self.get_field("rollout_path"))
+        relocated = self.codex / "archived_sessions" / original.name
+        self.writer = "active"
+        initial = self.slot.read_bytes()
+        verify_archived_rollout = bridge._direct_archived_rollout
+        reads = 0
+
+        def wait(*, timeout):
+            self.move_self_archived_rollout(original)
+            self.change("UPDATE threads SET archived=1, archived_at=1 WHERE id=?", (thread,))
+            self.writer = "idle"
+            return 0
+
+        def roll_back(*args, **kwargs):
+            nonlocal reads
+            reads += 1
+            if reads == 2:
+                self.assertEqual(self.get_field("rollout_path"), str(original))
+                self.assertFalse(original.exists())
+                relocated.rename(original)
+            verify_archived_rollout(*args, **kwargs)
+
+        with self.queue_process(wait=wait) as (_, calls):
+            with mock.patch.object(bridge, "_direct_archived_rollout", side_effect=roll_back):
+                result = self.receipt(self.archive(), 6, "recovery_required", "rollout_unverified")
+            self.assertEqual(len(calls), 1)
+        self.assertEqual(reads, 2)
+        self.assertTrue(result["bound"])
+        self.assertTrue(original.is_file())
+        self.assertFalse(relocated.exists())
+        self.assertEqual(self.slot.read_bytes(), initial)
+
+    def test_self_archive_bounds_final_namespace_contention_and_keeps_binding(self):
+        thread = self.create_for_archive()
+        original = Path(self.get_field("rollout_path"))
+        self.writer = "active"
+        initial = self.slot.read_bytes()
+        with contextlib.ExitStack() as competitor:
+            def wait(*, timeout):
+                competitor.enter_context(bridge._namespace_lock(self.runtime, nonblocking=True))
+                self.move_self_archived_rollout(original)
+                self.change("UPDATE threads SET archived=1, archived_at=1 WHERE id=?", (thread,))
+                self.writer = "idle"
+                return 0
+
+            with self.queue_process(wait=wait) as (_, calls):
+                result = self.receipt(self.archive("--timeout", "0.5"), 6, "recovery_required", "timeout")
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(result["bound"])
+            self.assertEqual(self.slot.read_bytes(), initial)
+
+    def test_archive_refuses_open_turn_unknown_writer_queue_and_inflight(self):
         thread = self.create_for_archive()
         before = len(self.events())
-        for writer in ("active", "probe_failed"):
+        initial = self.slot.read_bytes()
+        self.append_archive_events(Path(self.get_field("rollout_path")), self.archive_event("task_started", "open"))
+        self.writer = "active"
+        self.receipt(self.archive(), 1, "rejected", "turn_in_progress")
+        for writer in ("unknown", "probe_failed"):
             self.writer = writer
             receipt = self.receipt(self.archive(), 1, "rejected", "target_busy")
             self.assertIn("Switch away", receipt["detail"])
             self.assertNotIn("--via", receipt["detail"])
-        self.writer = "idle"
+        self.writer = "active"
         queue = self.codex / "queue_1.sqlite"
         queue.unlink()
         self.receipt(self.archive(), 1, "rejected", "queue_unavailable")
         _seed_queue_db(self.codex, [("queued-fixture", thread, "{}", 1)])
         self.receipt(self.archive(), 1, "rejected", "queue_busy")
+        self.assertEqual(self.slot.read_bytes(), initial)
         _seed_queue_db(self.codex, [])
         self.slot.write_text(json.dumps({**self.state(), "in_flight_rounds": {"round-001": {"round_id": "round-001"}}}))
         self.receipt(self.archive(), 1, "rejected", "in_flight")
@@ -1396,14 +2467,7 @@ class DesktopDirectTests(unittest.TestCase):
 
     def test_archive_rechecks_idle_before_mutation(self):
         self.create_for_archive()
-        real_gate = bridge._direct_idle
-
-        def become_active(home, thread):
-            result = real_gate(home, thread)
-            self.writer = "active"
-            return result
-
-        with mock.patch.object(bridge, "_direct_idle", side_effect=become_active):
+        with mock.patch.object(bridge, "_direct_writer_state", side_effect=["idle", "active"]):
             self.receipt(self.archive(), 1, "rejected", "target_busy")
         self.assertEqual(self.methods(), ["initialize", "initialized", "thread/start", "initialize", "initialized"])
         self.assertTrue(self.state()["bound"])
