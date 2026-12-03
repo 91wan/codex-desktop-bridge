@@ -164,6 +164,8 @@ bridge dispatch --project example-project --round-id ROUND_ID --dry-run --json
 
 A prepared round keeps its profile snapshot in `round_meta.json`. Edits to a source profile apply to future rounds. `--dry-run` checks the current binding, round and quota, then shows the exact message for the preview token. An automatically selected round ID and the preview token are provisional. After reviewing the preview, run the dispatch command without `--dry-run` to send it.
 
+Both `dispatch` and `dispatch --dry-run` refuse with exit `1` if the bound rollout has an active or unresolved open turn. This includes a turn Desktop resumed after a restart or a manual continuation. With `--json`, the response has reason `active_turn_in_progress`, `active_turn_*` fields, and an attach command. Use `bridge watch --project PROJECT --attach-active` to follow the existing turn, or pass `--allow-queue-while-active` to dispatch if you intend to queue behind it.
+
 ### Safety guardrails
 
 - Bind the intended workspace and live chat before dispatch. Keep task Markdown and diagnostic output local unless you have reviewed what you intend to share.
@@ -347,6 +349,8 @@ bridge dispatch --project example-project --round-id ROUND_ID --dry-run --json
 ```
 
 已准备轮次的工作流快照保存在 `round_meta.json`，修改配置原件会影响之后的轮次。`--dry-run` 核对当前绑定、轮次和配额，再显示该预览令牌对应的实际消息文本。自动选出的轮次 ID 和预览令牌都是暂定值。确认预览后，去掉 `--dry-run` 即可派发。
+
+如果绑定的 rollout 中有活动轮次，或仍有未判明是否结束的轮次，`dispatch` 与 `dispatch --dry-run` 默认返回退出码 `1`。Desktop 重启后自动续跑或手动继续都可能触发此保护。`--json` 会返回原因 `active_turn_in_progress`、`active_turn_*` 字段和接管命令。用 `bridge watch --project PROJECT --attach-active` 跟踪当前轮次。确需在其后排队时，给 `dispatch` 加上 `--allow-queue-while-active`。
 
 ### 安全边界
 

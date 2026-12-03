@@ -83,7 +83,7 @@ try:
 except ImportError:  # Python 3.10
     tomllib = None
 
-BRIDGE_VERSION = "2.2.5"
+BRIDGE_VERSION = "2.2.6"
 SIDEBAR_BADGE_RUNNING = "🟢 "
 SIDEBAR_BADGE_ERROR = "🔴 "
 _SIDEBAR_REQUEST_TIMEOUT = 1.5
@@ -2042,7 +2042,7 @@ def _rollout_timestamp(iso_timestamp: Any, epoch: Any) -> Optional[str]:
         return None
 
 
-def _rollout_turn_events(fd: int, limit: int) -> Iterator[tuple[int, dict[str, Any], str, bytes]]:
+def _rollout_turn_events(fd: int, limit: int, *, strict: bool = False) -> Iterator[tuple[int, dict[str, Any], str, bytes]]:
     """Stream complete lifecycle events in a fixed prefix of an open rollout."""
     splitter = ChunkLineSplitter()
     read_offset = line_offset = 0
@@ -2053,33 +2053,55 @@ def _rollout_turn_events(fd: int, limit: int) -> Iterator[tuple[int, dict[str, A
         read_offset += len(chunk)
         for line, length in splitter.feed_with_lengths(chunk):
             offset, line_offset = line_offset, line_offset + length
-            if not any(event in line for event in (
+            if not strict and not any(event in line for event in (
                 b"task_started", b"turn_started", b"task_complete", b"turn_complete", b"turn_aborted",
             )):
                 continue
             try:
-                obj = json.loads(line.decode("utf-8", errors="replace"))
-            except (ValueError, RecursionError):
+                obj = _strict_json(line.decode("utf-8")) if strict else json.loads(line.decode("utf-8", errors="replace"))
+            except (ValueError, RecursionError) as exc:
+                if strict:
+                    raise ValueError(f"Malformed rollout JSON at byte {offset}.") from exc
                 continue
+            if strict and (
+                not isinstance(obj, dict) or not isinstance(obj.get("type"), str) or not obj["type"]
+                or not isinstance(obj.get("payload"), dict)
+            ):
+                raise ValueError(f"Malformed rollout record at byte {offset}.")
             if not isinstance(obj, dict) or obj.get("type") != "event_msg":
                 continue
             payload = obj.get("payload")
             event = _rollout_event_type(payload.get("type")) if isinstance(payload, dict) else None
+            if strict and not event:
+                raise ValueError(f"Malformed rollout event at byte {offset}.")
             if event == "task_started" or event in _ROLLOUT_TERMINAL_EVENTS:
+                turn_id = payload.get("turn_id")
+                if strict and turn_id is not None and not isinstance(turn_id, str):
+                    raise ValueError(f"Malformed rollout turn ID at byte {offset}.")
                 yield offset, obj, event, line
+    if strict and line_offset != limit:
+        raise OSError("Rollout changed at the captured line boundary during the scan.")
 
 
 @contextlib.contextmanager
-def _open_rollout_snapshot(path: Path) -> Iterator[tuple[int, int]]:
+def _open_rollout_snapshot(path: Path, *, no_symlinks: bool = False) -> Iterator[tuple[int, int]]:
     # O_NONBLOCK prevents a FIFO or device substituted at the path from hanging discovery.
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-    try:
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    with contextlib.ExitStack() as closer:
+        if no_symlinks:
+            path = _platform_path(path.absolute())
+            try:
+                parent = closer.enter_context(_desktop_parent_fd(Path(path.anchor), path))
+                fd = os.open(path.name, flags | os.O_NOFOLLOW, dir_fd=parent)
+            except OSError as exc:
+                raise OSError(f"Rollout must be a readable regular file: {path} ({exc})") from exc
+        else:
+            fd = os.open(path, flags)
+        closer.callback(os.close, fd)
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"Rollout must be a readable regular file: {path}")
         yield fd, info.st_size
-    finally:
-        os.close(fd)
 
 
 @dataclass(frozen=True)
@@ -2199,9 +2221,9 @@ class _OpenRolloutHistory:
         return closed
 
 
-def _scan_open_rollout_turns(fd: int, limit: int) -> _OpenRolloutHistory:
+def _scan_open_rollout_turns(fd: int, limit: int, *, strict: bool = False) -> _OpenRolloutHistory:
     history = _OpenRolloutHistory()
-    for offset, obj, event, line in _rollout_turn_events(fd, limit):
+    for offset, obj, event, line in _rollout_turn_events(fd, limit, strict=strict):
         if event == "task_started":
             history.start(obj, offset, line)
         else:
@@ -2210,7 +2232,7 @@ def _scan_open_rollout_turns(fd: int, limit: int) -> _OpenRolloutHistory:
 
 
 def scan_history_state_before_offset(
-    rollout_path: Path, limit_offset: int, *, fd: Optional[int] = None,
+    rollout_path: Path, limit_offset: int, *, fd: Optional[int] = None, require_complete: bool = False,
 ) -> tuple[set[str], list[tuple[dict[str, Any], set[str]]]]:
     """Reconstruct keyed turns and unresolved anonymous aborts strictly before the cursor."""
     active: set[str] = set()
@@ -2235,7 +2257,8 @@ def scan_history_state_before_offset(
                     elif len(active) > 1:
                         pending_null_aborts.append((obj, set(active)))
     except OSError:
-        pass
+        if require_complete:
+            raise
     return active, pending_null_aborts
 
 
@@ -8865,20 +8888,15 @@ def _resolve_rollout_path(codex_home: Path, thread_id: str, recorded_path: str, 
     raise FileNotFoundError(f"Rollout file missing for thread {thread_id}: {rpath}")
 
 
-def _readable_dispatch_rollout(codex_home: Path, thread_id: str, recorded_path: str) -> Path:
-    path = _resolve_rollout_path(codex_home, thread_id, recorded_path)
-    error = f"Rollout must be a readable regular file for thread {thread_id}: {path}"
+def _dispatch_rollout_path(codex_home: Path, thread_id: str, recorded_path: str) -> Path:
+    path = Path(recorded_path)
     try:
-        if not stat.S_ISREG(path.stat().st_mode):
-            raise ValueError(error)
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise ValueError(error)
-        finally:
-            os.close(fd)
-    except OSError as exc:
-        raise ValueError(error) from exc
+        info = path.lstat()
+    except FileNotFoundError:
+        path = _resolve_rollout_path(codex_home, thread_id, recorded_path)
+        info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"Rollout must be a readable regular file for thread {thread_id}: {path}")
     return path
 
 
@@ -8915,17 +8933,39 @@ def _make_checkpoint_callback(
     return _on_checkpoint
 
 
+@dataclass(frozen=True)
+class _RolloutBoundary:
+    offset: int
+    fingerprint: dict[str, Any]
+    active: set[str]
+    pending_null_aborts: list[tuple[dict[str, Any], set[str]]]
+    history: Optional[_OpenRolloutHistory]
+
+
 def _capture_rollout_boundary(
-    path: Path, raw_offset: Optional[int] = None,
-) -> tuple[int, dict[str, Any], set[str], list[tuple[dict[str, Any], set[str]]]]:
+    path: Path, raw_offset: Optional[int] = None, *, inspect_open_turns: bool = False,
+) -> _RolloutBoundary:
     """Capture the cursor and the state preceding it from the same log generation."""
-    with path.open("rb") as stream:
-        fd = stream.fileno()
-        end = os.fstat(fd).st_size if raw_offset is None else raw_offset
-        offset = _line_boundary_on_fd(fd, end)
+    with _open_rollout_snapshot(path, no_symlinks=inspect_open_turns) as (fd, size):
+        offset = _line_boundary_on_fd(fd, size if raw_offset is None else raw_offset)
         fingerprint = compute_fd_fingerprint(fd, offset)
-        active, pending = scan_history_state_before_offset(path, offset, fd=fd)
-        return offset, fingerprint, active, pending
+        history = _scan_open_rollout_turns(fd, offset, strict=True) if inspect_open_turns else None
+        active, pending = scan_history_state_before_offset(path, offset, fd=fd, require_complete=inspect_open_turns)
+        if inspect_open_turns and (
+            os.fstat(fd).st_size < size or fingerprint["offset"] != offset or not verify_fd_fingerprint(fd, fingerprint)
+        ):
+            raise OSError("Rollout changed while verifying the dispatch boundary.")
+        return _RolloutBoundary(offset, fingerprint, active, pending, history)
+
+
+def _require_dispatch_rollout_identity(path: Path, fingerprint: dict[str, Any]) -> None:
+    # A descriptor can still verify after its directory entry was replaced.
+    path = _platform_path(path.absolute())
+    with _desktop_parent_fd(Path(path.anchor), path) as parent:
+        info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+    if (not stat.S_ISREG(info.st_mode) or info.st_size < fingerprint["offset"]
+            or (info.st_dev, info.st_ino) != (fingerprint["dev"], fingerprint["ino"])):
+        raise OSError(f"Rollout path changed after the dispatch snapshot: {path}")
 
 
 def _open_active_turn_watch(
@@ -9168,7 +9208,7 @@ def _plan_dispatch(
                 "(must be confirmed `idle`). Drop `--allow-resume` when Codex Desktop is running."
             )
 
-    rollout_path = _readable_dispatch_rollout(codex_home, thread_id, state["rollout_path"])
+    rollout_path = _dispatch_rollout_path(codex_home, thread_id, state["rollout_path"])
     nonce = uuid.uuid4().hex[:8]
     run_token = f"{quote(args.project, safe='')}:{quote(round_id, safe='')}:{nonce}"
     body = args.raw_message or MODE_PROMPTS[mode].format(task_path=task_path, report_path=report_path)
@@ -9198,6 +9238,36 @@ def _print_dispatch_preview(args: argparse.Namespace, plan: DispatchPlan) -> Non
         print(plan.message)
 
 
+def _guard_dispatch_active_turn(
+    args: argparse.Namespace, plan: DispatchPlan, history: Optional[_OpenRolloutHistory],
+) -> None:
+    assert history is not None
+    # Keep the legacy cursor fields for replay. Admission uses the decoded history
+    # so an already-resolved abort in that cursor cannot block a fresh dispatch.
+    pending_aborts = sum(obj["payload"]["type"] == "turn_aborted" for obj, _ in history.pending)
+    if getattr(args, "allow_queue_while_active", False) or not (history.count or pending_aborts):
+        return
+    active_turns = sorted(turn_id for turn_id in history.active if isinstance(turn_id, str))
+    count = max(history.count, len(active_turns))
+    latest = history.latest()
+    turn_id = latest.turn_id if latest is not None else None
+    started_at = latest.started_at if latest is not None else None
+    attach = f"bridge.py watch --project {shlex.quote(args.project)} --attach-active"
+    facts = [f"count={count}"]
+    if turn_id is not None:
+        facts.append(f"id={turn_id!r}")
+    if started_at is not None:
+        facts.append(f"started_at={started_at}")
+    raise DesktopTaskError(
+        "active_turn_in_progress",
+        f"The bound rollout already has an active or unresolved open turn ({', '.join(facts)}). "
+        f"Use `{attach}` or pass --allow-queue-while-active to queue behind it.",
+        project=args.project, thread_id=plan.thread_id, active_turn_count=count,
+        active_turn_id=turn_id, active_turn_started_at=started_at, active_turns=active_turns,
+        pending_null_abort_count=pending_aborts, attach_command=f"{attach} --json",
+    )
+
+
 def cmd_dispatch(args: argparse.Namespace) -> int:
     started_monotonic = time.monotonic()
     bridges_dir = args.bridges_dir
@@ -9221,23 +9291,29 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                 # Earlier bridge versions dispatched some rounds without round metadata.
                 profile_metadata = {}
         profile = _round_profile(bridges_dir, state, args.profile, profile_metadata)
+        planned_state = deepcopy(state)
+        needs_reconciliation = reconcile_project_state_unlocked(
+            bridges_dir, args.project, planned_state, write=False, keep_preview=True,
+        )
+        plan = _plan_dispatch(args, pdir, planned_state, selected, metadata, profile)
         if args.dry_run:
-            if reconcile_project_state_unlocked(bridges_dir, args.project, state, write=False):
+            boundary = _capture_rollout_boundary(plan.rollout_path, inspect_open_turns=True)
+            _guard_dispatch_active_turn(args, plan, boundary.history)
+            _require_dispatch_rollout_identity(plan.rollout_path, boundary.fingerprint)
+            if needs_reconciliation:
                 raise RuntimeError("Project state needs reconciliation; run status before previewing dispatch.")
-        else:
-            reconcile_project_state_unlocked(bridges_dir, args.project, state)
-        plan = _plan_dispatch(args, pdir, state, selected, metadata, profile)
-        if args.dry_run:
             _print_dispatch_preview(args, plan)
             return 0
 
-        dispatch_meta, codex_bin = _reserve_dispatch(args, plan, state, metadata)
+        dispatch_meta, codex_bin = _reserve_dispatch(
+            args, plan, state, metadata, needs_reconciliation=needs_reconciliation,
+        )
     return _run_dispatch(args, plan, dispatch_meta, codex_bin, started_monotonic=started_monotonic)
 
 
 def _reserve_dispatch(
     args: argparse.Namespace, plan: DispatchPlan, state: dict[str, Any],
-    metadata: Optional[dict[str, Any]], *, deadline: Optional[float] = None,
+    metadata: Optional[dict[str, Any]], *, deadline: Optional[float] = None, needs_reconciliation: bool = False,
 ) -> tuple[dict[str, Any], str]:
     bridges_dir = args.bridges_dir
     round_id, rdir = plan.round_id, plan.round_dir
@@ -9246,21 +9322,26 @@ def _reserve_dispatch(
     task_path, report_path = plan.task_path, plan.report_path
     run_token = plan.run_token
     rework_batch_key = plan.rework_batch_key
-    codex_bin = find_codex_binary()
     rollout_path = plan.rollout_path
-    state["rollout_path"] = str(rollout_path)
 
-    pre_head = capture_git_head(repo_path)
     relay = (metadata or {}).get("desktop_relay")
     if relay is not None and os.path.lexists(report_path):
         raise DesktopTaskError("report_exists", "A dedicated relay round must start without a report.")
+    pre_head = capture_git_head(repo_path)
     report_before_meta = ({"exists": False, "size": 0, "non_empty": False, "sha256": None}
                           if relay is not None else stat_file_digest(report_path))
-    start_offset, start_fp, pre_active_set, pre_pending_aborts = _capture_rollout_boundary(rollout_path)
-    if relay is not None and (pre_active_set or pre_pending_aborts):
+    boundary = _capture_rollout_boundary(rollout_path, inspect_open_turns=relay is None)
+    if relay is None:
+        _guard_dispatch_active_turn(args, plan, boundary.history)
+    elif boundary.active or boundary.pending_null_aborts:
         raise DesktopTaskError("launcher_busy", "The Desktop launcher rollout has an active or unresolved turn.")
-    pre_active_turns = sorted(pre_active_set)
-    pre_pending_aborts_ser = serialize_pending_null_aborts(pre_pending_aborts)
+
+    codex_bin = find_codex_binary()
+    if relay is None:
+        _require_dispatch_rollout_identity(rollout_path, boundary.fingerprint)
+    if needs_reconciliation:
+        reconcile_project_state_unlocked(bridges_dir, args.project, state)
+    state["rollout_path"] = str(rollout_path)
     if metadata is None:
         _write_json_atomic(rdir / "round_meta.json", {
             "project": args.project, "round_id": round_id, "mode": effective_mode, "batch_id": effective_batch_id,
@@ -9291,10 +9372,10 @@ def _reserve_dispatch(
         "rollout_path": str(rollout_path),
         "repo_path": repo_path,
         "codex_home": str(codex_home),
-        "start_offset": start_offset,
-        "start_fingerprint": start_fp,
-        "pre_active_turns": pre_active_turns,
-        "pre_pending_null_aborts": pre_pending_aborts_ser,
+        "start_offset": boundary.offset,
+        "start_fingerprint": boundary.fingerprint,
+        "pre_active_turns": sorted(boundary.active),
+        "pre_pending_null_aborts": serialize_pending_null_aborts(boundary.pending_null_aborts),
         "run_token": run_token,
         "target_turn_id": None,
         "checkpoint": None,
@@ -9348,7 +9429,8 @@ def _run_dispatch(
 
     with contextlib.ExitStack() as cleanup:
         cleanup.callback(follower.close)
-        follower.open()
+        if relay is not None:
+            follower.open()
         previous_sigterm = signal.signal(signal.SIGTERM, _exit_on_signal)
         cleanup.callback(signal.signal, signal.SIGTERM, previous_sigterm)
         cmd = [codex_bin, "queue", "--thread", thread_id, "--message", trigger_msg]
@@ -9360,9 +9442,29 @@ def _run_dispatch(
 
         qres: Optional[subprocess.CompletedProcess[str]] = None
         queue_exc: Optional[Exception] = None
+        rollout_refusal: Optional[RuntimeError] = None
         remaining = deadline - time.monotonic() if deadline is not None else 30.0
         expired_before_queue = remaining <= 0
-        if expired_before_queue:
+        if relay is None:
+            try:
+                with _open_rollout_snapshot(rollout_path, no_symlinks=True) as (fd, _):
+                    follower.open(snapshot_fd=fd)
+                    size = os.fstat(fd).st_size
+                    if size > start_offset:
+                        offset = _line_boundary_on_fd(fd, size)
+                        if offset > start_offset:
+                            history = _scan_open_rollout_turns(fd, offset, strict=True)
+                            _guard_dispatch_active_turn(args, plan, history)
+                _require_dispatch_rollout_identity(rollout_path, start_fp)
+            except DesktopTaskError as exc:
+                rollout_refusal = DesktopTaskError(
+                    exc.reason, f"{exc} The dispatch reservation was rejected before queueing.", **exc.fields,
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                rollout_refusal = RuntimeError(f"Dispatch rollout could not be verified before queueing: {exc}")
+        if rollout_refusal is not None:
+            queue_exc = rollout_refusal
+        elif expired_before_queue:
             queue_exc = DesktopTaskError("timeout", "The Desktop relay deadline expired before queuing.")
         else:
             try:
@@ -9380,7 +9482,7 @@ def _run_dispatch(
         queue_failed = queue_exc is not None or (qres is not None and qres.returncode != 0)
         probe = TurnWatchState(run_token=run_token)
         qstate = "unavailable"
-        if queue_failed and not queued_msg_id:
+        if queue_failed and not queued_msg_id and rollout_refusal is None:
             qstate, queued_msg_id = _observe_round_queue(
                 bridges_dir, args.project, round_id, rdir, codex_home, thread_id, run_token
             )
@@ -9405,7 +9507,7 @@ def _run_dispatch(
             effective_phase = current["phase"]
             if effective_phase not in ("finalized", "rejected"):
                 queued_msg_id = queued_msg_id or current.get("queued_message_id")
-                if queue_failed and not queued_msg_id and not probe.saw_target_marker:
+                if queue_failed and not queued_msg_id and not probe.saw_target_marker and rollout_refusal is None:
                     qstate, queued_msg_id = check_target_queue_state(codex_home, thread_id, None, run_token)
                 accepted = (
                     not queue_failed or queued_msg_id or probe.saw_target_marker
@@ -9419,7 +9521,8 @@ def _run_dispatch(
                     # its reservation only for a pre-exec failure or an explicit refusal.
                     launch_failed = expired_before_queue or isinstance(queue_exc, (FileNotFoundError, PermissionError))
                     refused = qres is not None and _queue_command_rejected(qres, thread_id)
-                    effective_phase = "rejected" if qstate == "absent" and (launch_failed or refused) else "unknown"
+                    proven_rejection = rollout_refusal is not None or (qstate == "absent" and (launch_failed or refused))
+                    effective_phase = "rejected" if proven_rejection else "unknown"
 
                 current["phase"] = effective_phase
                 current["queued_message_id"] = queued_msg_id
@@ -9443,6 +9546,8 @@ def _run_dispatch(
             dispatch_meta = current
 
         if effective_phase == "rejected":
+            if isinstance(rollout_refusal, DesktopTaskError):
+                raise rollout_refusal
             raise RuntimeError(f"Queue rejected {round_id!r}: {current.get('queue_error', '')}")
         if effective_phase == "unknown":
             print(
@@ -9835,7 +9940,9 @@ def cmd_watch(args: argparse.Namespace, *, deadline: Optional[float] = None) -> 
         repo_path = state.get("repo_path")
         rollout_path = _resolve_rollout_path(codex_home, thread_id, state["rollout_path"])
         if not attach_active:
-            start_offset, start_fp, pa, pna = _capture_rollout_boundary(rollout_path, args.from_offset)
+            boundary = _capture_rollout_boundary(rollout_path, args.from_offset)
+            start_offset, start_fp = boundary.offset, boundary.fingerprint
+            pa, pna = boundary.active, boundary.pending_null_aborts
         run_token = None
         queued_msg_id = None
         dispatch_phase = "watch"
@@ -10074,6 +10181,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_disp.add_argument("--raw-message", help="Send a short raw message with the default profile (disallowed on prepared design/review rounds)")
     p_disp.add_argument("--dry-run", action="store_true", help="Preview validation and queue message without writing or sending anything")
     p_disp.add_argument(
+        "--allow-queue-while-active", action="store_true",
+        help="Allow queuing a new message even when the rollout already has an active or unresolved open turn",
+    )
+    p_disp.add_argument(
         "--allow-repo-mismatch",
         action="store_true",
         help="Explicitly allow dispatching a prepared round onto a different rebound repository",
@@ -10128,7 +10239,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(detail, file=sys.stderr)
         return 130
     except Exception as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        if (args.command == "dispatch" and args.json and isinstance(exc, DesktopTaskError)
+                and exc.reason == "active_turn_in_progress"):
+            print(json.dumps({"status": "rejected", "reason": exc.reason, **exc.fields, "detail": str(exc)},
+                             ensure_ascii=False, indent=2))
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
 

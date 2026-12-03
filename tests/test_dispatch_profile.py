@@ -89,7 +89,7 @@ class DispatchProfileTests(unittest.TestCase):
             ))
             if dry:
                 for name in (
-                    "find_codex_binary", "_probe_codex_cli", "capture_git_head", "_capture_rollout_boundary",
+                    "find_codex_binary", "_probe_codex_cli", "capture_git_head",
                     "_write_json_atomic", "_write_state_unlocked", "_write_task_atomic", "RolloutFollower",
                 ):
                     guard(bridge, name, stack)
@@ -154,6 +154,18 @@ class DispatchProfileTests(unittest.TestCase):
     @staticmethod
     def receipt_write(path, data):
         path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    def append_rollout(self, *payloads):
+        with self.rollout.open("ab") as stream:
+            for payload in payloads:
+                event = {"type": "event_msg", "timestamp": "2026-01-01T00:00:00Z", "payload": payload}
+                stream.write(json.dumps(event).encode("utf-8") + b"\n")
+
+    def active_rollout_replacement(self):
+        replacement = self.base / "replacement.jsonl"
+        record = {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "resumed"}}
+        replacement.write_bytes(self.rollout.read_bytes() + json.dumps(record).encode("utf-8") + b"\n")
+        return replacement
 
     def assert_readonly_rejection(self, command, *options, contains=None):
         before = tree_image(self.base)
@@ -478,6 +490,330 @@ class DispatchProfileTests(unittest.TestCase):
         self.assertEqual(self.invoke("unbind").rc, 0)
         self.assert_dry_rejection("--task-text", "Must stay in memory", contains="unbound")
 
+    def test_active_dispatch_rejects_keyless_openings_and_pending_null_aborts(self):
+        initial = self.rollout.read_bytes()
+        cases = (
+            ([{"type": "task_started"}], 1, "2026-01-01T00:00:00Z", [], 0),
+            ([{"type": "task_started", "turn_id": "z"}, {"type": "task_started", "turn_id": "a"},
+              {"type": "turn_aborted", "turn_id": None}], 2, None, ["a", "z"], 1),
+        )
+        for events, count, started_at, candidates, pending in cases:
+            with self.subTest(events=events):
+                self.rollout.write_bytes(initial)
+                self.append_rollout(*events)
+                result = self.assert_readonly_rejection("dispatch", "--task-text", "Fixture", "--json")
+                self.assertEqual((result.rc, result.stderr, result.calls), (1, "", []))
+                rejection = json.loads(result.stdout)
+                self.assertEqual(rejection["reason"], "active_turn_in_progress")
+                self.assertEqual(rejection["active_turn_count"], count)
+                self.assertIsNone(rejection["active_turn_id"])
+                self.assertEqual(rejection["active_turn_started_at"], started_at)
+                self.assertEqual(rejection["active_turns"], candidates)
+                self.assertEqual(rejection["pending_null_abort_count"], pending)
+
+    def test_active_dispatch_preview_refuses_unless_explicitly_allowed(self):
+        self.append_rollout({"type": "task_started", "turn_id": "fixture-active"})
+        for json_output in (False, True):
+            with self.subTest(json_output=json_output):
+                options = ("--task-text", "Preview fixture")
+                result = self.dry(*options, json_output=json_output)
+                self.assertEqual((result.rc, result.calls), (1, []))
+                if json_output:
+                    self.assertEqual(result.stderr, "")
+                    self.assertEqual(json.loads(result.stdout)["reason"], "active_turn_in_progress")
+                else:
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("fixture-active", result.stderr)
+                    self.assertIn("watch --project batch --attach-active", result.stderr)
+                preview = self.dry(*options, "--allow-queue-while-active", json_output=json_output)
+                self.assertEqual((preview.rc, preview.stderr, preview.calls), (0, "", []))
+                self.assertIn("AGY-BRIDGE-RUN", preview.stdout)
+
+    def test_active_dispatch_opt_in_preserves_the_pre_dispatch_boundary(self):
+        self.append_rollout(
+            {"type": "task_started", "turn_id": "z"},
+            {"type": "task_started", "turn_id": "a"},
+            {"type": "turn_aborted", "turn_id": None},
+        )
+        boundary = self.rollout.stat().st_size
+        with self.rollout.open("ab") as stream:
+            stream.write(b'{"type":"event_msg","payload":{"type":"task_started","turn_id":"partial"}}')
+        result = self.live("--task-text", "Queue intentionally", "--allow-queue-while-active", "--json")
+        receipt = self.json_ok(result)["dispatch"]
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(receipt["queued_message_id"], self.queue_id)
+        self.assertEqual(receipt["start_offset"], boundary)
+        self.assertEqual(receipt["pre_active_turns"], ["a", "z"])
+        self.assertEqual(receipt["pre_pending_null_aborts"], [{
+            "candidates": ["a", "z"],
+            "event": {"type": "event_msg", "timestamp": "2026-01-01T00:00:00Z",
+                      "payload": {"type": "turn_aborted", "turn_id": None}},
+        }])
+
+    def test_active_dispatch_allows_prior_completed_aborted_and_errored_turns(self):
+        initial = self.rollout.read_bytes()
+        for terminal in (
+            {"type": "task_complete"},
+            {"type": "turn_aborted", "reason": "interrupted"},
+            {"type": "task_complete", "error": {"code": "fixture_limit", "message": "Fixture error"}},
+        ):
+            with self.subTest(terminal=terminal):
+                self.rollout.write_bytes(initial)
+                self.append_rollout({"type": "task_started", "turn_id": "previous"}, {**terminal, "turn_id": "previous"})
+                result = self.live("--task-text", "Fixture after terminal", "--json")
+                self.assertEqual(self.json_ok(result)["dispatch"]["pre_active_turns"], [])
+                self.assertEqual(len(result.calls), 1)
+
+    def test_active_dispatch_allows_closed_anonymous_turn_with_empty_start_id(self):
+        self.append_rollout({"type": "task_started", "turn_id": ""}, {"type": "task_complete"})
+        result = self.live("--task-text", "Fixture after anonymous terminal", "--json")
+        self.assertEqual(self.json_ok(result)["dispatch"]["queued_message_id"], self.queue_id)
+        self.assertEqual(len(result.calls), 1)
+
+    def test_active_dispatch_allows_resolved_abort_with_empty_id_or_escaped_terminal(self):
+        initial = self.rollout.read_bytes()
+        cases = (
+            ({"type": "task_started", "turn_id": ""}, {"type": "task_complete"},
+             {"type": "task_started", "turn_id": "a"}, {"type": "turn_aborted"}),
+            ({"type": "task_started", "turn_id": "a"}, {"type": "task_started", "turn_id": "b"},
+             {"type": "turn_aborted"}, {"type": "task_complete", "turn_id": "a"}),
+        )
+        for index, events in enumerate(cases):
+            with self.subTest(events=events):
+                self.rollout.write_bytes(initial)
+                self.append_rollout(*events)
+                if index == 1:
+                    self.rollout.write_bytes(self.rollout.read_bytes().replace(b"task_complete", br"task\u005fcomplete"))
+                options = ("--task-text", "Fixture after resolved abort")
+                self.json_ok(self.dry(*options))
+                result = self.live(*options, "--json")
+                self.assertEqual(self.json_ok(result)["dispatch"]["queued_message_id"], self.queue_id)
+                self.assertEqual(len(result.calls), 1)
+
+    def test_active_dispatch_preserves_prepared_rework_and_allows_retry(self):
+        self.bound("--max-auto-loops", "1")
+        rid = self.prepare("--mode", "impl", "--batch-id", "rework")["round_id"]
+        self.append_rollout({"type": "task_started", "turn_id": "fixture-active"})
+        options = ("--round-id", rid, "--rework", "--task-text", "Updated fixture task", "--json")
+        result = self.assert_readonly_rejection("dispatch", *options)
+        self.assertEqual((result.rc, result.calls), (1, []))
+        self.assertEqual(json.loads(result.stdout)["reason"], "active_turn_in_progress")
+        self.assertFalse(self.round_meta(rid).with_name("dispatch.json").exists())
+
+        self.append_rollout({"type": "task_complete", "turn_id": "fixture-active"})
+        receipt = self.json_ok(self.live(*options))["dispatch"]
+        state = self.receipt_read(self.state)
+        self.assertEqual(state["batch_rework_tokens"], {"rework": [receipt["run_token"]]})
+        self.assertEqual(state["batch_loops"], {"rework": 1})
+        self.assertEqual(self.round_meta(rid).with_name("task.md").read_text(), "Updated fixture task")
+
+    def test_active_dispatch_does_not_reconcile_an_orphan_receipt_until_allowed(self):
+        before = self.state.read_bytes()
+        orphan = self.json_ok(self.live("--task-text", "First fixture", "--rework", "--json"))["dispatch"]
+        self.state.write_bytes(before)
+        self.append_rollout({"type": "task_started", "turn_id": "fixture-active"})
+        options = ("--task-text", "Second fixture", "--json")
+        for mode in ((), ("--dry-run",)):
+            result = self.assert_readonly_rejection("dispatch", *options, *mode)
+            self.assertEqual((result.rc, result.calls), (1, []))
+            self.assertEqual(json.loads(result.stdout)["reason"], "active_turn_in_progress")
+
+        self.append_rollout({"type": "task_complete", "turn_id": "fixture-active"})
+        new = self.json_ok(self.live(*options))["dispatch"]
+        state = self.receipt_read(self.state)
+        self.assertEqual(new["dispatch_seq"], orphan["dispatch_seq"] + 1)
+        self.assertEqual(set(state["in_flight_rounds"]), {orphan["round_id"], new["round_id"]})
+        self.assertEqual(state["batch_rework_tokens"], {"default": [orphan["run_token"]]})
+
+    def test_active_dispatch_scans_the_fingerprinted_fd_at_the_complete_line_boundary(self):
+        self.append_rollout({"type": "task_started", "turn_id": "fixture-active"})
+        boundary = self.rollout.stat().st_size
+        original_inode = self.rollout.stat().st_ino
+        with self.rollout.open("ab") as stream:
+            stream.write(b'{"type":"event_msg","payload":{"type":"task_complete","turn_id":"fixture-active"}')
+        fingerprint = bridge.compute_fd_fingerprint
+        moved = self.rollout.with_suffix(".previous")
+
+        def rotate(fd, offset):
+            self.assertEqual((os.fstat(fd).st_ino, offset), (original_inode, boundary))
+            self.rollout.rename(moved)
+            self.rollout.write_text("{}\n", encoding="utf-8")
+            with moved.open("ab") as stream:
+                stream.write(b"}\n")
+            return fingerprint(fd, offset)
+
+        before = tree_image(self.runtime)
+        with mock.patch.object(bridge, "compute_fd_fingerprint", side_effect=rotate) as compute:
+            result = self.invoke("dispatch", "--task-text", "Fixture", "--json")
+        self.assertEqual((result.rc, result.calls), (1, []))
+        self.assertEqual(json.loads(result.stdout)["active_turn_id"], "fixture-active")
+        compute.assert_called_once()
+        self.assertEqual(tree_image(self.runtime), before)
+
+    def test_active_dispatch_rejects_replacement_of_the_scanned_idle_rollout(self):
+        initial = self.rollout.read_bytes()
+        fingerprint = bridge.compute_fd_fingerprint
+
+        def rotate(fd, offset):
+            original_inode = os.fstat(fd).st_ino
+            replacement.replace(self.rollout)
+            self.assertNotEqual(self.rollout.stat().st_ino, original_inode)
+            return fingerprint(fd, offset)
+
+        for flags in (("--dry-run",), ()):
+            with self.subTest(flags=flags):
+                self.rollout.write_bytes(initial)
+                replacement = self.active_rollout_replacement()
+                before = tree_image(self.runtime)
+                with mock.patch.object(bridge, "compute_fd_fingerprint", side_effect=rotate):
+                    result = self.invoke("dispatch", "--task-text", "Fixture", *flags, queue=self.accepted)
+                self.assertEqual((result.rc, result.stdout, result.calls), (1, "", []))
+                self.assertIn("Rollout path changed", result.stderr)
+                self.assertEqual(tree_image(self.runtime), before)
+
+    def test_active_dispatch_detects_a_turn_started_during_read_only_preparation(self):
+        initial = self.rollout.read_bytes()
+        digest = bridge.stat_file_digest
+
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                self.rollout.write_bytes(initial)
+                replacement = self.active_rollout_replacement()
+
+                def start_turn(path):
+                    if replace:
+                        replacement.replace(self.rollout)
+                    else:
+                        self.append_rollout({"type": "task_started", "turn_id": "resumed"})
+                    return digest(path)
+
+                before = tree_image(self.runtime)
+                with mock.patch.object(bridge, "stat_file_digest", side_effect=start_turn):
+                    result = self.live("--task-text", "Fixture", "--json")
+                self.assertEqual((result.rc, result.stderr, result.calls), (1, "", []))
+                self.assertEqual(json.loads(result.stdout)["active_turn_id"], "resumed")
+                self.assertEqual(tree_image(self.runtime), before)
+
+    def test_active_dispatch_releases_rework_if_rollout_is_replaced_after_reservation(self):
+        self.bound("--max-auto-loops", "1")
+        rid = self.prepare("--mode", "impl", "--batch-id", "rework")["round_id"]
+        replacement = self.active_rollout_replacement()
+        write_state = bridge._write_state_unlocked
+
+        def rotate_after_intent(root, project, state):
+            path = write_state(root, project, state)
+            if replacement.exists():
+                replacement.replace(self.rollout)
+            return path
+
+        options = ("--round-id", rid, "--rework", "--json")
+        with mock.patch.object(bridge, "_write_state_unlocked", side_effect=rotate_after_intent):
+            result = self.live(*options)
+        self.assertEqual((result.rc, result.stdout, result.calls), (1, "", []))
+        state = self.receipt_read(self.state)
+        self.assertEqual(state["batch_rework_tokens"], {"rework": []})
+        self.assertEqual(state["batch_loops"], {"rework": 0})
+        self.assertEqual(state["in_flight_rounds"], {})
+        receipt = self.receipt_read(self.round_meta(rid).with_name("dispatch.json"))
+        self.assertEqual(receipt["phase"], "rejected")
+        self.assertIn("before queueing", receipt["queue_error"])
+
+        self.append_rollout({"type": "task_complete", "turn_id": "resumed"})
+        retry = self.live(*options)
+        self.assertEqual(self.json_ok(retry)["dispatch"]["queued_message_id"], self.queue_id)
+        self.assertEqual(len(retry.calls), 1)
+
+    def test_active_dispatch_checks_turns_appended_after_reservation_before_queueing(self):
+        initial = self.rollout.read_bytes()
+        write_state = bridge._write_state_unlocked
+        cases = (
+            ({"type": "task_started", "turn_id": "resumed"}, False, False),
+            ({"type": "task_started"}, False, False),
+            ({"type": "task_started", "turn_id": "resumed"}, True, False),
+            ({"type": "task_started", "turn_id": "resumed"}, False, True),
+        )
+        for index, (opening, opt_in, closed) in enumerate(cases):
+            with self.subTest(opening=opening, opt_in=opt_in, closed=closed):
+                self.rollout.write_bytes(initial)
+                batch = f"fixture-batch-{index}"
+                rid = self.prepare("--mode", "impl", "--batch-id", batch)["round_id"]
+                inode = self.rollout.stat().st_ino
+                events_written = False
+
+                def append_after_intent(root, project, state):
+                    nonlocal events_written
+                    path = write_state(root, project, state)
+                    if not events_written and state["in_flight_rounds"][rid]["phase"] == "intent":
+                        self.append_rollout(opening)
+                        if closed:
+                            self.append_rollout({"type": "task_complete", "turn_id": "resumed"})
+                        self.assertEqual(self.rollout.stat().st_ino, inode)
+                        events_written = True
+                    return path
+
+                options = ("--allow-queue-while-active",) if opt_in else ()
+                with mock.patch.object(bridge, "_write_state_unlocked", side_effect=append_after_intent):
+                    result = self.live("--round-id", rid, "--rework", "--json", *options)
+                self.assertTrue(events_written)
+                if opt_in or closed:
+                    self.assertEqual(self.json_ok(result)["dispatch"]["queued_message_id"], self.queue_id)
+                    self.assertEqual(len(result.calls), 1)
+                else:
+                    self.assertEqual((result.rc, result.stderr, result.calls), (1, "", []))
+                    rejection = json.loads(result.stdout)
+                    self.assertEqual(rejection["reason"], "active_turn_in_progress")
+                    self.assertEqual(rejection["active_turn_id"], opening.get("turn_id"))
+                    self.assertIn("reservation was rejected", rejection["detail"])
+                    self.assertEqual(rejection["attach_command"], "bridge.py watch --project batch --attach-active --json")
+                    receipt = self.receipt_read(self.round_meta(rid).with_name("dispatch.json"))
+                    self.assertEqual(receipt["phase"], "rejected")
+                    self.assertIn("--attach-active", receipt["queue_error"])
+                    state = self.receipt_read(self.state)
+                    self.assertNotIn(rid, state["in_flight_rounds"])
+                    self.assertEqual(state["batch_rework_tokens"][batch], [])
+                    self.assertEqual(state["batch_loops"][batch], 0)
+
+    def test_active_dispatch_fails_closed_on_read_errors_and_malformed_complete_lines(self):
+        read = os.pread
+        inode = self.rollout.stat().st_ino
+
+        def fail_history_read(fd, size, offset):
+            if os.fstat(fd).st_ino == inode and mock_scan.called:
+                raise OSError("Fixture rollout read error")
+            return read(fd, size, offset)
+
+        scan = bridge._scan_open_rollout_turns
+        with mock.patch.object(bridge, "_scan_open_rollout_turns", wraps=scan) as mock_scan:
+            with mock.patch.object(bridge.os, "pread", side_effect=fail_history_read):
+                self.assert_readonly_rejection("dispatch", "--task-text", "Fixture", contains="read error")
+                self.assert_dry_rejection("--task-text", "Fixture", contains="read error")
+        initial = self.rollout.read_bytes()
+        for bad in (
+            b'{"type":"event_msg","payload":{"type":"task_started"}\n', b'{"text":"\xff"}\n',
+            b'{"payload":{"type":"task_started","turn_id":"untyped"}}\n', b"[]\n", b"null\n",
+            b'{"type":"response_item"}\n', b'{"type":"turn_context","payload":null}\n',
+            b'{"type":"event_msg","payload":{"type":""}}\n',
+        ):
+            self.rollout.write_bytes(initial + bad)
+            self.assert_readonly_rejection("dispatch", "--task-text", "Fixture", contains="malformed rollout")
+            self.assert_dry_rejection("--task-text", "Fixture", contains="malformed rollout")
+
+    def test_active_dispatch_does_not_follow_rollout_symlinks(self):
+        alternate = self.base / "outside.jsonl"
+        self.rollout.rename(alternate)
+        self.rollout.symlink_to(alternate)
+        self.assert_readonly_rejection("dispatch", "--task-text", "Fixture", contains="rollout")
+        self.assert_dry_rejection("--task-text", "Fixture", contains="rollout")
+
+        self.rollout.unlink()
+        alternate.rename(self.rollout)
+        sessions = self.rollout.parent
+        backup = self.base / "outside-sessions"
+        sessions.rename(backup)
+        sessions.symlink_to(backup, target_is_directory=True)
+        self.assert_readonly_rejection("dispatch", "--task-text", "Fixture", contains="rollout")
+        self.assert_dry_rejection("--task-text", "Fixture", contains="rollout")
+
     def test_preview_and_live_require_an_observable_rollout(self):
         hidden = self.base / "fixture-rollout"
         self.rollout.rename(hidden)
@@ -496,7 +832,7 @@ class DispatchProfileTests(unittest.TestCase):
         open_fd = os.open
 
         def denied(path, flags, *args, **kwargs):
-            if path == self.rollout:
+            if path == self.rollout.name and kwargs.get("dir_fd") is not None:
                 raise PermissionError("Fixture access denied")
             return open_fd(path, flags, *args, **kwargs)
 

@@ -20,6 +20,7 @@ from unittest import mock
 
 from _loader import PACKAGE_DIR, bridge
 from test_bridge import _seed_queue_db, _seed_state_db
+from test_dispatch_profile import tree_image
 
 
 START = "2026-01-01T00:00:00Z"
@@ -128,9 +129,10 @@ class LiveWatchFixture(unittest.TestCase):
             for item in items:
                 stream.write((json.dumps(item, ensure_ascii=False) + "\n").encode("utf-8"))
 
-    def launch(self, *args, **environment):
+    def launch(self, *args, json_output=True, **environment):
         child = subprocess.Popen(
-            [*self.cli, *args, "--json"], env={**self.env, **environment}, stdin=subprocess.DEVNULL,
+            [*self.cli, *args, *(("--json",) if json_output else ())],
+            env={**self.env, **environment}, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
         )
 
@@ -153,9 +155,9 @@ class LiveWatchFixture(unittest.TestCase):
     def watch(self, *args, timeout="5", **env):
         return self.launch("watch", "--project", "fixture", "--timeout", timeout, *args, **env)
 
-    def dispatch(self, *args):
+    def dispatch(self, *args, json_output=True):
         return self.launch("dispatch", "--project", "fixture", "--mode", "custom",
-                           "--task-text", "Synthetic task", *args)
+                           "--task-text", "Synthetic task", *args, json_output=json_output)
 
     def status(self, *args):
         return self.result(self.launch("status", *(args or ("--project", "fixture"))))
@@ -317,6 +319,43 @@ class SidebarBadgeTests(LiveWatchFixture):
 
     def wait_for_get(self, count=1):
         self.assertTrue(self.server.wait_until(lambda: len(self.server.requests) >= count), self.server.requests)
+
+    def test_active_dispatch_after_automatic_resume_does_not_queue_or_touch_sidebar(self):
+        self.fixture_queue()
+        self.append(
+            event("task_started", "interrupted", START),
+            event("turn_aborted", "interrupted", END, reason="interrupted"),
+            event("thread_settings_applied", None),
+            event("task_started", "resumed", END),
+        )
+        before = tree_image(self.base)
+        for json_output in (False, True):
+            with self.subTest(json_output=json_output):
+                child = self.dispatch("--timeout", "0.7", json_output=json_output)
+                result = self.result(child, 1, json_output=json_output)
+                if json_output:
+                    self.assertTrue(result.pop("detail"))
+                    self.assertEqual(result, {
+                        "status": "rejected",
+                        "reason": "active_turn_in_progress",
+                        "project": "fixture",
+                        "thread_id": "fixture-thread",
+                        "active_turn_count": 1,
+                        "active_turn_id": "resumed",
+                        "active_turn_started_at": END,
+                        "active_turns": ["resumed"],
+                        "pending_null_abort_count": 0,
+                        "attach_command": "bridge.py watch --project fixture --attach-active --json",
+                    })
+                else:
+                    stdout, stderr = result
+                    self.assertEqual(stdout, "")
+                    self.assertTrue(stderr.startswith("ERROR: "))
+                    for token in ("count=1", "resumed", END, "watch --project fixture --attach-active",
+                                  "--allow-queue-while-active"):
+                        self.assertIn(token, stderr)
+                self.assertEqual(tree_image(self.base), before)
+                self.assertEqual(self.server.requests, [])
 
     def test_dispatch_and_watch_running_then_clean_with_protocol_headers(self):
         self.fixture_queue()

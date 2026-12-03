@@ -4,6 +4,10 @@ For future work sent manually from Codex Desktop, use `watch --project PROJECT`.
 
 After an interruption to a bridge dispatch, inspect `status --all`, then select the recorded round with `watch --project PROJECT --resume-inflight --round-id ROUND_ID`. This checks the original dispatch and preserves its correlation.
 
+After `turn_aborted` (exit `4`), run `status --project PROJECT --json` before retrying, especially after a Desktop restart or upgrade. If Desktop already resumed the turn or the user selected *Keep going*, use `watch --project PROJECT --attach-active --json` to follow it.
+
+Live `dispatch` and `dispatch --dry-run` refuse by default with exit `1` when the bound rollout has an active or unresolved open turn. With `--json`, the response includes reason `active_turn_in_progress`, `active_turn_*` fields, and the attach command. Use `--allow-queue-while-active` only to intentionally queue behind the existing turn.
+
 From Antigravity, live waits show 🟢 in the sidebar. Success or explicit cancellation clears the badge. Failures and timeouts show 🔴. Use `--no-sidebar-badge` or `CODEX_BRIDGE_SIDEBAR_BADGE=0` to disable it.
 
 | Exit code | Result | Next action |
@@ -11,7 +15,7 @@ From Antigravity, live waits show 🟢 in the sidebar. Success or explicit cance
 | `0` | Turn completed | Inspect delivery status, report, and evidence |
 | `2` | Queue item still present | Check the live Desktop chat and binding before acting on the queue |
 | `3` | Timeout | Inspect live progress and resume watching the existing round |
-| `4` | Turn interrupted | Inspect the chat and verify the current worktree before choosing a recovery |
+| `4` | Turn interrupted | Check live project status and verify the current worktree before deciding whether to retry |
 | `5` | Queue consumed with no correlated turn | Inspect the Desktop chat and bridge status before deciding whether to retry |
 | `6` | Dispatch acceptance uncertain | Resume the existing round by ID and check for acknowledgement |
 | `7` | Design or review report missing or stale | Ask for the expected report and recheck that round with `--reverify-report` |

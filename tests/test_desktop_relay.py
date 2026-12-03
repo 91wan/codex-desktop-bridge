@@ -157,6 +157,15 @@ class DesktopRelayTests(unittest.TestCase):
         self.assertEqual(result.json["status"], status, result.json)
         return result.json
 
+    def test_active_launcher_retains_relay_busy_reason(self):
+        with self.launcher_rollout.open("ab") as stream:
+            stream.write(wire(event("task_started", turn_id="fixture-busy-turn")))
+        result = self.new("--timeout", "2")
+        self.assertEqual(result.rc, 1, (result.output, result.stderr))
+        self.assertEqual(result.json["reason"], "launcher_busy")
+        self.assertEqual(result.json["detail"], "The Desktop launcher rollout has an active or unresolved turn.")
+        self.assertEqual(self.queue_calls, [])
+
     def lose_negative_publish_ack(self):
         write_state = bridge._write_state_unlocked
 

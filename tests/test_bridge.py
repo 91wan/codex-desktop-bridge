@@ -1569,9 +1569,10 @@ class TestConcurrentRoundRecovery(unittest.TestCase):
     def read_receipt(self, filename: str) -> dict:
         return json.loads((self.rdir / filename).read_text(encoding="utf-8"))
 
-    def dispatch(self, mode: str = "custom") -> str:
+    def dispatch(self, mode: str = "custom", *, allow_queue_while_active: bool = False) -> str:
         self.assertEqual(self.cli("prepare-round", "--round-id", "round-001", "--mode", mode), 0)
-        self.assertEqual(self.cli("dispatch", "--round-id", "round-001", "--no-wait"), 0)
+        queue_options = ("--allow-queue-while-active",) if allow_queue_while_active else ()
+        self.assertEqual(self.cli("dispatch", "--round-id", "round-001", "--no-wait", *queue_options), 0)
         return self.read_receipt("dispatch.json")["run_token"]
 
     def watch(self, *extra: str, home: Path | None = None) -> int:
@@ -1852,7 +1853,7 @@ class TestConcurrentRoundRecovery(unittest.TestCase):
 
     def test_legacy_checkpoint_replays_turn_history_before_attributing_an_abort(self) -> None:
         self.append_events(self.event("turn_started", "foreign"))
-        token = self.dispatch()
+        token = self.dispatch(allow_queue_while_active=True)
         self.append_events(self.event("task_started", "ours", started_at=1767225600), self.message(token, "ours"))
         self.assertEqual(self.watch("--timeout", "0"), 3)
         self.use_legacy_checkpoint()
