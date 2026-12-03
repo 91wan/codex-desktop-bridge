@@ -1,0 +1,18 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/python3 -I /absolute/guard.py --policy /absolute/guard-policy.json",
+            "timeout": 3,
+            "async": false,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ]
+  }
+}

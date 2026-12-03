@@ -301,6 +301,281 @@ class ActiveTurnTests(LiveWatchFixture):
             self.assertEqual(state.terminal_event["payload"]["turn_id"], "selected")
 
 
+class TerminalObservationTests(LiveWatchFixture):
+    @staticmethod
+    def usage(response, *, turn="ours", thread="fixture-thread", **fields):
+        delta = fields.pop("usage", {"input_tokens": 93, "output_tokens": 27})
+        return {"type": "token_usage_record", "payload": {
+            "thread_id": thread, "turn_id": turn, "session_id": thread, "root_turn_id": "ours",
+            "response_id": response, "usage": delta, **fields,
+        }}
+
+    @staticmethod
+    def snapshot(total, last, **info):
+        def vector(value):
+            return {"input_tokens": value, "output_tokens": value, "cached_input_tokens": 0, "reasoning_output_tokens": 0}
+
+        return event("token_count", None, info={"total_token_usage": vector(total), "last_token_usage": vector(last), **info})
+
+    def observe(self, *records, expected="task_complete", floor=0, on_wait=None, timeout=2, state=None):
+        self.rollout.write_bytes(b"")
+        self.append(*records)
+        fingerprint = bridge.compute_file_fingerprint(self.rollout, floor)
+        follower = bridge.RolloutFollower(self.rollout, floor, self.home, "fixture-thread", expected_fingerprint=fingerprint)
+        state = state if state is not None else bridge.TurnWatchState(observation_prefix_idle=True)
+        try:
+            follower.open()
+            self.assertEqual(follower.wait_for_terminal(state, timeout, 0, on_wait=on_wait), expected)
+            return state.terminal_observation or {}
+        finally:
+            follower.close()
+
+    def test_paginated_native_observation_prefers_deltas_and_retains_unknown_model(self):
+        first = {"input_tokens": 93, "cache_read_input_tokens": 18, "output_tokens": 27, "reasoning_output_tokens": 8}
+        second = {"input_tokens": 57, "cached_input_tokens": 12, "output_tokens": 23, "reasoning_output_tokens": 4}
+        self.rollout.write_bytes(b"")
+        self.append({"type": "session_meta", "payload": {"id": "fixture-thread", "cli_version": "0.173.0",
+                                                         "history_mode": "paginated"}})
+        floor = self.rollout.stat().st_size
+        first_record = self.usage("resp-one", usage=first, turn_token_usage={"total_tokens": 120},
+                                  thread_token_usage={"total_tokens": 800})
+        self.append(
+            event("turn_started", "ours", START),
+            {"type": "turn_context", "payload": {"turn_id": "ours", "model": "context-only"}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "Fixture"}},
+            event("item_completed", "ours", thread_id="fixture-thread",
+                  item={"type": "UserMessage", "content": [{"type": "text", "text": "Fixture"}]}),
+            first_record, self.snapshot(60, 60), first_record,
+            {"type": "compacted", "payload": {"latest_token_usage_record": first_record["payload"]}},
+            self.snapshot(2, 2),
+            self.usage("resp-child", thread="child-thread", turn="child-turn"),
+            self.usage("resp-two", usage=second, turn_token_usage={"total_tokens": 200}),
+            self.snapshot(40, 40), event("turn_complete", "ours", END), self.usage("after-terminal"),
+        )
+        result = self.result(self.watch("--from-offset", str(floor)))
+        totals = {"input_tokens": 150, "cached_input_tokens": 30, "output_tokens": 50,
+                  "reasoning_output_tokens": 12, "total_tokens": 200}
+        self.assertEqual(result["token_usage"], {"coverage": "observed", "source": "token_usage_record", "totals": totals,
+                                               "by_model": [{"model": None, "totals": totals}]})
+        for key in ("error_code", "error_message", "error_http_status", "error_limit_kind", "error_additional_details"):
+            self.assertIn(key, result)
+            self.assertIsNone(result[key])
+        human, _ = self.result(self.watch("--from-offset", str(floor), json_output=False), json_output=False)
+        self.assertIn("Tokens observed: 200 total", human)
+
+    def test_native_model_subcounts_invalid_vectors_and_budgets(self):
+        start, stop = event("task_started", "ours"), event("task_complete", "ours")
+        zero = {"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0, "reasoning_output_tokens": 0}
+        records = (self.usage("b", model="z_model", usage=zero), self.usage("c", model="a-model"),
+                   self.usage("d", model="unsafe/model", usage={"input_tokens": 1, "output_tokens": 2, "cached_input_tokens": 0}))
+        observed = self.observe(start, *records, stop)["token_usage"]
+        self.assertEqual([row["model"] for row in observed["by_model"]], ["a-model", "z_model", None])
+        self.assertEqual(observed["by_model"][1]["totals"], {**zero, "total_tokens": 0})
+        self.assertIsNone(observed["totals"]["cached_input_tokens"])
+        self.assertIsNone(observed["totals"]["reasoning_output_tokens"])
+        self.assertEqual(observed["totals"]["total_tokens"], 123)
+
+        for overrides in ({"input_tokens": True}, {"input_tokens": 1.0}, {"input_tokens": -1},
+                          {"input_tokens": 2**53}, {"cached_input_tokens": 2},
+                          {"reasoning_output_tokens": 2}, {"total_tokens": 3},
+                          {"cached_input_tokens": 0, "cache_read_input_tokens": 1}):
+            with self.subTest(vector=overrides):
+                vector = {"input_tokens": 1, "output_tokens": 1, **overrides}
+                self.assertIsNone(self.observe(start, self.usage("bad", usage=vector), stop)["token_usage"])
+        for failing_records in (
+            (self.usage("dup", model="a"), self.usage("dup", model="b")),
+            (self.usage("dup"), self.usage("dup", usage={"input_tokens": 4, "output_tokens": 2})),
+            (self.usage("界" * 86),), (self.usage("resp-no-session", session_id=None),),
+            (self.usage("max", usage={"input_tokens": 2**53 - 1, "output_tokens": 0}), self.usage("second", model="second")),
+            tuple(self.usage(f"resp-{index}", model=f"model-{index}") for index in range(33)),
+        ):
+            self.assertIsNone(self.observe(start, *failing_records, stop)["token_usage"])
+        with mock.patch.object(bridge, "_MAX_TOKEN_RESPONSES", 1):
+            self.assertIsNone(self.observe(start, self.usage("one"), self.usage("two"), stop)["token_usage"])
+        self.assertIsNone(self.observe(start, stop)["token_usage"])
+
+    def test_legacy_delta_requires_baseline_and_exclusive_unreset_epoch(self):
+        baseline, sample = self.snapshot(50, 10), self.snapshot(70, 20)
+        start, stop = event("task_started", "ours"), event("task_complete", "ours")
+        observed = self.observe(baseline, start, sample, sample, self.snapshot(80, 10), stop)["token_usage"]
+        self.assertEqual(observed["source"], "token_count")
+        self.assertEqual(observed["totals"]["total_tokens"], 60)
+        self.assertEqual(observed["by_model"], [{"model": None, "totals": observed["totals"]}])
+        floor = len((json.dumps(baseline, ensure_ascii=False) + "\n").encode("utf-8"))
+        self.assertEqual(self.observe(baseline, start, sample, stop, floor=floor)["token_usage"]["totals"]["total_tokens"], 40)
+        foreign_baseline = {**baseline, "payload": {**baseline["payload"], "thread_id": "other-thread"}}
+        foreign_floor = len((json.dumps(foreign_baseline, ensure_ascii=False) + "\n").encode("utf-8"))
+        self.assertIsNone(self.observe(foreign_baseline, start, sample, stop, floor=foreign_floor)["token_usage"])
+        for prefix, records in (
+            ((), (sample,)), ((baseline,), (baseline,)),
+            ((baseline,), (self.snapshot(70, 10),)), ((baseline,), (sample, self.snapshot(60, 10))),
+            ((baseline,), (self.snapshot(70, 20, model_context_window=140),)),
+            ((baseline,), (sample, {"type": "compacted", "payload": {}}, sample)),
+            ((baseline,), (event("context_compacted", "ours"), sample)),
+            ((baseline,), (event("thread_rolled_back", "ours"), sample)),
+            ((baseline,), (event("task_started", "other"), sample)),
+            ((baseline,), (event("agent_message", "other", message="Competing output"), sample)),
+            ((baseline,), (event("agent_message", "other-a", turnId="other-b", thread_id="fixture-thread"), sample)),
+            ((baseline,), (event("task_started", None), sample)),
+            ((baseline,), (self.usage("child", turn="child", thread="other"), sample)),
+            ((baseline,), (self.usage("bad-native", usage={}), sample)),
+            ((baseline,), (self.usage("unknown-owner", thread=None), sample)),
+            ((self.usage("before-start"), baseline), (sample,)),
+        ):
+            with self.subTest(records=records):
+                self.assertIsNone(self.observe(*prefix, start, *records, stop)["token_usage"])
+        observation = self.observe(baseline, start, self.usage("one"), event("context_compacted", "ours"),
+                                   self.usage("two"), sample, stop)["token_usage"]
+        self.assertEqual((observation["source"], observation["totals"]["total_tokens"]), ("token_usage_record", 240))
+
+    def test_correlated_abort_uses_exact_ids_retry_state_and_terminal_boundary(self):
+        start = event("turn_started", "ours")
+        side = {"type": "event_msg", "payload": {"type": "error", "threadId": "fixture-thread", "turnId": "ours",
+                                                 "willRetry": False, "codexErrorInfo": "projectSpendLimitExceeded"}}
+        abort = event("turn_aborted", "ours", reason="fixture")
+        proof = self.observe(start, side, abort, expected="turn_aborted")
+        self.assertEqual(proof["abort_error"]["error_limit_kind"], "spend_limit")
+        native_message = "  Fixture rate \n"
+        nested = event("error", "ours", thread_id="fixture-thread", will_retry=False,
+                       error={"codex_error_info": "rate_limit", "message": native_message})
+        proof = self.observe(start, side, nested, abort, expected="turn_aborted")
+        self.assertEqual(proof["abort_error"]["error_code"], "rate_limit")
+        self.assertEqual(proof["abort_error"]["error_message"], native_message)
+        for records in (
+            (side, event("error", "ours", thread_id="fixture-thread", will_retry=True)),
+            (side, event("agent_message", "ours", message="continuing")),
+            (side, self.usage("sampling")), (side, self.snapshot(2, 2)),
+            (side, event("task_started", "other")), (side, event("task_started", None)),
+            (side, event("agent_message", "other", message="Competing output")),
+            (event("agent_message", "other-a", turnId="other-b", thread_id="fixture-thread"), side),
+            (event("agent_message", "ours", thread_id="fixture-thread", threadId="ambiguous-thread"), side),
+            (event("error", "ours", thread_id="other", will_retry=False, message="foreign"),),
+            (event("error", "other", thread_id="fixture-thread", will_retry=False, message="foreign"),),
+            (event("error", "ours", thread_id="fixture-thread", will_retry=0, message="not explicit"),),
+            (event("error", "ours", will_retry=False, message="missing thread"),),
+            (event("error", "ours", thread_id="fixture-thread", will_retry=False, willRetry=True, message="conflict"),),
+        ):
+            with self.subTest(records=records):
+                self.assertIsNone(self.observe(start, *records, abort, expected="turn_aborted")["abort_error"])
+        embedded = event("turn_aborted", "ours", error="Fixture embedded", reason="fixture")
+        self.assertIsNone(self.observe(start, side, embedded, expected="turn_aborted")["abort_error"])
+        self.assertEqual(self.observe(start, side, expected="timeout", timeout=0.03), {})
+
+    def test_single_fd_scan_proves_full_range_and_bounds_reads(self):
+        finish = bridge._TerminalWindow.finish
+        original_pread = os.pread
+        calls = []
+        padding = "x" * (bridge._OBSERVATION_CHUNK + 5_000)
+        before = {"type": "response_item", "payload": {"data": padding}}
+        terminal = event("task_complete", "ours")
+        records = (before, event("task_started", "ours"), self.usage("ours"), before, terminal)
+        floor = len((json.dumps(before, ensure_ascii=False) + "\n").encode("utf-8"))
+        end = sum(len((json.dumps(item, ensure_ascii=False) + "\n").encode("utf-8")) for item in records)
+
+        def tracked(window, fd, terminal_end, *args):
+            self.assertEqual(terminal_end, end)
+            self.assertEqual(window.floor, floor)
+
+            def read(target, size, position):
+                self.assertEqual(target, fd)
+                if size > bridge.ANCHOR_WINDOW_BYTES:
+                    calls.append((position, size))
+                return original_pread(target, size, position)
+
+            with mock.patch.object(bridge.os, "pread", side_effect=read):
+                return finish(window, fd, terminal_end, *args)
+
+        with mock.patch.object(bridge._TerminalWindow, "finish", tracked):
+            proof = self.observe(*records, self.usage("after"), floor=floor)
+        self.assertEqual(proof["token_usage"]["totals"]["total_tokens"], 120)
+        self.assertEqual(calls, [(floor, bridge._OBSERVATION_CHUNK),
+                                 (floor + bridge._OBSERVATION_CHUNK, end - floor - bridge._OBSERVATION_CHUNK)])
+        self.assertEqual(proof["range_sha256"], hashlib.sha256(self.rollout.read_bytes()[floor:end]).hexdigest())
+
+        for mode in ("rewrite", "short_read", "expired", "range_cap"):
+            def changed(window, fd, terminal_end, *args):
+                read = original_pread
+                if mode == "rewrite":
+                    position = floor + 2_000
+                    self.assertEqual(original_pread(fd, 1, position), b"x")
+                    writer = os.open(self.rollout, os.O_WRONLY)
+                    try:
+                        os.pwrite(writer, b"y", position)
+                    finally:
+                        os.close(writer)
+                elif mode == "short_read":
+                    def read(target, size, position):
+                        return original_pread(target, size - 1 if size > bridge.ANCHOR_WINDOW_BYTES else size, position)
+                with (mock.patch.object(bridge.os, "pread", side_effect=read),
+                      mock.patch.object(bridge, "_OBSERVATION_SECONDS", 0 if mode == "expired" else 0.75)):
+                    return finish(window, fd, terminal_end, *args)
+
+            cap = 2_000 if mode == "range_cap" else bridge._OBSERVATION_WINDOW
+            with (self.subTest(mode=mode), mock.patch.object(bridge._TerminalWindow, "finish", changed),
+                  mock.patch.object(bridge, "_OBSERVATION_WINDOW", cap)):
+                self.assertEqual(self.observe(*records, floor=floor), {})
+
+        fingerprint = bridge.compute_fd_fingerprint
+
+        def short_terminal_anchor(fd, offset, **options):
+            if offset != end:
+                return fingerprint(fd, offset, **options)
+
+            def short_read(target, size, position):
+                return original_pread(target, size - 1, position)
+
+            with mock.patch.object(bridge.os, "pread", side_effect=short_read):
+                return fingerprint(fd, offset, **options)
+
+        with mock.patch.object(bridge, "compute_fd_fingerprint", side_effect=short_terminal_anchor):
+            self.assertEqual(self.observe(*records, floor=floor), {})
+
+    def test_oversize_line_late_abort_and_generation_changes_omit_observation(self):
+        start, terminal = event("task_started", "ours"), event("task_complete", "ours")
+        huge = {"type": "response_item", "payload": {"data": "x" * bridge._OBSERVATION_LINE}}
+        self.assertEqual(self.observe(start, huge, self.usage("ours"), terminal), {})
+        self.assertEqual(self.observe(*(event("task_started", str(index)) for index in range(16)), start, terminal), {})
+        state = bridge.TurnWatchState(run_token="fixture", target_turn_id="ours", observation_prefix_idle=True)
+        abort = event("turn_aborted", None, error="Embedded earlier abort")
+        self.assertEqual(self.observe(start, self.usage("ours"), event("task_started", "other"), abort,
+                                      event("task_complete", "other"), expected="turn_aborted", state=state), {})
+        self.assertEqual(state.terminal_event, abort)
+
+        for rotation in (True, False):
+            def replace():
+                if rotation:
+                    self.rollout.rename(self.rollout.with_suffix(".jsonl.1"))
+                self.rollout.write_bytes(b"")
+                self.append(start, self.usage("after-change"), terminal)
+
+            with self.subTest(rotation=rotation):
+                self.assertEqual(self.observe(start, self.usage("before-change"), on_wait=replace), {})
+
+    def test_attach_replays_verified_opening_and_partial_or_corrupt_lines_remain_conservative(self):
+        start, terminal = event("task_started", "ours"), event("task_complete", "ours")
+        self.append(start, self.usage("ours"))
+        follower, state = bridge._open_active_turn_watch(self.rollout, self.home, "fixture-thread")
+        try:
+            self.append(terminal)
+            self.assertEqual(follower.wait_for_terminal(state, 2, 0), "task_complete")
+            self.assertEqual(state.terminal_observation["token_usage"]["totals"]["total_tokens"], 120)
+        finally:
+            follower.close()
+
+        def append_raw(raw):
+            with self.rollout.open("ab") as stream:
+                stream.write(raw)
+
+        for malformed in (b'{"type":"response_item","payload":{"bad":"\xff"}}\n', b"{bad-json}\n"):
+            def append_bad_then_terminal():
+                append_raw(malformed)
+                self.append(terminal)
+
+            self.assertEqual(self.observe(start, self.usage("ours"), on_wait=append_bad_then_terminal), {})
+        self.assertEqual(self.observe(start, self.usage("ours"), expected="timeout", timeout=0.04,
+                                      on_wait=lambda: append_raw(json.dumps(terminal).encode("utf-8"))), {})
+
+
 class SidebarBadgeTests(LiveWatchFixture):
     def setUp(self):
         super().setUp()

@@ -845,6 +845,173 @@ class RuntimeStateTests(unittest.TestCase):
         self.assertEqual(self.read(failed / "result.json"), result)
         self.assertFalse((project / "archive").exists())
 
+    def test_status_redacts_checkpoint_errors_and_projects_only_owned_terminal_receipts(self):
+        project = self.bind()
+        rdir = self.round(project, "pending", phase="queued")
+        sidecar = rdir / "dispatch.json"
+        sentinels = ("fixture-terminal-provider-text", "fixture-checkpoint-pending-text", "fixture-prefix-pending-text",
+                     "fixture-observation-text")
+
+        def failure(message):
+            return {"type": "event_msg", "payload": {"type": "turn_aborted", "turn_id": "ours",
+                    "error": {"message": message, "additionalDetails": message + "-detail"}}}
+
+        record = {**self.read(sidecar), "thread_id": "thread-a", "target_turn_id": "ours",
+                  "pre_pending_null_aborts": [{"candidates": ["ours"], "event": failure(sentinels[2])}],
+                  "checkpoint": {"offset": 200, "target_turn_id": "ours", "terminal_event": failure(sentinels[0]),
+                                 "pending_null_aborts": [{"candidates": ["ours"], "event": failure(sentinels[1])}],
+                                 "terminal_observation_v1": {"abort_error": sentinels[3]}}}
+        bridge._write_json_atomic(sidecar, record)
+        state_path = project / "state.json"
+        bridge._write_json_atomic(state_path, {**self.read(state_path), "in_flight_rounds": {rdir.name: record}})
+        before = self.footprint(project)
+        single = self.json_cli("status", "--project", "alpha")
+        bulk = self.json_cli("status", "--all")["projects"][0]
+        for view in (single, bulk):
+            for secret in sentinels:
+                self.assertNotIn(secret, json.dumps(view))
+            dispatch = view["in_flight_rounds"][rdir.name]
+            self.assertEqual((dispatch["phase"], dispatch["run_token"], dispatch["dispatch_seq"]),
+                             (record["phase"], record["run_token"], record["dispatch_seq"]))
+            checkpoint = dispatch["checkpoint"]
+            self.assertEqual(checkpoint["offset"], 200)
+            self.assertEqual(checkpoint["terminal_event"]["payload"]["turn_id"], "ours")
+            self.assertIsNone(checkpoint["terminal_event"]["payload"]["error"])
+            self.assertIsNone(checkpoint["pending_null_aborts"][0]["event"]["payload"]["error"])
+            self.assertIsNone(dispatch["pre_pending_null_aborts"][0]["event"]["payload"]["error"])
+            self.assertNotIn("terminal_observation_v1", checkpoint)
+        self.assertEqual(self.footprint(project), before)
+
+        result = {"project": "alpha", "round_id": rdir.name, "run_token": record["run_token"], "dispatch_seq": 3,
+                  "thread_id": "thread-a", "turn_id": "ours", "status": "turn_aborted", "delivery_status": "not_applicable",
+                  "error_code": "rateLimitExceeded", "error_http_status": 429, "error_limit_kind": "rate_limit",
+                  "error_message": "fixture-result-text", "error_additional_details": "fixture-result-detail", "token_usage": None}
+        bridge._write_json_atomic(rdir / "result.json", {**result, "turn_id": "unrelated"})
+        self.assertIsNone(self.json_cli("status", "--project", "alpha")["last_round"])
+        bridge._write_json_atomic(rdir / "result.json", result)
+        before = self.footprint(project)
+        preview = self.json_cli("status", "--project", "alpha")["last_round"]
+        self.assertEqual(self.footprint(project), before)
+        expected = ("rateLimitExceeded", 429, "rate_limit")
+        keys = ("error_code", "error_http_status", "error_limit_kind")
+        self.assertEqual(tuple(preview[key] for key in keys), expected)
+        self.assertNotIn("error_message", preview)
+        self.assertNotIn("error_additional_details", preview)
+        self.assertNotIn("token_usage", preview)
+        self.assertEqual(bridge.load_state(self.root, "alpha")["last_round"], preview)
+        self.assertEqual(self.json_cli("status", "--all")["projects"][0]["last_round"], preview)
+        self.assertEqual(self.read(rdir / "result.json"), result)
+
+    def test_status_omits_unbounded_or_sensitive_error_codes_from_owned_receipts(self):
+        project = self.bind()
+        rdir = self.round(project, "pending", phase="queued")
+        record = {**self.read(rdir / "dispatch.json"), "thread_id": "thread-a", "target_turn_id": "ours"}
+        bridge._write_json_atomic(rdir / "dispatch.json", record)
+        state = project / "state.json"
+        bridge._write_json_atomic(state, {**self.read(state), "in_flight_rounds": {rdir.name: record}})
+        marker = "fixture" + "@" + "example.invalid"
+        legacy = "Provider lookup failed for " + marker + " " + "x" * 480
+        watcher = bridge.TurnWatchState(target_turn_id="ours", run_token=record["run_token"])
+        error = {"code": legacy, "message": "Fixture error"}
+        event = {"type": "event_msg", "payload": {"type": "turn_complete", "turn_id": "ours", "error": error}}
+        self.assertTrue(bridge.process_rollout_object(event, watcher))
+        result = bridge.build_result_summary(
+            project="alpha", round_id=rdir.name, mode="review", dispatch_seq=3, thread_id="thread-a",
+            rollout_path=self.rollout, status=watcher.terminal_status, watch_state=watcher, task_path=None,
+            report_path=None, report_before_meta=None, git_snapshot={}, watch_elapsed_sec=1,
+        )
+        bridge.commit_round_result(bridges_dir=self.root, project="alpha", round_id=rdir.name, rdir=rdir,
+                                   run_token=record["run_token"], dispatch_seq=3, result=result, watch_state=watcher)
+        receipt = rdir / "result.json"
+        for code in (legacy, "a" * 65, "sk-" + "a" * 24):
+            with self.subTest(length=len(code)):
+                bridge._write_json_atomic(receipt, {**result, "error_code": code})
+                before = receipt.read_bytes()
+                for view in (self.json_cli("status", "--project", "alpha"), self.json_cli("status", "--all")["projects"][0]):
+                    self.assertEqual(view["last_round"]["round_id"], rdir.name)
+                    self.assertIsNone(view["last_round"]["error_code"])
+                    self.assertNotIn(code, json.dumps(view))
+                self.assertEqual(receipt.read_bytes(), before)
+
+    def test_checkpoint_callback_and_reconciliation_keep_the_terminal_snapshot_whole(self):
+        project = self.bind()
+        rdir = self.round(project, "pending", phase="queued")
+        dpath, spath = rdir / "dispatch.json", project / "state.json"
+        record = {**self.read(dpath), "thread_id": "thread-a", "target_turn_id": "ours"}
+        bridge._write_json_atomic(dpath, record)
+        bridge._write_json_atomic(spath, {**self.read(spath), "in_flight_rounds": {rdir.name: record}})
+        callback = bridge._make_checkpoint_callback(self.root, "alpha", rdir.name, rdir, record["run_token"], dispatch_seq=3)
+        active = {"target_turn_id": "ours", "offset": 90, "fingerprint": {"dev": 1, "ino": 2}}
+        callback(active)
+        callback({**active, "offset": 30})
+        self.assertEqual(self.read(dpath)["checkpoint"], active)
+        terminal = {**active, "offset": 100, "terminal_status": "turn_aborted", "terminal_event": {
+            "type": "event_msg", "payload": {"type": "turn_aborted", "turn_id": "ours", "reason": "fixture"},
+        }}
+        with mock.patch.object(bridge, "_write_state_unlocked", side_effect=OSError("fixture index interruption")):
+            with self.assertRaisesRegex(OSError, "index interruption"):
+                callback(terminal)
+        self.assertEqual(self.read(spath)["in_flight_rounds"][rdir.name]["checkpoint"], active)
+        self.assertEqual(self.read(dpath)["checkpoint"], terminal)
+        self.assertEqual(bridge._merge_dispatch_records(self.read(spath)["in_flight_rounds"][rdir.name], self.read(dpath))
+                         ["checkpoint"], terminal)
+        callback({**active, "offset": 990, "fingerprint": {"dev": 1, "ino": 3}})
+        callback({**active, "target_turn_id": "other"})
+        stale = bridge._make_checkpoint_callback(self.root, "alpha", rdir.name, rdir, record["run_token"], dispatch_seq=2)
+        stale(active)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            callback({**terminal, "terminal_status": "task_complete", "terminal_event": {
+                "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "ours"},
+            }})
+        self.assertIn("Conflicting terminal checkpoints", stderr.getvalue())
+        self.assertEqual(self.read(dpath)["checkpoint"], terminal)
+        self.assertEqual(self.read(spath)["in_flight_rounds"][rdir.name]["checkpoint"], terminal)
+
+    def test_delivery_upgrade_freezes_first_observation_and_keeps_legacy_receipt_shape(self):
+        project = self.bind()
+        totals = {"input_tokens": 2, "output_tokens": 1, "cached_input_tokens": 0, "reasoning_output_tokens": None,
+                  "total_tokens": 3}
+        usage = {"coverage": "observed", "source": "token_count", "totals": totals,
+                 "by_model": [{"model": None, "totals": totals}]}
+        for name, observed in (("observed", usage), ("none", None), ("legacy", None)):
+            with self.subTest(name=name):
+                rdir = self.round(project, name, phase="queued")
+                dispatch = {**self.read(rdir / "dispatch.json"), "thread_id": "thread-a", "report_path": str(rdir / "report.md")}
+                bridge._write_json_atomic(rdir / "dispatch.json", dispatch)
+                original = {**dispatch, "status": "task_complete", "turn_id": "ours", "report_updated": False,
+                            "delivery_status": "missing_or_stale_report", "completed_at": "2025-01-01T00:00:00+00:00"}
+                if name != "legacy":
+                    original["token_usage"] = observed
+                    original["error_http_status"] = None
+                options = {"bridges_dir": self.root, "project": "alpha", "round_id": rdir.name, "rdir": rdir,
+                           "run_token": dispatch["run_token"], "dispatch_seq": dispatch["dispatch_seq"]}
+                bridge.commit_round_result(**options, result=original)
+                path = rdir / "result.json"
+                before = path.read_bytes()
+                late = {**original, "delivery_status": "verified", "report_updated": True,
+                        "report_preview": "Unrelated fixture preview"}
+                with self.assertRaisesRegex(ValueError, "different dispatch owner or target"):
+                    bridge.commit_round_result(**options, result={**late, "thread_id": "late-thread"})
+                self.assertEqual(path.read_bytes(), before)
+                retained, _ = bridge.commit_round_result(**options, result={**late, "report_path": str(rdir / "late-report.md")})
+                self.assertEqual(retained["delivery_status"], "missing_or_stale_report")
+                self.assertEqual(path.read_bytes(), before)
+                upgraded, _ = bridge.commit_round_result(**options, result={
+                    **original, "report_updated": True, "delivery_status": "verified", "token_usage": {"replacement": True},
+                    "completed_at": "2025-02-01T00:00:00+00:00", "error_http_status": 429,
+                })
+                self.assertTrue(upgraded["report_updated"])
+                self.assertEqual(upgraded["delivery_status"], "verified")
+                self.assertEqual(upgraded["completed_at"], original["completed_at"])
+                if name == "legacy":
+                    self.assertNotIn("token_usage", upgraded)
+                    self.assertNotIn("error_http_status", upgraded)
+                else:
+                    self.assertEqual(upgraded["token_usage"], observed)
+                    self.assertIsNone(upgraded["error_http_status"])
+                self.assertIsNone(self.json_cli("status", "--project", "alpha")["last_round"]["error_http_status"])
+
     def test_gc_duplicate_archive_is_never_overwritten(self):
         project = self.bind()
         rdir = self.round(project, "one")

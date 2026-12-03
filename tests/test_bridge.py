@@ -261,6 +261,25 @@ class TestRound2P1EventAndFingerprintFixes(unittest.TestCase):
                 follower.close()
             self.assertEqual(status, "task_complete")
 
+    def test_compression_during_rotation_drains_an_already_verified_fd_first(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            path = home / "rollout-fixture.jsonl"
+            path.write_bytes(b'{"type":"session_meta","payload":{"id":"fixture"}}\n')
+            follower = bridge.RolloutFollower(path, path.stat().st_size, home, "fixture")
+            follower.open()
+            self.addCleanup(follower.close)
+            with path.open("ab") as stream:
+                stream.write(b'{"type":"event_msg","payload":{"type":"task_complete","turn_id":"ours"}}\n')
+            path.unlink()
+            twin = path.with_suffix(".jsonl.zst")
+            twin.write_bytes(b"opaque compressed fixture")
+            with mock.patch.object(bridge, "_segment_timestamp_ns", wraps=bridge._segment_timestamp_ns) as stamp:
+                self.assertEqual(bridge.find_all_rollout_segments_chronological(home, "fixture", twin), [])
+                stamp.assert_not_called()
+            state = bridge.TurnWatchState(run_token="fixture", target_turn_id="ours", active_turns={"ours"})
+            self.assertEqual(follower.wait_for_terminal(state, 0.1, 0), "task_complete")
+
     def test_p1_3_pending_correlation_ignores_composer_upgrades_on_explicit_id_and_resolves_two_turn_abort(self) -> None:
         """P1-3: no composer hijack, explicit-ID upgrade while pending, and 2-turn null-abort resolution."""
         st = bridge.TurnWatchState(run_token="proj:round-002:corr")
@@ -1515,6 +1534,92 @@ class TestResultTiming(unittest.TestCase):
         self.assertNotIn("\n", result["note"])
         self.assertLess(len(result["note"]), 320)
 
+    def test_granular_error_variants_strict_http_and_redaction(self) -> None:
+        cases = {
+            "spend_limit": ("apiKeySpendLimitExceeded", "projectSpendLimitExceeded", "organizationSpendLimitExceeded", "spend_limit"),
+            "rate_limit": ("rateLimitExceeded", "rate_limit", "slow_down"),
+            "usage_limit": ("usageLimitExceeded", "usage_limit", "insufficient_quota"),
+            "session_budget": ("sessionBudgetExceeded",),
+            "context_window": ("contextWindowExceeded",),
+            "policy": ("cyberPolicy", "bioPolicy", "misalignmentPolicyViolation", "inferenceHookDenied",
+                       "tooManyDenials", "policyCapacityUnavailable", "policy_violation"),
+            "transport": ("httpConnectionFailed", "responseStreamConnectionFailed", "responseStreamDisconnected",
+                          "responseTooManyFailedAttempts"),
+            None: ("httpStatusError", "unauthorized", "serverOverloaded", "newLimitExceeded"),
+        }
+        for kind, codes in cases.items():
+            for code in codes:
+                snake = "".join(f"_{char.lower()}" if char.isupper() else char for char in code)
+                for spelling, error in (
+                    (code, {"codexErrorInfo": {code: {"httpStatusCode": 429}}}),
+                    (snake, {"codex_error_info": {"type": snake}, "http_status_code": 429}),
+                    (code, {"codexErrorInfo": code, "httpStatusCode": 429}),
+                ):
+                    with self.subTest(kind=kind, spelling=spelling, error=error):
+                        decoded = bridge._decode_turn_error(error)
+                        self.assertEqual((decoded["error_code"], decoded["error_limit_kind"], decoded["error_http_status"]),
+                                         (spelling, kind, 429))
+                        self.assertIsNone(decoded["error_message"])
+
+        for http in (True, False, "429", 429.0, 99, 600, None, []):
+            with self.subTest(http=http):
+                result = bridge._decode_turn_error({"httpStatusCode": http, "http_status_code": 429})
+                self.assertIsNone(result["error_http_status"])
+        for http in (100, 599):
+            decoded = bridge._decode_turn_error({"httpStatusCode": http})
+            self.assertEqual(decoded["error_http_status"], http)
+            self.assertIsNone(decoded["error_limit_kind"])
+        for error, code in (
+            ({"codex_error_info": {"rateLimitExceeded": {}}, "codexErrorInfo": "usageLimitExceeded", "httpStatusCode": 429},
+             "rateLimitExceeded"),
+            ({"codex_error_info": {"rateLimitExceeded": {}, "other": {}}}, "rateLimitExceeded"),
+            ({"codex_error_info": {"type": 1}, "code": "secondary"}, "type"),
+        ):
+            decoded = bridge._decode_turn_error(error)
+            self.assertEqual(decoded["error_code"], code)
+            self.assertIsNone(decoded["error_http_status"])
+            self.assertIsNone(decoded["error_limit_kind"])
+        self.assertEqual(bridge._decode_turn_error({"codexErrorInfo": {"httpConnectionFailed": {"status": 503}}})
+                         ["error_http_status"], 503)
+        self.assertIsNone(bridge._decode_turn_error({"codexErrorInfo": {"httpConnectionFailed": {"status": 503}},
+                                                      "httpStatusCode": 502})["error_http_status"])
+        self.assertIsNone(bridge._decode_turn_error("HTTP 429; quota exceeded")["error_http_status"])
+
+        home_path = "/" + "Users" + "/synthetic/private"
+        email = "fictional" + "@" + "example.test"
+        message = "First line\nAuthorization: Bearer fake-secret-fixture " + email
+        bot_token = "xoxb" + "-" + "synthetic-placeholder-001"
+        details = ("Provider\u0000\u202e context " + home_path + " " + email
+                   + " token=private-fixture Bearer\nline-broken-fixture " + bot_token + " " + "界" * 520)
+        state = bridge.TurnWatchState(target_turn_id="ours")
+        bridge.process_rollout_object({"type": "event_msg", "payload": {
+            "type": "turn_aborted", "turn_id": "ours", "reason": "fixture abort",
+            "error": {"message": message, "additionalDetails": details, "codexErrorInfo": "sessionBudgetExceeded"},
+        }}, state)
+        result = self.summary(state)
+        self.assertEqual((result["status"], bridge._exit_code_for_result(result)), ("turn_aborted", 4))
+        self.assertEqual(result["abort_reason"], "fixture abort")
+        self.assertEqual(result["error_message"], message)
+        self.assertEqual(result["error_limit_kind"], "session_budget")
+        safe = result["error_additional_details"]
+        self.assertLessEqual(len(safe.encode("utf-8")), 1024)
+        for secret in (home_path, email, "private-fixture", "line-broken-fixture", bot_token, "\u0000", "\u202e"):
+            self.assertNotIn(secret, safe)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            bridge.print_result_for_agent(result, None)
+        for secret in ("fake-secret-fixture", email, "Provider", "\nAuthorization:"):
+            self.assertNotIn(secret, output.getvalue())
+        for fields in ({"additional_details": ["structured"]}, {"additionalDetails": "\u0000\n "},
+                       {"additionalDetails": email}, {"additionalDetails": "one", "additional_details": "two"}):
+            self.assertIsNone(bridge._decode_turn_error(fields)["error_additional_details"])
+        marker = "OPENSSH " + "PRIVATE KEY-----"
+        synthetic_key_body = "S2V5IGJsb2NrIGZpeHR1cmU="
+        for footer in ("\n-----END " + marker, ""):
+            details = "Provider note\n-----BEGIN " + marker + "\n" + synthetic_key_body + footer
+            redacted = bridge._decode_turn_error({"additional_details": details})["error_additional_details"]
+            self.assertEqual(redacted, "Provider note [redacted]")
+
     def test_task_error_is_a_result_status_only(self) -> None:
         state = bridge.TurnWatchState(run_token="fixture", remembered_turn_id="ours", active_turns={"ours"})
         record = {"type": "event_msg", "payload": {"type": "task_error", "turn_id": "ours"}}
@@ -1695,7 +1800,8 @@ class TestConcurrentRoundRecovery(unittest.TestCase):
             self.assertEqual(self.watch(), 1)
         dispatch = self.read_receipt("dispatch.json")
         self.assertEqual(dispatch["checkpoint"]["terminal_status"], "task_error")
-        self.log.write_bytes(prefix)
+        self.log.unlink()
+        self.log.with_suffix(".jsonl.zst").write_bytes(prefix)
         follower = bridge.RolloutFollower(self.log, 0, self.home, "thread-a")
         try:
             current = follower.open_for_resume(dispatch)
@@ -1711,6 +1817,470 @@ class TestConcurrentRoundRecovery(unittest.TestCase):
         self.assertEqual(result["turn_started_at"], "2026-01-01T00:01:00+00:00")
         self.assertEqual(result["turn_completed_at"], "2026-01-01T00:20:00+00:00")
         self.assertEqual(bridge.load_state(self.handoff, "project")["in_flight_rounds"], {})
+        self.assertEqual(self.watch(), 8)
+
+    def test_atomic_terminal_observation_survives_an_interrupted_result_write(self) -> None:
+        token = self.dispatch()
+        self.append_events(
+            self.event("turn_started", "ours", turn_attribution={"turn_trigger": "queue"}),
+            self.message(token),
+            {"type": "token_usage_record", "payload": {
+                "thread_id": "thread-a", "turn_id": "ours", "session_id": "session-a", "response_id": "resp-a",
+                "usage": {"input_tokens": 73, "output_tokens": 27},
+            }},
+            self.event("error", "ours", thread_id="thread-a", will_retry=False,
+                       error={"codexErrorInfo": {"rateLimitExceeded": {"httpStatusCode": 429}}, "message": "fixture rate"}),
+            self.event("turn_aborted", "ours", reason="interrupted"),
+        )
+        original_write = bridge._write_json_atomic
+
+        def interrupted(path, data):
+            if path.name == "result.json":
+                raise OSError("fixture result interruption")
+            return original_write(path, data)
+
+        with mock.patch.object(bridge, "_write_json_atomic", side_effect=interrupted):
+            self.assertEqual(self.watch(), 1)
+        self.assertFalse((self.rdir / "result.json").exists())
+        saved = self.read_receipt("dispatch.json")
+        checkpoint = saved["checkpoint"]
+        proof = checkpoint["terminal_observation_v1"]
+        self.assertEqual(checkpoint["offset"], self.log.stat().st_size)
+        self.assertEqual(proof["range_sha256"], hashlib.sha256(self.log.read_bytes()[saved["start_offset"]:]).hexdigest())
+        self.assertEqual(proof["token_usage"]["totals"]["total_tokens"], 100)
+        self.assertEqual(proof["abort_error"]["error_http_status"], 429)
+
+        self.log.unlink()
+        for patch in ({"v": True}, {"thread_id": "other-thread"}, {"turn_id": "other-turn"}, {"run_token": "other-token"},
+                      {"dispatch_seq": saved["dispatch_seq"] + 1}, {"ino": proof["ino"] + 1}, {"end": proof["end"] - 1},
+                      {"opening": proof["end"]}, {"floor": proof["floor"] - 1}, {"range_sha256": "invalid"},
+                      {"terminal_sha256": "0" * 64}, {"abort_error": {"error_message": "x" * 33_000}},
+                      {"token_usage": {**proof["token_usage"], "by_model": []}}):
+            with self.subTest(fields=tuple(patch)):
+                invalid = {**saved, "checkpoint": {**checkpoint, "terminal_observation_v1": {**proof, **patch}}}
+                follower = bridge.RolloutFollower(self.log, 0, self.home, "thread-a")
+                self.addCleanup(follower.close)
+                resumed = follower.open_for_resume(invalid)
+                self.assertEqual(resumed.terminal_status, "turn_aborted")
+                self.assertIsNone(resumed.terminal_observation)
+
+        self.assertEqual(self.watch(), 4)
+        result = self.read_receipt("result.json")
+        self.assertEqual(result["token_usage"], proof["token_usage"])
+        self.assertEqual(result["error_code"], "rateLimitExceeded")
+        receipt = (self.rdir / "result.json").read_bytes()
+        self.assertEqual(self.watch("--reverify-report"), 4)
+        self.assertEqual((self.rdir / "result.json").read_bytes(), receipt)
+
+    def test_resume_from_active_checkpoint_does_not_publish_partial_usage(self) -> None:
+        token = self.dispatch()
+
+        def usage(response):
+            return {"type": "token_usage_record", "payload": {"thread_id": "thread-a", "turn_id": "ours",
+                    "session_id": "session-a", "response_id": response,
+                    "usage": {"input_tokens": 10, "output_tokens": 5}}}
+
+        self.append_events(self.event("task_started", "ours"), usage("skipped"), self.message(token, "ours"))
+        self.assertEqual(self.watch(), 3)
+        saved = self.read_receipt("dispatch.json")
+        self.assertEqual(saved["checkpoint"]["offset"], self.log.stat().st_size)
+        self.append_events(usage("later"), self.event("task_complete", "ours"))
+        self.assertEqual(self.watch(), 0)
+        self.assertIsNone(self.read_receipt("result.json")["token_usage"])
+
+    def test_competing_watch_cannot_commit_a_different_terminal_against_saved_checkpoint(self) -> None:
+        token = self.dispatch()
+        prefix = self.log.read_bytes()
+        wait = bridge.RolloutFollower.wait_for_terminal
+
+        def append_turn(terminal):
+            self.append_events(
+                self.event("turn_started", "ours", turn_attribution={"turn_trigger": "queue"}), self.message(token),
+                {"type": "token_usage_record", "payload": {"thread_id": "thread-a", "turn_id": "ours",
+                    "session_id": "session-a", "response_id": "resp-a", "usage": {"input_tokens": 4, "output_tokens": 1}}},
+                terminal,
+            )
+
+        first = self.event("turn_aborted", "ours", reason="Original interruption")
+        append_turn(first)
+
+        def interleave(follower, *args, **kwargs):
+            with mock.patch.object(bridge.RolloutFollower, "wait_for_terminal", wait):
+                with mock.patch.object(bridge, "commit_round_result", side_effect=OSError("fixture interrupted before receipt")):
+                    self.assertEqual(self.watch(), 1)
+                self.assertEqual(self.read_receipt("dispatch.json")["checkpoint"]["terminal_event"], first)
+                self.log.write_bytes(prefix)
+                append_turn(self.event("turn_complete", "ours"))
+                return wait(follower, *args, **kwargs)
+
+        stderr = io.StringIO()
+        with (mock.patch.object(bridge.RolloutFollower, "wait_for_terminal", interleave), contextlib.redirect_stderr(stderr)):
+            self.assertEqual(self.watch(), 1)
+        self.assertIn("Conflicting terminal evidence", stderr.getvalue())
+        self.assertFalse((self.rdir / "result.json").exists())
+        self.assertEqual(self.watch(), 4)
+        saved = self.read_receipt("result.json")
+        self.assertEqual((saved["status"], saved["abort_reason"]), ("turn_aborted", "Original interruption"))
+        self.assertEqual(saved["token_usage"]["totals"]["total_tokens"], 5)
+
+    def test_reverify_refuses_changed_dispatch_owner_or_target_and_preserves_receipt(self) -> None:
+        token = self.dispatch("review")
+        self.append_events(
+            self.event("turn_started", "ours"), self.message(token, "ours"),
+            {"type": "token_usage_record", "payload": {"thread_id": "thread-a", "turn_id": "ours",
+             "session_id": "session-a", "response_id": "resp", "usage": {"input_tokens": 2, "output_tokens": 1}}},
+            self.event("turn_complete", "ours"),
+        )
+        self.assertEqual(self.watch(), 7)
+        path = self.rdir / "result.json"
+        receipt = path.read_bytes()
+        dispatch = self.read_receipt("dispatch.json")
+        (self.rdir / "report.md").write_text("Fixture report now ready", encoding="utf-8")
+        for different in ({"dispatch_seq": dispatch["dispatch_seq"] + 1}, {"target_turn_id": "elsewhere"},
+                          {"thread_id": "other-thread"}):
+            with self.subTest(different=different):
+                bridge._write_json_atomic(self.rdir / "dispatch.json", {**dispatch, **different})
+                self.assertEqual(self.watch("--reverify-report"), 1)
+                self.assertEqual(path.read_bytes(), receipt)
+        bridge._write_json_atomic(self.rdir / "dispatch.json", dispatch)
+        self.assertEqual(self.watch("--reverify-report"), 0)
+        self.assertEqual(self.read_receipt("result.json")["token_usage"]["totals"]["total_tokens"], 3)
+
+    def test_watch_format_errors_preserve_inflight_receipts_and_bulk_status_skips_history(self) -> None:
+        token = self.dispatch()
+        self.log.rename(self.log.with_suffix(".jsonl.zst"))
+        _seed_queue_db(self.home, [("fixture-queue-id", "thread-a", json.dumps(self.message(token)), 1)])
+        receipt = self.rdir / "dispatch.json"
+        original = receipt.read_bytes()
+        for mode in ((), ("--attach-active",), ("--resume-inflight", "--round-id", "round-001")):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(self.cli("watch", *mode, "--timeout", "0", "--json"), 1)
+            error = json.loads(out.getvalue())
+            self.assertEqual((error["status"], error["reason"]), ("error", "rollout_compressed_only"))
+            self.assertEqual(receipt.read_bytes(), original)
+
+        out = io.StringIO()
+        with (contextlib.redirect_stdout(out),
+              mock.patch.object(bridge, "_bounded_thread_history") as catalog,
+              mock.patch.object(bridge, "_open_plaintext_rollout") as rollout,
+              mock.patch.object(bridge, "_compressed_rollout_sample") as sample,
+              mock.patch.object(bridge, "writer_lock_state", return_value="active") as writer):
+            self.assertEqual(bridge.main(["--bridges-dir", str(self.handoff), "status", "--all", "--json"]), 0)
+        project, = json.loads(out.getvalue())["projects"]
+        self.assertIsNone(project["rollout_observation"])
+        self.assertTrue(project["desktop_lock_active"])
+        writer.assert_called_once()
+        for probe in (catalog, rollout, sample):
+            probe.assert_not_called()
+
+    def test_resume_checks_twin_records_before_settling_an_anonymous_abort(self) -> None:
+        header = {"type": "session_meta", "payload": {"id": "thread-a", "history_mode": "legacy"}}
+        self.log.write_text(json.dumps(header) + "\n")
+        token = self.dispatch()
+        twin = self.log.with_suffix(".jsonl.zst")
+        twin.write_bytes(b"opaque compressed fixture")
+        self.append_events(self.event("task_started", "ours"), self.message(token, "ours"))
+        with self.log.open("ab") as stream:
+            stream.write(b"malformed fixture record\n")
+        self.append_events(self.event("turn_aborted", None))
+        stamp = twin.stat().st_mtime_ns + 10_000
+        os.utime(self.log, ns=(stamp, stamp))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.watch(), 1)
+        self.assertEqual(json.loads(out.getvalue())["reason"], "rollout_mixed_history")
+        self.assertFalse((self.rdir / "result.json").exists())
+        current = bridge.load_state(self.handoff, "project")
+        self.assertEqual(current["in_flight_rounds"]["round-001"]["run_token"], token)
+
+    def test_paginated_catalog_classifies_only_the_exact_indexed_thread(self) -> None:
+        with contextlib.closing(sqlite3.connect(self.home / "state_5.sqlite")) as snapshot, snapshot:
+            snapshot.execute("ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'legacy'")
+            snapshot.execute("CREATE UNIQUE INDEX thread_id ON threads(id)")
+            snapshot.execute("UPDATE threads SET history_mode='paginated' WHERE id='thread-a'")
+        (self.home / bridge.THREAD_HISTORY_DB).write_bytes(b"SQLite format 3\x00")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.cli("status", "--json"), 0)
+        self.assertEqual(json.loads(out.getvalue())["rollout_observation"]["state"], "paginated_with_plaintext")
+        self.log.unlink()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.cli("status", "--json"), 0)
+        self.assertEqual(json.loads(out.getvalue())["rollout_observation"]["state"], "paginated_only")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.cli("watch", "--json"), 1)
+        self.assertEqual(json.loads(out.getvalue())["reason"], "rollout_paginated_only")
+        with contextlib.closing(sqlite3.connect(self.home / "state_5.sqlite")) as snapshot, snapshot:
+            snapshot.execute("DROP INDEX thread_id")
+        self.assertIsNone(bridge._bounded_thread_history(self.home, "thread-a"))
+
+    def test_watch_resumes_paginated_plaintext_with_native_user_message(self) -> None:
+        self.log.write_text('{"type":"session_meta","payload":{"id":"thread-a","history_mode":"paginated"}}\n')
+        token = self.dispatch()
+        self.append_events(self.event("task_started", "ours"), self.message(token),
+                           self.completed_user("ours", bridge.format_run_marker(token)),
+                           self.event("task_complete", "ours"))
+        self.assertEqual(self.watch(), 0)
+        self.assertEqual(self.read_receipt("result.json")["turn_id"], "ours")
+
+    def test_watch_rechecks_paginated_twin_freshness_before_using_a_terminal(self) -> None:
+        header = b'{"type":"session_meta","payload":{"id":"thread-a","history_mode":"paginated"}}\n'
+        token = "project:round:fixture"
+        twin = self.log.with_suffix(".jsonl.zst")
+        process = bridge.process_rollout_object
+
+        def make_twin_newer():
+            stamp = self.log.stat().st_mtime_ns + 1_000_000
+            os.utime(twin, ns=(stamp, stamp))
+
+        def change_after_read(event, state):
+            if event["payload"].get("type") == "task_complete":
+                make_twin_newer()
+            return process(event, state)
+
+        for timing in ("before_read", "during_terminal"):
+            with self.subTest(timing=timing):
+                twin.write_bytes(b"compressed fixture")
+                self.log.write_bytes(header)
+                stamp = twin.stat().st_mtime_ns + 1_000_000
+                os.utime(self.log, ns=(stamp, stamp))
+                follower = bridge.RolloutFollower(self.log, len(header), self.home, "thread-a")
+                try:
+                    follower.open()
+                    self.append_events(self.completed_user("ours", bridge.format_run_marker(token)),
+                                       self.event("task_complete", "ours"))
+                    if timing == "before_read":
+                        make_twin_newer()
+                    state = bridge.TurnWatchState(run_token=token)
+                    reducer = change_after_read if timing == "during_terminal" else process
+                    with mock.patch.object(bridge, "process_rollout_object", side_effect=reducer):
+                        with self.assertRaises(bridge._RolloutFormatError) as refused:
+                            follower.wait_for_terminal(state, timeout_sec=0, start_timeout_sec=0)
+                    self.assertEqual(refused.exception.state, "mixed_history")
+                finally:
+                    follower.close()
+
+    def test_copied_cursor_requires_keyed_marker_for_a_known_turn(self) -> None:
+        token = "project:round:fixture"
+        marker = bridge.format_run_marker(token)
+        self.log.write_bytes(b'{"type":"session_meta","payload":{"id":"thread-a","history_mode":"paginated"}}\n')
+        self.append_events(self.event("task_started", "ours"), self.completed_user("ours", marker))
+        prefix = self.log.read_bytes()
+        copy = self.log.with_suffix(".jsonl.1")
+        unkeyed = self.message(token)
+        foreign = self.completed_user("other", marker)
+        ours = self.completed_user("ours", marker)
+        for inputs, expected in (((foreign,), "timeout"), ((unkeyed, foreign), "timeout"),
+                                 ((foreign, unkeyed), "timeout"), ((unkeyed, ours), "turn_aborted")):
+            with self.subTest(inputs=inputs):
+                follower = bridge.RolloutFollower(self.log, len(prefix), self.home, "thread-a")
+                try:
+                    follower.open()
+                    tail = b"".join(json.dumps(event).encode() + b"\n" for event in (*inputs, self.event("turn_aborted", None)))
+                    copy.write_bytes(prefix + tail)
+                    state = bridge.TurnWatchState(run_token=token, target_turn_id="ours", active_turns={"ours"})
+                    self.assertEqual(follower.wait_for_terminal(state, timeout_sec=0, start_timeout_sec=0), expected)
+                finally:
+                    follower.close()
+                    copy.unlink(missing_ok=True)
+
+    def test_copytruncate_checks_copied_evidence_online_and_on_resume(self) -> None:
+        header = b'{"type":"session_meta","payload":{"id":"thread-a","history_mode":"paginated"}}\n'
+        token = "project:round:fixture"
+        marker = bridge.format_run_marker(token)
+        unkeyed = self.message(token)
+        foreign = self.completed_user("other", marker)
+        ours = self.completed_user("ours", marker)
+        complete = self.event("task_complete", "ours")
+        early_abort = self.event("turn_aborted", None, reason="before proof")
+        matched_abort = self.event("turn_aborted", None, reason="after proof")
+        copy = self.log.with_suffix(".jsonl.1")
+        cases = (
+            ((foreign, unkeyed, early_abort), "task_complete"),
+            ((unkeyed, foreign, early_abort), "task_complete"),
+            ((foreign, unkeyed, early_abort, complete), "task_complete"),
+            ((unkeyed, foreign, early_abort, complete), "task_complete"),
+            ((complete,), "task_complete"),
+            ((unkeyed, ours, matched_abort, complete), "task_complete"),
+            ((unkeyed, ours, matched_abort), "turn_aborted"),
+            ((early_abort, unkeyed, ours, matched_abort), "turn_aborted"),
+        )
+        for resume in (False, True):
+            for inputs, expected in cases:
+                with self.subTest(resume=resume, inputs=inputs):
+                    self.log.write_bytes(header)
+                    start = bridge.compute_file_fingerprint(self.log, len(header))
+                    follower = bridge.RolloutFollower(self.log, len(header), self.home, "thread-a")
+                    try:
+                        follower.open()
+                        self.append_events(self.event("task_started", "ours"), ours)
+                        state = bridge.TurnWatchState(run_token=token)
+                        for event in follower.iter_new_objects(state):
+                            bridge.process_rollout_object(event, state)
+                        self.assertEqual(state.target_turn_id, "ours")
+                        offset, fingerprint = follower.current_checkpoint_cursor()
+                        checkpoint = state.snapshot_for_checkpoint(self.log, offset, fingerprint)
+
+                        tail = b"".join(json.dumps(event).encode() + b"\n" for event in inputs)
+                        copy.write_bytes(self.log.read_bytes() + tail)
+                        self.log.write_bytes(header)
+                        self.append_events(complete)
+                        if resume:
+                            follower.close()
+                            follower = bridge.RolloutFollower(self.log, len(header), self.home, "thread-a")
+                            state = follower.open_for_resume({
+                                "run_token": token, "checkpoint": checkpoint, "start_offset": len(header),
+                                "start_fingerprint": start,
+                            })
+                        self.assertEqual(follower.wait_for_terminal(state, timeout_sec=0, start_timeout_sec=0), expected)
+                        self.assertEqual(state.target_turn_id, "ours")
+                        if expected == "turn_aborted":
+                            self.assertEqual(state.terminal_event["payload"]["reason"], "after proof")
+                    finally:
+                        follower.close()
+                        copy.unlink(missing_ok=True)
+
+    def test_copied_cursor_waits_for_proof_before_resolving_a_pending_abort(self) -> None:
+        header = b'{"type":"session_meta","payload":{"id":"thread-a","history_mode":"paginated"}}\n'
+        self.log.write_bytes(header)
+        follower = bridge.RolloutFollower(self.log, len(header), self.home, "thread-a")
+        self.addCleanup(follower.close)
+        follower.open()
+        copy = self.log.with_suffix(".jsonl.1")
+        terminals = (self.event("task_complete", "other"), self.event("task_complete", "ours"))
+        copy.write_bytes(header + b"".join(json.dumps(event).encode() + b"\n" for event in terminals))
+        state = bridge.TurnWatchState(
+            run_token="project:round:fixture", target_turn_id="ours", active_turns={"ours", "other"},
+            pending_null_aborts=[(self.event("turn_aborted", None), {"ours", "other"})],
+        )
+        self.assertEqual(follower.wait_for_terminal(state, timeout_sec=0, start_timeout_sec=0), "task_complete")
+        self.assertEqual(state.terminal_event, terminals[1])
+
+    @staticmethod
+    def completed_user(turn: str, text: str) -> dict:
+        item = {"type": "UserMessage", "content": [{"type": "text", "text": text}]}
+        return {"type": "event_msg", "payload": {"type": "item_completed", "turn_id": turn, "item": item}}
+
+    def test_native_user_message_alone_and_paired_binds_the_authoritative_turn(self) -> None:
+        token = "project:round:fixture"
+        completed = self.completed_user("ours", bridge.format_run_marker(token) + "\nFixture")
+        projection = self.message(token)
+        for records in ((completed,), (projection, completed), (completed, projection)):
+            with self.subTest(records=records):
+                state = bridge.TurnWatchState(run_token=token)
+                for record in (self.event("task_started", "queued", turn_attribution={"turn_trigger": "queue"}), *records):
+                    self.assertFalse(bridge.process_rollout_object(record, state))
+                self.assertEqual(state.target_turn_id, "ours")
+                self.assertFalse(state.ambiguous_user_message)
+                self.assertFalse(state.unassigned_headers)
+                self.assertFalse(bridge.process_rollout_object(self.event("task_complete", "queued"), state))
+                self.assertTrue(bridge.process_rollout_object(self.event("task_complete", "ours"), state))
+
+    def test_native_user_message_rejects_foreign_ordinary_and_nonuser_evidence(self) -> None:
+        token = "project:round:fixture"
+        marker = bridge.format_run_marker(token)
+        foreign = bridge.format_run_marker("project:round:other")
+        for text in (foreign, f"Ordinary prompt\n{marker}"):
+            with self.subTest(text=text):
+                state = bridge.TurnWatchState(run_token=token)
+                for record in (
+                    self.message(token),
+                    self.event("task_started", "other", turn_attribution={"turn_trigger": "queue"}),
+                    self.completed_user("other", text),
+                    self.event("task_complete", "other"),
+                ):
+                    self.assertFalse(bridge.process_rollout_object(record, state))
+                self.assertIsNone(state.target_turn_id)
+                self.assertFalse(bridge.process_rollout_object(self.completed_user("ours", marker), state))
+                self.assertTrue(bridge.process_rollout_object(self.event("task_complete", "ours"), state))
+        for record in (self.completed_user("", marker), self.completed_user("ours", marker)):
+            if record["payload"]["turn_id"]:
+                record["payload"]["item"]["type"] = "AgentMessage"
+            state = bridge.TurnWatchState(run_token=token)
+            self.assertFalse(bridge.process_rollout_object(record, state))
+            self.assertFalse(state.saw_target_marker)
+
+    def test_native_user_message_proves_queue_acceptance_and_copied_cursor(self) -> None:
+        self.log.write_text('{"type":"session_meta","payload":{"id":"thread-a","history_mode":"paginated"}}\n')
+        run = subprocess.run
+
+        def fail_after_native_marker(argv, **options):
+            if argv[:2] != ["/usr/bin/true", "queue"]:
+                return run(argv, **options)
+            receipt = self.read_receipt("dispatch.json")
+            token = receipt["run_token"]
+            self.append_events(self.completed_user("ours", bridge.format_run_marker(token)))
+            with self.log.open("rb") as stream:
+                self.assertIsNotNone(bridge._fd_recovery_evidence(stream.fileno(), receipt["start_offset"], token, "ours"))
+                self.assertIsNone(bridge._fd_recovery_evidence(stream.fileno(), receipt["start_offset"], token, "other"))
+            return subprocess.CompletedProcess(argv, 1, "", "Error: queue rejected before enqueue")
+
+        with mock.patch.object(bridge.subprocess, "run", side_effect=fail_after_native_marker):
+            self.assertEqual(self.cli("dispatch", "--task-text", "Fixture", "--no-wait", "--rework"), 0)
+        self.assertEqual(self.read_receipt("dispatch.json")["phase"], "queued_after_nonzero_exit")
+        self.assertEqual(bridge.load_state(self.handoff, "project")["batch_loops"], {"default": 1})
+
+    def test_queue_failure_after_compression_keeps_unresolved_ownership(self) -> None:
+        run = subprocess.run
+
+        def compress_after_queue(argv, **options):
+            if argv[:2] != ["/usr/bin/true", "queue"]:
+                return run(argv, **options)
+            self.log.rename(self.log.with_suffix(".jsonl.zst"))
+            return subprocess.CompletedProcess(argv, 1, "", "Error: queue rejected before enqueue")
+
+        with mock.patch.object(bridge.subprocess, "run", side_effect=compress_after_queue):
+            self.assertEqual(self.cli("dispatch", "--round-id", "round-001", "--raw-message", "fixture",
+                                      "--rework", "--batch-id", "batch", "--no-wait"), 6)
+        self.assertEqual(self.read_receipt("dispatch.json")["phase"], "unknown")
+        state = bridge.load_state(self.handoff, "project")
+        self.assertEqual(state["batch_loops"]["batch"], 1)
+        self.assertIn("round-001", state["in_flight_rounds"])
+        self.assertFalse((self.rdir / "result.json").exists())
+
+    def test_queue_failure_can_prove_acceptance_on_the_open_fd_after_compression(self) -> None:
+        run = subprocess.run
+
+        def compress_after_acceptance(argv, **options):
+            if argv[:2] != ["/usr/bin/true", "queue"]:
+                return run(argv, **options)
+            token = self.read_receipt("dispatch.json")["run_token"]
+            self.append_events(self.message(token, "ours"), self.event("task_complete", "ours"))
+            self.log.unlink()
+            self.log.with_suffix(".jsonl.zst").write_bytes(b"opaque compressed fixture")
+            return subprocess.CompletedProcess(argv, 9, "", "fixture lost acknowledgement")
+
+        with mock.patch.object(bridge.subprocess, "run", side_effect=compress_after_acceptance):
+            self.assertEqual(self.cli("dispatch", "--round-id", "round-001", "--raw-message", "fixture", "--rework"), 0)
+        self.assertEqual(self.read_receipt("result.json")["turn_id"], "ours")
+        self.assertEqual(self.read_receipt("dispatch.json")["phase"], "finalized")
+        self.assertEqual(bridge.load_state(self.handoff, "project")["batch_loops"], {"default": 1})
+
+    def test_queue_failure_with_malformed_materialized_history_cannot_prove_rejection(self) -> None:
+        header = {"type": "session_meta", "payload": {"id": "thread-a", "history_mode": "legacy"}}
+        self.log.write_text(json.dumps(header) + "\n")
+        run = subprocess.run
+
+        def fail_with_bad_twin(argv, **options):
+            if argv[:2] != ["/usr/bin/true", "queue"]:
+                return run(argv, **options)
+            twin = self.log.with_suffix(".jsonl.zst")
+            twin.write_bytes(b"opaque compressed fixture")
+            with self.log.open("ab") as stream:
+                stream.write(b"malformed fixture record\n")
+            stamp = twin.stat().st_mtime_ns + 10_000
+            os.utime(self.log, ns=(stamp, stamp))
+            return subprocess.CompletedProcess(argv, 1, "", "Error: queue rejected before enqueue")
+
+        with mock.patch.object(bridge.subprocess, "run", side_effect=fail_with_bad_twin):
+            self.assertEqual(self.cli("dispatch", "--task-text", "Fixture", "--no-wait", "--rework"), 6)
+        self.assertEqual(self.read_receipt("dispatch.json")["phase"], "unknown")
+        state = bridge.load_state(self.handoff, "project")
+        self.assertEqual(state["batch_loops"], {"default": 1})
+        self.assertIn("round-001", state["in_flight_rounds"])
 
     def test_standalone_watch_from_offset_reports_task_error(self) -> None:
         self.append_events(self.event("task_started", "ours", started_at=1767225660))
@@ -1912,6 +2482,10 @@ class TestConcurrentRoundRecovery(unittest.TestCase):
             bridge.process_rollout_object(self.event("task_started", turn_id, started_at=1767225660), state)
         bridge.process_rollout_object(self.message(token, "ours"), state)
         state.lose_cursor()
+        bridge.process_rollout_object(self.event("task_started", "unrelated", turn_attribution={"turn_trigger": "queue"}), state)
+        bridge.process_rollout_object(self.message(token), state)
+        self.assertIsNone(state.tentative_turn_id)
+        bridge.process_rollout_object(self.completed_user("unrelated", bridge.format_run_marker(token)), state)
         self.assertFalse(bridge.process_rollout_object(self.event("task_complete", "unrelated"), state))
         self.assertEqual(state.turn_start_times, {"ours": "2026-01-01T00:01:00+00:00"})
         self.assertTrue(bridge.process_rollout_object(self.event("task_complete", "ours"), state))

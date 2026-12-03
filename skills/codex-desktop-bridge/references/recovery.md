@@ -19,15 +19,30 @@ From Antigravity, live waits show 🟢 in the sidebar. Success or explicit cance
 | `5` | Queue consumed with no correlated turn | Inspect the Desktop chat and bridge status before deciding whether to retry |
 | `6` | Dispatch acceptance uncertain | Resume the existing round by ID and check for acknowledgement |
 | `7` | Design or review report missing or stale | Ask for the expected report and recheck that round with `--reverify-report` |
-| `8` | Turn ended with `task_error` | Read `error_code` and `error_message` in the result |
+| `8` | Turn ended with `task_error` | Check the error classification, HTTP status, and local receipt |
 
 ## Recover a turn-level error
 
-For `cyber_policy`, a provider policy block stopped the turn. Use any partial report to assess the workspace state and address the policy issue. Resuming by round ID returns the settled error receipt. If the user manually starts a permitted continuation with *Keep going* in Desktop, use `watch --project PROJECT --attach-active --json` while that turn is open. For spend, usage, or rate limits, pause automatic retries until quota or limits recover.
+Use `status --project PROJECT --json` for the settled round's code, classification, and HTTP status. The local result receipt includes the native message and any redacted details. For an interrupted round, confirm the live turn and workspace state before taking another action. A retry is a separate decision.
+
+| Classification | What to verify |
+| --- | --- |
+| `spend_limit` | Ask the budget owner to check the API key, project, or organization cap named by the code. |
+| `rate_limit` | Check the service's wait window and the original turn status. |
+| `usage_limit` | Check quota recovery or an authorized quota change and verify the original round settled. |
+| `session_budget` | Review the session budget and observed usage before continuing the loop. |
+| `context_window` | Review the context size and the authorized scope for a continuation. |
+| `policy` | Check the provider policy and workspace state. For `policyCapacityUnavailable` or `policy_capacity_unavailable`, check capacity on the authorized route. |
+| `transport` | Check connectivity, the original receipt, and the queue. Check the service limit first when HTTP 429 is also present. |
+| Unclassified | Use the explicit code or status to check service capacity, configuration, or authorization. HTTP 429 alone requires checking the service's limit and original turn state. |
+
+Resuming by round ID returns the first settled observation. If the user starts a permitted continuation with *Keep going* in Desktop, use `watch --project PROJECT --attach-active --json` while that turn is open. A missing `token_usage` can mean the observer missed the opening, crossed a rollout generation, or could not prove the range or a legacy baseline. An older terminal checkpoint can still settle the round and recover its embedded error. Reverification updates report evidence and preserves the original usage and error attribution.
 
 ## Recover a direct Desktop operation
 
 If direct creation returns `bound_pending_activation` with exit 3, open the returned `codex://threads/…` URL in Desktop and use `status --project PROJECT --json` to confirm the writer is active. The binding already points to that chat. Do not rerun `new-task --direct`.
+
+If direct startup returns `app_server_startup_failed`, check `doctor --json` for the selected CLI source, version, app-server capability and process cleanup. The short-lived server starts with the plugin feature disabled. Review configuration compatibility and confirm process cleanup before retrying. Use the receipt's native recovery path after an uncertain business request.
 
 If native creation may have occurred before a binding was confirmed, use the returned details and check Desktop and the bridge slot first. Preserve a returned UUID for verification, and confirm the exact chat and workspace before any manual binding. An absent receipt or lost response leaves the native outcome uncertain.
 
@@ -36,6 +51,12 @@ If the receipt includes `process_cleanup: unverified`, the bridge stopped becaus
 If direct archive cannot confirm the outcome, inspect the exact chat and binding from the receipt. When `archive_path` is `self_archive` and the receipt reports `recovery_required` (exit 6), retain its `request_id`. A queued request can execute after the command times out or is interrupted. While the outcome is unknown, do not resend it, send other work to the target, or bind any spawned descendant. Desktop can interrupt the self-archiving turn during a successful archive. Check Desktop storage and the writer state for confirmation.
 
 Once the exact target is confirmed archived and its writer is idle, rerun `archive --project PROJECT --direct --json` to finish clearing the remaining binding through `already_archived`. If the receipt reports that unbind is already visible and durability is uncertain, check the binding state before taking further archive action.
+
+## Recover rollout observation
+
+Run `status --project PROJECT --json` and inspect `rollout_observation` for the exact binding. `paginated_with_plaintext` means the bound thread can be observed through its verified JSONL file. With `rollout_paginated_only`, `rollout_compressed_only`, or `rollout_mixed_history`, recheck after Desktop materializes verified plaintext or use a thread with a verified rollout for new work. For `rollout_history_unavailable`, verify the binding and the selected Codex home in Desktop.
+
+Keep the original round when its queue outcome is unknown or it was already queued. Once its history is readable, resume with `watch --project PROJECT --resume-inflight --round-id ROUND --json`. For a pending launcher operation, use the original `--resume-relay` command from the receipt. A verified pre-queue refusal can release its reservation. A format refusal after a native operation may require verifying the exact UUID in Desktop before clearing or repairing the binding.
 
 ## Recover a Desktop launcher relay
 

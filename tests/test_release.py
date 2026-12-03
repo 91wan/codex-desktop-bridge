@@ -1,6 +1,7 @@
 """Release contracts for the native plugin, standalone CLI and diagnostics."""
 
 import contextlib
+import datetime as dt
 import fnmatch
 import importlib.metadata
 import importlib.util
@@ -16,6 +17,7 @@ import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 from unittest import mock
 from urllib.parse import unquote, urlsplit
@@ -29,7 +31,9 @@ PROJECT_URL = "https://github.com/91wan/" + BRAND
 SKILL_PATH = Path("skills") / BRAND
 TEMPLATES = {"design_task.md", "impl_task.md", "review_task.md", "report_template.md"}
 PROFILE_TEMPLATE = SKILL_PATH / "templates" / "profiles" / "pr-review-loop.md"
-PLUGIN_FILES = {
+HOOK_DIR = SKILL_PATH / "templates" / "hooks"
+HOOK_FILES = {HOOK_DIR / name for name in ("README.md", "hooks.example.json", "guard.py", "guard-policy.example.json")}
+HISTORICAL_PLUGIN_FILES = {
     Path("plugin.json"), Path("assets/logo.svg"), Path("LICENSE"),
     Path("README.md"), Path("README.zh-CN.md"), SKILL_PATH / "SKILL.md",
     SKILL_PATH / "bridge.py", SKILL_PATH / "__init__.py",
@@ -37,8 +41,16 @@ PLUGIN_FILES = {
     *(SKILL_PATH / "templates" / name for name in TEMPLATES),
     PROFILE_TEMPLATE,
 }
+PLUGIN_FILES = HISTORICAL_PLUGIN_FILES | HOOK_FILES
+HISTORICAL_LAYOUTS = [("2.0.0", HISTORICAL_PLUGIN_FILES - {PROFILE_TEMPLATE})] + [
+    (version, HISTORICAL_PLUGIN_FILES) for version in (
+        "2.0.0", "2.0.1", "2.1.0", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.2.4", "2.2.5", "2.2.6",
+    )
+]
+PREVIOUS_RELEASE = "cc0e388f1fe476937eb1fa5c6599c92d3108af1d"
 STATE_DB = "state_5.sqlite"
 QUEUE_DB = "queue_1.sqlite"
+HISTORY_DB = "thread_history_1.sqlite"
 HOME_PREFIXES = tuple("/" + root + "/" for root in ("Users", "home"))
 LEGACY_DIRECTORY = "bridges" + "/"
 DATABASE_REFERENCE = re.compile(r"\b[\w#?-]+[.]sqlite(?:3)?(?:-(?:wal|shm|journal))?\b", re.IGNORECASE)
@@ -55,7 +67,7 @@ SYNTHETIC_UUID = re.compile(
 
 
 def _text_findings(path, text):
-    allowed_databases = {STATE_DB, QUEUE_DB}
+    allowed_databases = {STATE_DB, QUEUE_DB, HISTORY_DB}
     if path in ("tests/test_bridge.py", "tests/test_release.py"):
         # Known SQLite protocol files in fixture code can have private-copy sidecars.
         allowed_databases |= {name + ext for name in (STATE_DB, QUEUE_DB) for ext in ("-wal", "-shm", "-journal")}
@@ -93,6 +105,7 @@ def _isolated_env(home, **extra):
         "CODEX_DESKTOP_BRIDGE_HOME", "CODEX_HOME", "PYTHONPATH", "PYTHONHOME",
     ):
         env.pop(key, None)
+    env.pop("CODEX_SQLITE_HOME", None)
     return {
         **env, "HOME": str(home), "CODEX_HOME": str(home / ".codex"),
         "PYTHONDONTWRITEBYTECODE": "1", **extra,
@@ -100,16 +113,25 @@ def _isolated_env(home, **extra):
 
 
 def _sections(text):
-    """Read the simple one-line fields pinned by the packaging contract."""
+    """Read the simple fields pinned by the packaging contract on Python 3.10+."""
     result = {}
     current = None
-    for line in text.splitlines():
+    lines = iter(text.splitlines())
+    for line in lines:
         if re.fullmatch(r"\[[\w.-]+\]", line):
             current = result.setdefault(line[1:-1], {})
         elif current is not None:
             name, separator, value = line.partition("=")
             if separator and re.fullmatch(r"[\w-]+", name.strip()):
-                current[name.strip()] = value.strip()
+                value = value.strip()
+                if value == "[":
+                    entries = []
+                    for entry in lines:
+                        if entry.strip() == "]":
+                            break
+                        entries.append(entry.strip())
+                    value = "[" + "".join(entries).removesuffix(",") + "]"
+                current[name.strip()] = value
     return result
 
 
@@ -126,7 +148,7 @@ class ReleaseLayoutTests(unittest.TestCase):
             manifest["description"],
             "Orchestrate and review tasks in live Codex Desktop chats from Antigravity via codex queue and macOS kqueue.",
         )
-        self.assertEqual(manifest["version"], "2.2.6")
+        self.assertEqual(manifest["version"], "2.3.0")
         self.assertEqual(manifest["author"], {"name": "91wan", "url": "https://github.com/91wan"})
         self.assertEqual(manifest["homepage"], PROJECT_URL)
         self.assertEqual(manifest["repository"], PROJECT_URL)
@@ -217,6 +239,7 @@ class ReleaseLayoutTests(unittest.TestCase):
         self.assertEqual({path for path in tracked if path.name in TEMPLATES},
                          {SKILL_PATH / "templates" / name for name in TEMPLATES})
         self.assertEqual({path for path in tracked if path.name == "SKILL.md"}, {SKILL_PATH / "SKILL.md"})
+        self.assertEqual({path for path in tracked if path.is_relative_to(HOOK_DIR)}, HOOK_FILES)
         self.assertEqual(findings, [], "\n".join(findings))
 
     def test_privacy_rules_detect_leaks_and_limit_fixture_exceptions(self):
@@ -272,7 +295,8 @@ class ReleaseLayoutTests(unittest.TestCase):
             '{' + PACKAGE + '="skills/' + BRAND + '"}',
         )
         patterns = json.loads(config["tool.setuptools.package-data"][PACKAGE])
-        self.assertEqual(patterns, ["templates/*.md", "templates/profiles/*.md"])
+        self.assertEqual(patterns[:2], ["templates/*.md", "templates/profiles/*.md"])
+        self.assertCountEqual(patterns[2:], [path.relative_to(SKILL_PATH).as_posix() for path in HOOK_FILES])
         self.assertEqual(Path(bridge.__file__).resolve(), PACKAGE_DIR / "bridge.py")
         with tempfile.TemporaryDirectory() as tmp:
             temp = Path(tmp).resolve()
@@ -295,7 +319,7 @@ class ReleaseLayoutTests(unittest.TestCase):
                 wheels.mkdir()
                 for args in (
                     ["wheel", "--no-deps", "--no-build-isolation", "--no-index", "--wheel-dir", str(wheels), str(source)],
-                    ["install", "--no-deps", "--no-index", "--target", str(site)],
+                    ["install", "--no-deps", "--no-index", "--no-compile", "--target", str(site)],
                 ):
                     invocation = [*args, *map(str, wheels.glob("*.whl"))] if args[0] == "install" else args
                     run = subprocess.run(
@@ -303,6 +327,14 @@ class ReleaseLayoutTests(unittest.TestCase):
                         cwd=temp, env=env, capture_output=True, text=True, timeout=40,
                     )
                     self.assertEqual(run.returncode, 0, run.stderr)
+                wheel, = wheels.glob("*.whl")
+                self.assertTrue(wheel.name.startswith("codex_desktop_bridge-2.3.0-"))
+                with zipfile.ZipFile(wheel) as archive:
+                    prefix = PACKAGE + "/templates/hooks/"
+                    self.assertEqual({name for name in archive.namelist() if name.startswith(prefix)},
+                                     {prefix + path.name for path in HOOK_FILES})
+                    for path in HOOK_FILES:
+                        self.assertEqual(archive.read(prefix + path.name), (ROOT / path).read_bytes())
                 script = site / "bin" / BRAND
                 command = [sys.executable, "-B", str(script), "--help"]
             else:
@@ -328,6 +360,12 @@ class ReleaseLayoutTests(unittest.TestCase):
                                  (PACKAGE_DIR / "templates" / template).read_bytes())
             profile = PROFILE_TEMPLATE.relative_to(SKILL_PATH)
             self.assertEqual((installed / profile).read_bytes(), (PACKAGE_DIR / profile).read_bytes())
+            self.assertEqual({path.name for path in (installed / HOOK_DIR.relative_to(SKILL_PATH)).iterdir()},
+                             {path.name for path in HOOK_FILES})
+            for path in HOOK_FILES:
+                asset = installed / path.relative_to(SKILL_PATH)
+                self.assertTrue(stat.S_ISREG(asset.lstat().st_mode))
+                self.assertEqual(asset.read_bytes(), (ROOT / path).read_bytes())
             resolved = subprocess.run(
                 [sys.executable, "-B", "-c", "from codex_desktop_bridge import bridge; print(bridge.TEMPLATES_DIR)"],
                 env=env, cwd=temp, capture_output=True, text=True, timeout=10,
@@ -384,6 +422,7 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual((self.target / relative).read_bytes(), (self.source / relative).read_bytes())
         self.assertIn("codex-bridge", result.stdout + result.stderr)
         self.assertEqual((legacy / "owner-content").read_text(), "keep\n")
+        self.assertFalse((self.home / ".codex").exists())
 
     def test_copy_upgrade_preserves_the_installed_disable_setting(self):
         source_manifest = self.source / "plugin.json"
@@ -406,36 +445,141 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("disabled", linked.stdout + linked.stderr)
         self.assertEqual(source_manifest.read_bytes(), original)
 
-    def test_previous_copy_upgrades_and_uninstalls_with_exact_target_validation(self):
-        installed = self.install()
-        self.assertEqual(installed.returncode, 0, installed.stderr)
-        profile = self.target / PROFILE_TEMPLATE
-        profile.unlink()
-        profile.parent.rmdir()
-        manifest = self.target / "plugin.json"
+    def fixture_layout(self, root, version, files, *, disabled=True):
+        for file in files:
+            destination = root / file
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(self.source / file, destination)
+        manifest = root / "plugin.json"
         data = json.loads(manifest.read_bytes())
-        manifest.write_text(json.dumps({**data, "disabled": True}), encoding="utf-8")
-        upgraded = self.install()
-        self.assertEqual(upgraded.returncode, 0, upgraded.stderr)
-        self.assertEqual(profile.read_bytes(), (self.source / PROFILE_TEMPLATE).read_bytes())
-        self.assertTrue(json.loads(manifest.read_bytes())["disabled"])
+        manifest.write_text(json.dumps({**data, "version": version, "disabled": disabled}), encoding="utf-8")
 
-        profile.unlink()
-        profile.parent.rmdir()
-        unexpected = profile.parent.parent / "local-data.md"
-        unexpected.write_text("Fixture owned by the user\n", encoding="utf-8")
-        rejected = self.install("--uninstall")
-        self.assertNotEqual(rejected.returncode, 0)
-        self.assertEqual(unexpected.read_text(encoding="utf-8"), "Fixture owned by the user\n")
-        unexpected.unlink()
-        removed = self.install("--uninstall")
-        self.assertEqual(removed.returncode, 0, removed.stderr)
-        self.assertFalse(self.target.exists())
-        (self.source / PROFILE_TEMPLATE).unlink()
-        (self.source / PROFILE_TEMPLATE).parent.rmdir()
-        rejected = self.install()
-        self.assertNotEqual(rejected.returncode, 0)
-        self.assertFalse(self.target.exists())
+    def test_historical_copy_layouts_upgrade_and_uninstall(self):
+        for version, files in HISTORICAL_LAYOUTS:
+            for operation in ("upgrade", "uninstall"):
+                with self.subTest(version=version, profile=PROFILE_TEMPLATE in files, operation=operation):
+                    self.fixture_layout(self.target, version, files)
+                    if operation == "upgrade":
+                        result = self.install()
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        data = json.loads((self.target / "plugin.json").read_bytes())
+                        self.assertEqual(data["version"], "2.3.0")
+                        self.assertIs(data["disabled"], True)
+                        self.assertEqual({p.relative_to(self.target) for p in self.target.rglob("*") if p.is_file()},
+                                         PLUGIN_FILES)
+                        for file in HOOK_FILES:
+                            self.assertEqual((self.target / file).read_bytes(), (self.source / file).read_bytes())
+                    removed = self.install("--uninstall")
+                    self.assertEqual(removed.returncode, 0, removed.stderr)
+                    self.assertFalse(self.target.exists())
+
+    def test_malformed_and_mixed_copy_layouts_are_preserved(self):
+        missing = HOOK_DIR / "guard.py"
+        for version, files in (
+            ("2.3.0", PLUGIN_FILES - {missing}), ("2.3.1", HISTORICAL_PLUGIN_FILES),
+            ("2.3.0", PLUGIN_FILES - {PROFILE_TEMPLATE}), ("2.2.6", PLUGIN_FILES),
+            ("2.2.6", HISTORICAL_PLUGIN_FILES - {PROFILE_TEMPLATE}), ("2.2.7", HISTORICAL_PLUGIN_FILES),
+            ("2.0.1", HISTORICAL_PLUGIN_FILES - {PROFILE_TEMPLATE}), ("2.3", PLUGIN_FILES),
+        ):
+            with self.subTest(version=version, files=files):
+                self.fixture_layout(self.target, version, files)
+                before = (self.target / "plugin.json").read_bytes()
+                self.assertNotEqual(self.install().returncode, 0)
+                self.assertNotEqual(self.install("--uninstall").returncode, 0)
+                self.assertEqual((self.target / "plugin.json").read_bytes(), before)
+                shutil.rmtree(self.target)
+
+    def test_installer_rechecks_manifest_identity_during_validation_and_before_replacement(self):
+        script = ROOT / "scripts" / "install.sh"
+        definitions = script.read_text(encoding="utf-8").split("<<'PY'\n", 1)[1].rsplit("\ntry:\n    main()", 1)[0]
+        installer = {}
+        exec(compile(definitions, str(script), "exec"), installer)
+        self.fixture_layout(self.target, "2.2.6", HISTORICAL_PLUGIN_FILES)
+        manifest = self.target / "plugin.json"
+        original = manifest.read_bytes()
+        tree = installer["read_tree"]
+
+        def change_after_read(fd, allowed, path, **settings):
+            yield from tree(fd, allowed, path, **settings)
+            if path == Path():
+                manifest.write_bytes(original + b"\n")
+
+        with mock.patch.dict(installer, {"read_tree": change_after_read}):
+            with self.assertRaisesRegex(ValueError, "manifest changed during layout validation"):
+                installer["read_package"](self.target, exact=True, allow_previous=True)
+        with installer["open_directory"](self.target.parent) as parent_fd:
+            target_info = installer["target_info"](parent_fd)
+            installed = installer["verify_target"](self.target.parent, parent_fd, target_info)
+            manifest.write_bytes(original)
+            with self.assertRaisesRegex(ValueError, "installed manifest changed"):
+                installer["check_target"](self.target.parent, parent_fd, target_info, installed)
+        self.assertEqual(manifest.read_bytes(), original)
+
+    def test_installer_rejects_unexpected_or_linked_hook_entries(self):
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        hook = self.target / HOOK_DIR / "guard.py"
+        elsewhere = self.base / "retained-guard.py"
+        missing = hook.read_bytes()
+        extra = hook.parent / "unrecognized.py"
+        extra.write_text("fixture", encoding="utf-8")
+        self.assertNotEqual(self.install("--uninstall").returncode, 0)
+        self.assertEqual(extra.read_text(encoding="utf-8"), "fixture")
+        extra.unlink()
+        hook.rename(elsewhere)
+        for link in (hook.symlink_to, lambda target: os.link(target, hook)):
+            link(elsewhere)
+            self.assertNotEqual(self.install("--uninstall").returncode, 0)
+            self.assertEqual(elsewhere.read_bytes(), missing)
+            hook.unlink()
+        elsewhere.rename(hook)
+        self.assertEqual(self.install("--uninstall").returncode, 0)
+        for name in ("guard.py", "unexpected.py"):
+            path = self.source / HOOK_DIR / name
+            if path.exists():
+                path.unlink()
+            else:
+                path.write_text("fixture", encoding="utf-8")
+            self.assertNotEqual(self.install().returncode, 0)
+            self.assertNotEqual(self.install("--dev").returncode, 0)
+            self.assertFalse(os.path.lexists(self.target))
+            if path.exists():
+                path.unlink()
+            else:
+                shutil.copyfile(ROOT / HOOK_DIR / name, path)
+
+    def test_new_installer_rejects_an_old_source_before_replacing_copy(self):
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        old_source = self.base / "previous"
+        self.fixture_layout(old_source, "2.2.6", HISTORICAL_PLUGIN_FILES)
+        denied = self.install("--source", str(old_source))
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.3.0")
+
+    def test_historical_installer_refuses_direct_copy_downgrade(self):
+        previous = subprocess.run(["git", "show", f"{PREVIOUS_RELEASE}:scripts/install.sh"], cwd=ROOT, capture_output=True)
+        if previous.returncode:
+            self.skipTest("The v2.2.6 installer blob is unavailable in this checkout")
+        old_script = self.base / "historical-install.sh"
+        old_script.write_bytes(previous.stdout)
+        old_source = self.base / "previous"
+        self.fixture_layout(old_source, "2.2.6", HISTORICAL_PLUGIN_FILES)
+
+        def downgrade():
+            return subprocess.run(["bash", str(old_script), "--source", str(old_source)],
+                                  cwd=self.base, env=_isolated_env(self.home), capture_output=True, text=True, timeout=12)
+
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        blocked = downgrade()
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("Unexpected or missing files", blocked.stderr)
+        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.3.0")
+        self.assertEqual(self.install("--uninstall").returncode, 0)
+        installed = downgrade()
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.2.6")
 
     def test_dev_links_uninstall_and_honor_explicit_plugins_dir(self):
         explicit = self.base / "explicit plugins"
@@ -445,6 +589,10 @@ class InstallerTests(unittest.TestCase):
         link = explicit / BRAND
         self.assertTrue(link.is_symlink())
         self.assertEqual(link.resolve(), self.source)
+        for file in HOOK_FILES:
+            self.assertTrue(stat.S_ISREG((link / file).lstat().st_mode))
+            self.assertEqual((link / file).read_bytes(), (ROOT / file).read_bytes())
+        self.assertFalse((self.home / ".codex").exists())
         self.assertFalse(from_env.exists())
         removed = self.install("--plugins-dir", str(explicit), "--uninstall")
         self.assertEqual(removed.returncode, 0, removed.stderr)
@@ -459,6 +607,19 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(removed.returncode, 0, removed.stderr)
         self.assertFalse(copy_profile.exists())
         self.assertFalse((from_env / BRAND).exists())
+
+    def test_old_dev_link_upgrades_without_modifying_linked_checkout(self):
+        old_source = self.base / "previous checkout"
+        self.fixture_layout(old_source, "2.0.0", HISTORICAL_PLUGIN_FILES - {PROFILE_TEMPLATE})
+        (old_source / ".git").mkdir()
+        self.target.parent.mkdir(parents=True)
+        self.target.symlink_to(old_source, target_is_directory=True)
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.target.is_symlink())
+        self.assertIs(json.loads((self.target / "plugin.json").read_bytes())["disabled"], True)
+        self.assertEqual(json.loads((old_source / "plugin.json").read_bytes())["version"], "2.0.0")
+        self.assertFalse((old_source / HOOK_DIR).exists())
 
     def test_unknown_or_git_backed_targets_and_unsafe_sources_are_preserved(self):
         self.target.mkdir(parents=True)
@@ -493,6 +654,24 @@ class InstallerTests(unittest.TestCase):
 
 
 class SnapshotTests(unittest.TestCase):
+    def test_optional_history_snapshot_limits_main_plus_wal_and_attempts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            source = home / STATE_DB
+            wal = source.with_name(source.name + "-wal")
+            for path, size in ((source, 31 * 1024 * 1024), (wal, 1024 * 1024 + 1)):
+                with path.open("wb") as stream:
+                    stream.truncate(size)
+            with (mock.patch.object(Path, "open", side_effect=AssertionError("oversize snapshot copied bytes")),
+                  mock.patch.object(sqlite3, "connect", side_effect=AssertionError("oversize snapshot opened SQLite"))):
+                self.assertIsNone(bridge._bounded_thread_history(home, "fixture"))
+
+            with mock.patch.object(bridge, "_copy_sqlite_snapshot", return_value=False) as racing:
+                self.assertIsNone(bridge._bounded_thread_history(home, "fixture"))
+            racing.assert_called_once()
+            self.assertEqual(racing.call_args.kwargs["byte_limit"], 32 * 1024 * 1024)
+            self.assertFalse(racing.call_args.args[1].parent.exists())
+
     def test_wal_only_row_is_visible_through_private_read_only_copy(self):
         with tempfile.TemporaryDirectory() as tmp:
             fixture = Path(tmp).resolve()
@@ -671,9 +850,7 @@ class DoctorTests(unittest.TestCase):
             connection.commit()
 
     def doctor(self, *, runtime=None, codex_home=None, **extra):
-        args = ["--codex-home", str(codex_home or self.codex)]
-        if runtime is not None:
-            args.extend(["--bridges-dir", str(runtime)])
+        args = ["--codex-home", str(codex_home or self.codex), "--bridges-dir", str(runtime or self.runtime)]
         out, err = io.StringIO(), io.StringIO()
         with (
             mock.patch.dict(os.environ, self.environment(**extra), clear=True),
@@ -685,7 +862,8 @@ class DoctorTests(unittest.TestCase):
             code = bridge.main([*args, "doctor", "--json"])
         self.assertEqual(err.getvalue(), "")
         result = json.loads(out.getvalue())
-        self.assertEqual(set(result), {"checks", "ready_for", "exit_code", "plugin_version", "default_model"})
+        self.assertEqual(set(result), {"checks", "ready_for", "exit_code", "plugin_version", "default_model",
+                                       "selected_cli_source", "selected_cli_version"})
         self.assertEqual(result["plugin_version"], bridge.BRIDGE_VERSION)
         self.assertIsInstance(result["ready_for"]["direct_self_archive"], bool)
         self.assertEqual(result["exit_code"], code)
@@ -733,6 +911,7 @@ class DoctorTests(unittest.TestCase):
         self.seed_queue()
         before = {path.name: path.read_bytes() for path in self.codex.iterdir()}
         result, checks = self.doctor()
+        self.assertEqual((result["selected_cli_source"], result["selected_cli_version"]), ("desktop_bundle", "0.180.0"))
         self.assertEqual(result["exit_code"], 0)
         self.assertTrue(result["ready_for"]["dispatch"])
         self.assertTrue(result["ready_for"]["projects"])
@@ -750,6 +929,7 @@ class DoctorTests(unittest.TestCase):
         self.seed_state()
         self.seed_queue()
         result, checks = self.doctor()
+        self.assertEqual(result["selected_cli_source"], "path")
         self.assertIn(checks["desktop_bundle"]["status"], ("warning", "error"))
         for name in ("state_projects", "state_project_roots", "state_threads_project_id", "app_capability"):
             self.assertEqual(checks[name]["status"], "ok")
@@ -770,14 +950,200 @@ class DoctorTests(unittest.TestCase):
         self.assertNotEqual(checks["state_threads_project_id"]["status"], "ok")
         self.assertEqual(checks["state_threads_cwd"]["status"], "ok")
         result, checks = self.doctor(CODEX_BIN=str(self.base / "missing-executable"))
+        self.assertIsNone(result["selected_cli_source"])
+        self.assertIsNone(result["selected_cli_version"])
         self.assertEqual(result["exit_code"], 1)
         self.assertFalse(result["ready_for"]["dispatch"])
         self.assertEqual(checks["codex_cli"]["status"], "error")
         result, checks = self.doctor(CODEX_BRIDGE_BIN=str(good))
+        self.assertEqual(result["selected_cli_source"], "env")
         self.assertEqual(result["exit_code"], 0)
         self.assertTrue(result["ready_for"]["dispatch"])
         self.assertIn("CODEX_BRIDGE_BIN", checks["codex_cli"]["detail"] + checks["codex_cli"]["hint"])
         self.assertFalse(self.runtime.exists())
+
+    def test_selected_feature_probe_is_isolated_and_keeps_cli_probe_cache(self):
+        desktop = _write_fixture_cli(self.apps[0] / BUNDLED_CLI, version="0.180.0-alpha.4.1")
+        path = _write_fixture_cli(self.bin / "codex", version="0.166.0")
+        override = _write_fixture_cli(self.base / "override", version="0.171.0")
+        self.seed_state()
+        self.seed_queue()
+        real_probe = bridge._bounded_probe_stdout
+        calls = []
+        feature_data = b"background_paginated_rollout_migration\tunder development false\nlocal_thread_store_compression stable true\n"
+
+        def probe(argv, timeout, limit, *, cwd=None, env=None):
+            calls.append(argv)
+            if argv[-2:] != ["features", "list"]:
+                return real_probe(argv, timeout, limit, cwd=cwd, env=env)
+            self.assertEqual(argv[0:2], ["/usr/bin/sandbox-exec", "-p"])
+            self.assertIn("(deny file-write*) (deny network*)", argv[2])
+            self.assertEqual((timeout, limit), (2.0, 64 * 1024))
+            self.assertEqual((env["HOME"], env["CODEX_HOME"], env["LC_ALL"]), (cwd, cwd, "C"))
+            self.assertNotEqual(cwd, str(self.codex))
+            self.assertFalse(list(Path(cwd).iterdir()))
+            if argv[3] == str(override):
+                raise bridge._UnverifiedProbeCleanup("fixture survivor")
+            return feature_data
+
+        with mock.patch.object(bridge, "_bounded_probe_stdout", side_effect=probe):
+            for env, selected, version, source, expected_count in (
+                ({}, desktop, "0.180.0-alpha.4.1", "desktop_bundle", 8),
+                ({"CODEX_BIN": str(override), "CODEX_BRIDGE_BIN": str(path)}, override, "0.171.0", "env", 12),
+                ({"CODEX_BIN": str(path)}, path, "0.166.0", "env", 8),
+            ):
+                with self.subTest(source=source, version=version):
+                    calls.clear()
+                    result, checks = self.doctor(**env)
+                    self.assertEqual((result["selected_cli_source"], result["selected_cli_version"]), (source, version))
+                    self.assertEqual(checks["codex_version"]["detail"], version)
+                    features = [argv for argv in calls if argv[-2:] == ["features", "list"]]
+                    self.assertEqual([argv[3] for argv in features], [str(selected)])
+                    self.assertEqual(len(calls), expected_count + 1)
+                    self.assertIn([str(selected), "app-server", "--help"], calls)
+                    self.assertIn([str(selected), "queue", "--help"], calls)
+                    self.assertNotIn("process_cleanup", checks)
+                    self.assertTrue(result["ready_for"]["dispatch"])
+                    storage = checks["rollout_storage_features"]
+                    self.assertEqual((storage["component"], storage["status"]), ("rollout", "warning"))
+                    if selected == override:
+                        self.assertEqual(storage["detail"], "Rollout storage feature settings could not be fully checked.")
+                    else:
+                        self.assertEqual(storage["detail"],
+                                         "Rollout storage feature enabled in checked evidence: local_thread_store_compression.")
+            (self.codex / "config.toml").write_text(
+                "[features]\n" + "\n".join(flag + "=false" for flag in bridge.ROLLOUT_STORAGE_FLAGS),
+            )
+            _, checks = self.doctor(CODEX_BIN=str(override))
+            self.assertEqual(checks["rollout_storage_features"]["detail"],
+                             "Rollout storage feature settings could not be fully checked.")
+
+    def test_codex_less_and_unparseable_version_preserve_selected_source_contract(self):
+        result, checks = self.doctor()
+        self.assertEqual((result["selected_cli_source"], result["selected_cli_version"]), (None, None))
+        self.assertEqual((result["exit_code"], checks["codex_cli"]["status"]), (1, "error"))
+        cli = _write_fixture_cli(self.bin / "codex", version="fixture")
+        result, checks = self.doctor(CODEX_BIN=str(cli))
+        self.assertEqual((result["selected_cli_source"], result["selected_cli_version"]), ("env", None))
+        self.assertEqual(checks["codex_version"]["status"], "warning")
+
+    def test_rollout_features_config_and_strict_python_310_fallback(self):
+        migration, compression = bridge.ROLLOUT_STORAGE_FLAGS
+        config = self.codex / "config.toml"
+        both_disabled = f"{migration}\tunder development false\n{compression} stable false\n".encode()
+        self.assertEqual(bridge._parse_rollout_features(both_disabled), {migration: False, compression: False})
+        bad = f"{migration} invented-stage true\n{compression} stable true\n{compression} stable false\n".encode()
+        self.assertEqual(bridge._parse_rollout_features(bad), {})
+        for parser in (bridge.tomllib, None):
+            with mock.patch.object(bridge, "tomllib", parser):
+                for contents, expected in (
+                    (f"[features]\n{migration}=false\n{compression}=false", "ok"),
+                    (f'features."{migration}"=false\nfeatures.{compression}=false', "ok"),
+                    (f'features = {{ "{migration}" = false, {compression} = false }}', "ok"),
+                    (f"[profiles.fixture.features]\n{migration}=true\n{compression}=true", "unknown"),
+                    (f"notes = '''\n[features]\n{compression}=true\n'''", "unknown"),
+                    (f"features = {{ {migration} = false, {compression} = true }}", "enabled"),
+                    (f'features = {{ {migration} = false, {compression} = "true" }}', "unknown"),
+                    (f"[features]\n{compression}=true\n{compression}=false", "unknown"),
+                    (f"features.{compression}=true\n[features]\n{migration}=false", "unknown"),
+                    (f"[features.{compression}]\n[features]\n{compression}=true", "unknown"),
+                    (f"[[features]]\n{compression}=true", "unknown"),
+                ):
+                    with self.subTest(fallback=parser is None, contents=contents):
+                        config.write_text(contents)
+                        _, checks = self.doctor()
+                        storage = checks["rollout_storage_features"]
+                        self.assertEqual(storage["status"], "ok" if expected == "ok" else "warning")
+                        if expected == "enabled":
+                            self.assertIn(f"evidence: {compression}.", storage["detail"])
+                        if expected == "unknown":
+                            self.assertEqual(storage["detail"], "Rollout storage feature settings could not be fully checked.")
+        config.write_text(f"[features]\n{compression}=false\n{migration}=false")
+        linked = config.with_suffix(".backup")
+        os.link(config, linked)
+        self.assertIsNone(bridge._root_codex_config(self.codex))
+        config.unlink()
+        config.symlink_to(linked)
+        self.assertIsNone(bridge._root_codex_config(self.codex))
+        config.unlink()
+        with config.open("wb") as stream:
+            stream.truncate(1024 * 1024 + 1)
+        self.assertIsNone(bridge._root_codex_config(self.codex))
+
+    def test_compressed_sampling_bounds_and_safe_paths(self):
+        today = dt.date(2040, 1, 3)
+        recent = self.codex / "sessions" / "2040" / "01" / "01"
+        recent.mkdir(parents=True)
+        archived = self.codex / "archived_sessions"
+        archived.mkdir()
+        name = "rollout-fixture.jsonl.zst"
+        with mock.patch.object(bridge, "_watch_dates", return_value=(today + dt.timedelta(days=1), today)):
+            self.assertEqual(bridge._compressed_rollout_sample(self.codex), (None, False))
+            (recent / name).touch()
+            self.assertEqual(bridge._compressed_rollout_sample(self.codex)[0], recent / name)
+            (recent / name).unlink()
+            outside = self.base / "outside"
+            outside.touch()
+            (recent / name).symlink_to(outside)
+            self.assertEqual(bridge._compressed_rollout_sample(self.codex), (None, True))
+            (recent / name).unlink()
+            os.mkfifo(recent / name)
+            self.assertEqual(bridge._compressed_rollout_sample(self.codex), (None, True))
+            (recent / name).unlink()
+            for index in range(128):
+                (archived / str(index)).touch()
+            self.assertEqual(bridge._compressed_rollout_sample(self.codex), (None, True))
+            (recent / name).touch()
+            self.assertEqual(bridge._compressed_rollout_sample(self.codex)[0], recent / name)
+            (recent / name).unlink()
+            with mock.patch.object(bridge.time, "monotonic", side_effect=(0.0, 0.26)):
+                self.assertEqual(bridge._compressed_rollout_sample(self.codex), (None, True))
+
+    def test_paginated_artifact_headers_and_alternate_sqlite_home(self):
+        history = self.codex / HISTORY_DB
+        wal = history.with_name(history.name + "-wal")
+        shm = history.with_name(history.name + "-shm")
+        _, checks = self.doctor()
+        self.assertEqual(checks["paginated_thread_history"]["status"], "ok")
+        for location in ("env", "config", "shm", "invalid-header", "symlink"):
+            with self.subTest(location=location):
+                extra = {}
+                if location == "env":
+                    extra["CODEX_SQLITE_HOME"] = str(self.base)
+                elif location == "config":
+                    (self.codex / "config.toml").write_text(f"sqlite_home = {json.dumps(str(self.base))}")
+                elif location == "shm":
+                    shm.touch()
+                elif location == "symlink":
+                    history.symlink_to(shm)
+                else:
+                    history.write_bytes(b"not a database")
+                _, checks = self.doctor(**extra)
+                self.assertEqual(checks["paginated_thread_history"]["detail"],
+                                 "Paginated history database artifact checks were incomplete.")
+                history.unlink(missing_ok=True)
+        for path, magic in ((wal, b"\x37\x7f\x06\x82"), (wal, b"\x37\x7f\x06\x83"), (history, b"SQLite format 3\x00")):
+            path.write_bytes(magic)
+            _, checks = self.doctor(CODEX_SQLITE_HOME=str(self.base))
+            self.assertEqual(checks["paginated_thread_history"]["detail"],
+                             "Paginated history database artifacts were found at the checked Codex home paths.")
+            path.unlink()
+
+    def test_rollout_artifact_warnings_preserve_readiness_and_success(self):
+        _write_fixture_cli(self.apps[0] / BUNDLED_CLI)
+        self.seed_state()
+        self.seed_queue()
+        baseline, _ = self.doctor()
+        (self.codex / "config.toml").write_text("[features]\nbackground_paginated_rollout_migration = true\n")
+        (self.codex / HISTORY_DB).write_bytes(b"SQLite format 3\x00")
+        archive = self.codex / "archived_sessions"
+        archive.mkdir()
+        (archive / "rollout-fixture.jsonl.zst").touch()
+        diagnosed, checks = self.doctor()
+        self.assertEqual((baseline["exit_code"], diagnosed["exit_code"]), (0, 0))
+        self.assertEqual(diagnosed["ready_for"], baseline["ready_for"])
+        for name in ("rollout_storage_features", "compressed_rollout_artifacts", "paginated_thread_history"):
+            self.assertEqual((checks[name]["status"], checks[name]["component"]), ("warning", "rollout"))
 
     def test_doctor_keeps_json_on_corrupt_database_and_unsafe_runtime_root(self):
         _write_fixture_cli(self.apps[0] / BUNDLED_CLI)

@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import sqlite3
 import stat
 import subprocess
 import tempfile
@@ -181,6 +182,34 @@ class DispatchProfileTests(unittest.TestCase):
         self.assertNotEqual(result.rc, 0, result.stdout)
         if contains:
             self.assertIn(contains, result.stderr.lower())
+
+    def test_preview_accepts_legacy_settled_receipt_without_error_summary(self):
+        dispatch = self.json_ok(self.live("--task-text", "Fixture"))["dispatch"]
+        rid = dispatch["round_id"]
+        rdir = self.results / rid
+        result = {
+            "project": "batch", "round_id": rid, "dispatch_seq": dispatch["dispatch_seq"],
+            "run_token": dispatch["run_token"], "thread_id": self.tid, "turn_id": "settled",
+            "mode": "impl", "status": "task_complete", "delivery_status": "review_required", "report_updated": False,
+        }
+        bridge.commit_round_result(bridges_dir=self.runtime, project="batch", round_id=rid, rdir=rdir,
+                                   run_token=result["run_token"], dispatch_seq=result["dispatch_seq"], result=result)
+        legacy = self.receipt_read(self.state)
+        for key in ("error_code", "error_http_status", "error_limit_kind"):
+            legacy["last_round"].pop(key)
+        self.receipt_write(self.state, legacy)
+
+        self.json_ok(self.dry("--task-text", "Next fixture"))
+        status = self.json_ok(self.invoke("status", "--json"))
+        self.assertIsNone(status["last_round"]["error_code"])
+        self.assertEqual(self.receipt_read(self.state), legacy)
+        self.assertEqual(self.receipt_read(rdir / "result.json"), result)
+
+        legacy["last_round"]["report_updated"] = True
+        self.receipt_write(self.state, legacy)
+        self.assert_dry_rejection("--task-text", "Next fixture", contains="state needs reconciliation")
+        bridge.load_state(self.runtime, "batch")
+        self.json_ok(self.dry("--task-text", "Next fixture"))
 
     def test_builtins_ignore_user_profile_files_and_default_prompt_stays_exact(self):
         self.install_profile("default", b"\xff")
@@ -827,6 +856,286 @@ class DispatchProfileTests(unittest.TestCase):
         self.assertEqual(self.receipt_read(self.state)["rollout_path"], before["rollout_path"])
         actual = self.json_ok(self.live("--task-text", "Read-only plan"))
         self.assertEqual(actual["dispatch"]["rollout_path"], str(fallback))
+
+    def test_rollout_format_is_checked_before_preview_and_every_dispatch_variant(self):
+        twin = self.rollout.with_suffix(".jsonl.zst")
+        twin.write_bytes(b"opaque compressed fixture")
+        base = ("--task-text", "Fixture", "--json")
+        for state, reason in (
+            ("compressed", "rollout_compressed_only"),
+            ("equal", "rollout_mixed_history"),
+            ("older", "rollout_mixed_history"),
+            ("tail", "rollout_mixed_history"),
+            ("foreign", "rollout_mixed_history"),
+            ("magic", "rollout_mixed_history"),
+        ):
+            with self.subTest(state=state):
+                payload = {"id": "foreign" if state == "foreign" else self.tid, "history_mode": "legacy"}
+                record = {"type": "session_meta", "payload": payload}
+                if state == "compressed":
+                    self.rollout.unlink()
+                else:
+                    if state == "tail":
+                        record = {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "fixture"}}
+                    self.rollout.write_bytes(b"\x28\xb5\x2f\xfd" if state == "magic" else json.dumps(record).encode() + b"\n")
+                    stamp = twin.stat().st_mtime_ns + {"equal": 0, "older": -1}.get(state, 1)
+                    os.utime(self.rollout, ns=(stamp, stamp))
+                observed = self.json_ok(self.invoke("status", "--json"))["rollout_observation"]
+                self.assertEqual(observed["reason"], reason)
+                self.assertIsNone(observed["backend"])
+                for options in (("--dry-run",), ("--no-wait",), ("--allow-resume",), ("--allow-queue-while-active",)):
+                    result = self.assert_readonly_rejection("dispatch", *base, *options)
+                    self.assertEqual((result.rc, result.stderr, result.calls), (1, "", []))
+                    self.assertEqual(json.loads(result.stdout), {"status": "rejected", **{
+                        key: observed[key] for key in ("reason", "detail", "hint")
+                    }})
+
+    def test_paginated_plaintext_and_fresh_twin_admit_preview_and_dispatch(self):
+        with contextlib.closing(sqlite3.connect(self.codex / "state_5.sqlite")) as conn, conn:
+            conn.execute("CREATE UNIQUE INDEX fixture_id ON threads(id)")
+            conn.execute("ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'paginated'")
+        header = {"type": "session_meta", "payload": {"id": self.tid, "history_mode": "paginated"}}
+        twin = self.rollout.with_suffix(".jsonl.zst")
+        for contents in (None, b"", b"compressed fixture"):
+            with self.subTest(twin=contents):
+                self.rollout.write_text(json.dumps(header) + "\n")
+                if contents is not None:
+                    twin.write_bytes(contents)
+                    timestamp = twin.stat().st_mtime_ns + (10_000 if contents else -10_000)
+                    os.utime(self.rollout, ns=(timestamp, timestamp))
+                status = self.json_ok(self.invoke("status", "--json"))
+                self.assertEqual(status["rollout_observation"], {
+                    "state": "paginated_with_plaintext", "backend": "plaintext_jsonl", "reason": None,
+                    "detail": "Paginated thread has a verified plaintext rollout.", "hint": "",
+                })
+                self.json_ok(self.dry("--task-text", "Fixture"))
+                result = self.live("--task-text", "Fixture")
+                self.assertEqual(self.json_ok(result)["dispatch"]["rollout_path"], str(self.rollout))
+                self.assertEqual(len(result.calls), 1)
+
+    def test_catalog_rollout_conflict_blocks_preview_and_fresh_paginated_dispatch(self):
+        database = self.codex / "state_5.sqlite"
+        header = {"type": "session_meta", "payload": {"id": self.tid, "history_mode": "paginated"}}
+        self.rollout.write_text(json.dumps(header) + "\n")
+        current = self.rollout.parent / "2026" / "01" / "01" / self.rollout.name
+        current.parent.mkdir(parents=True)
+        current.write_text(self.rollout.read_text() + json.dumps({
+            "type": "event_msg", "payload": {"type": "task_started", "turn_id": "active-in-catalog"},
+        }) + "\n")
+        with contextlib.closing(sqlite3.connect(database)) as conn, conn:
+            conn.execute("CREATE UNIQUE INDEX fixture_id ON threads(id)")
+            conn.execute("ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'paginated'")
+            conn.execute("UPDATE threads SET rollout_path=? WHERE id=?", (str(current), self.tid))
+        status = self.json_ok(self.invoke("status", "--json"))
+        self.assertIsNone(status["active_turn_count"])
+        self.assertEqual(status["rollout_observation"]["state"], "unavailable")
+        for mode in ("--dry-run", "--no-wait"):
+            with self.subTest(mode=mode):
+                rejected = self.assert_readonly_rejection("dispatch", mode, "--task-text", "Fixture", "--json",
+                                                          "--allow-queue-while-active")
+                self.assertEqual((rejected.rc, rejected.calls), (1, []))
+                self.assertEqual(json.loads(rejected.stdout)["reason"], "rollout_history_unavailable")
+
+        self.append_rollout({"type": "task_started", "turn_id": "old-turn"})
+        wait = bridge.RolloutFollower.wait_for_terminal
+
+        def finish_old_turn(follower, *args, **kwargs):
+            self.append_rollout({"type": "task_complete", "turn_id": "old-turn"})
+            return wait(follower, *args, **kwargs)
+
+        with (mock.patch.object(bridge.RolloutFollower, "wait_for_terminal", new=finish_old_turn),
+              mock.patch.object(bridge, "capture_git_snapshot", return_value={})):
+            rejected = self.invoke("watch", "--attach-active", "--timeout", "1", "--no-sidebar-badge", "--json")
+        self.assertEqual((rejected.rc, rejected.calls), (1, []))
+        self.assertEqual(json.loads(rejected.stdout)["reason"], "rollout_history_unavailable")
+
+        with bridge._open_rollout_snapshot(self.rollout, self.codex, self.tid) as (fd, size):
+            self.assertEqual(os.pread(fd, size, 0), self.rollout.read_bytes())
+        self.rollout.unlink()
+        status = self.json_ok(self.invoke("status", "--json"))
+        self.assertEqual(status["active_turn_count"], 1)
+        self.assertEqual(status["active_turn_id"], "active-in-catalog")
+        self.assertEqual(json.loads(self.dry("--task-text", "Fixture").stdout)["reason"], "active_turn_in_progress")
+
+    def test_paginated_catalog_move_after_reservation_rejects_before_queue(self):
+        database = self.codex / "state_5.sqlite"
+        header = {"type": "session_meta", "payload": {"id": self.tid, "history_mode": "paginated"}}
+        self.rollout.write_text(json.dumps(header) + "\n")
+        current = self.rollout.parent / "2026" / "01" / "02" / self.rollout.name
+        current.parent.mkdir(parents=True)
+        current.write_bytes(self.rollout.read_bytes())
+        with contextlib.closing(sqlite3.connect(database)) as conn, conn:
+            conn.execute("CREATE UNIQUE INDEX fixture_id ON threads(id)")
+            conn.execute("ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'paginated'")
+        write_state = bridge._write_state_unlocked
+
+        def move_catalog_after_intent(root, project, state):
+            saved = write_state(root, project, state)
+            if state["in_flight_rounds"]:
+                with contextlib.closing(sqlite3.connect(database)) as conn, conn:
+                    conn.execute("UPDATE threads SET rollout_path=? WHERE id=?", (str(current), self.tid))
+            return saved
+
+        with mock.patch.object(bridge, "_write_state_unlocked", side_effect=move_catalog_after_intent):
+            result = self.live("--task-text", "Fixture", "--rework", "--json")
+        self.assertEqual((result.rc, result.calls), (1, []))
+        self.assertEqual(json.loads(result.stdout)["reason"], "rollout_history_unavailable")
+        state = self.receipt_read(self.state)
+        self.assertEqual(state["batch_loops"], {"default": 0})
+        self.assertEqual(state["in_flight_rounds"], {})
+        self.assertEqual(self.receipt_read(self.results / "round-001" / "dispatch.json")["phase"], "rejected")
+
+    def test_paginated_history_distinguishes_stale_twins_compression_and_missing_paths(self):
+        database = self.codex / "state_5.sqlite"
+        with contextlib.closing(sqlite3.connect(database)) as conn, conn:
+            conn.execute("CREATE UNIQUE INDEX fixture_id ON threads(id)")
+            conn.execute("ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'paginated'")
+        header = {"type": "session_meta", "payload": {"id": self.tid, "history_mode": "paginated"}}
+        twin = self.rollout.with_suffix(".jsonl.zst")
+        twin.write_bytes(b"compressed fixture")
+        self.rollout.write_text(json.dumps(header) + "\n")
+        timestamp = twin.stat().st_mtime_ns
+        os.utime(self.rollout, ns=(timestamp, timestamp))
+        for failure in ("stale", "unowned", "compressed", "missing", "null", "empty"):
+            with self.subTest(failure=failure):
+                if failure == "unowned":
+                    self.rollout.write_bytes(b'{"type":"event_msg","payload":{"type":"task_complete"}}\n')
+                    os.utime(self.rollout, ns=(timestamp + 10_000,) * 2)
+                elif failure == "compressed":
+                    self.rollout.unlink()
+                elif failure == "missing":
+                    twin.unlink()
+                elif failure in ("null", "empty"):
+                    recorded = None if failure == "null" else ""
+                    with contextlib.closing(sqlite3.connect(database)) as conn, conn:
+                        conn.execute("UPDATE threads SET rollout_path=?", (recorded,))
+                    state = self.receipt_read(self.state)
+                    state["rollout_path"] = recorded
+                    self.receipt_write(self.state, state)
+                expected = {"stale": "mixed_history", "unowned": "mixed_history", "compressed": "compressed_only"}.get(
+                    failure, "paginated_only",
+                )
+                observation = self.json_ok(self.invoke("status", "--json"))["rollout_observation"]
+                self.assertEqual(observation["state"], expected)
+                self.assertIsNone(observation["backend"])
+                result = self.dry("--task-text", "Fixture")
+                self.assertEqual((result.rc, result.calls), (1, []))
+                self.assertEqual(json.loads(result.stdout)["reason"], "rollout_" + expected)
+
+        for store in ("sessions", "archived_sessions"):
+            with self.subTest(store=store):
+                historical = self.codex / store / "2020" / "01" / "01"
+                historical.mkdir(parents=True)
+                compressed = historical / f"rollout-2020-01-01T00-00-00-{self.tid}.jsonl.zst"
+                compressed.write_bytes(b"compressed fixture")
+                observation = self.json_ok(self.invoke("status", "--json"))["rollout_observation"]
+                self.assertEqual(observation["state"], "compressed_only")
+                result = self.dry("--task-text", "Fixture")
+                self.assertEqual((result.rc, result.calls), (1, []))
+                self.assertEqual(json.loads(result.stdout)["reason"], "rollout_compressed_only")
+                compressed.unlink()
+
+    def test_catalog_only_pagination_requires_an_owned_session_header(self):
+        with contextlib.closing(sqlite3.connect(self.codex / "state_5.sqlite")) as conn, conn:
+            conn.execute("CREATE UNIQUE INDEX fixture_id ON threads(id)")
+            conn.execute("ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'paginated'")
+        header = {"type": "session_meta", "payload": {"id": self.tid}}
+        self.rollout.write_text(json.dumps(header) + "\n")
+        observation = self.json_ok(self.invoke("status", "--json"))["rollout_observation"]
+        self.assertEqual(observation["state"], "paginated_with_plaintext")
+        self.json_ok(self.dry("--task-text", "Fixture"))
+
+        for record in ({"type": "event_msg", "payload": {"type": "task_complete"}},
+                       {"type": "session_meta", "payload": {"id": "other"}}):
+            with self.subTest(record=record):
+                self.rollout.write_text(json.dumps(record) + "\n")
+                observation = self.json_ok(self.invoke("status", "--json"))["rollout_observation"]
+                self.assertEqual(observation["state"], "unavailable")
+                result = self.dry("--task-text", "Fixture")
+                self.assertEqual((result.rc, result.calls), (1, []))
+                self.assertEqual(json.loads(result.stdout)["reason"], "rollout_history_unavailable")
+
+    def test_verified_plaintext_is_selected_from_a_compressed_binding(self):
+        twin = self.rollout.with_suffix(".jsonl.zst")
+        twin.write_bytes(b"opaque compressed fixture")
+        state = self.receipt_read(self.state)
+        state["rollout_path"] = str(twin)
+        self.receipt_write(self.state, state)
+        for contents in (b"opaque compressed fixture", b""):
+            with self.subTest(compressed_bytes=len(contents)):
+                twin.write_bytes(contents)
+                header = {"type": "session_meta", "payload": {"id": self.tid, "history_mode": "legacy"}}
+                self.rollout.write_text(json.dumps(header) + "\n")
+                stamp = twin.stat().st_mtime_ns + (10_000 if contents else -10_000)
+                os.utime(self.rollout, ns=(stamp, stamp))
+                status = self.json_ok(self.invoke("status", "--json"))
+                self.assertEqual(status["rollout_size_bytes"], len(contents))
+                self.assertEqual(status["rollout_observation"]["state"], "plain_with_compressed_twin")
+                self.json_ok(self.dry("--task-text", "Verified fixture"))
+        result = self.json_ok(self.live("--task-text", "Verified fixture", "--allow-resume"))
+        self.assertEqual(result["dispatch"]["rollout_path"], str(self.rollout))
+
+    def test_materialized_compressed_binding_requires_the_bound_session_header(self):
+        twin = self.rollout.with_suffix(".jsonl.zst")
+        self.rollout.rename(twin)
+        state = self.receipt_read(self.state)
+        state["rollout_path"] = str(twin)
+        self.receipt_write(self.state, state)
+        twin.unlink()
+        self.append_rollout({"type": "task_complete", "turn_id": "other"})
+        for mode in ("--dry-run", "--no-wait"):
+            result = self.assert_readonly_rejection("dispatch", "--task-text", "Fixture", mode, "--json")
+            self.assertEqual(result.calls, [])
+            self.assertEqual(json.loads(result.stdout)["reason"], "rollout_history_unavailable")
+
+    def test_relocated_catalog_twin_is_eligible_and_status_only_copies_one_snapshot(self):
+        stored = self.codex / "archived_sessions" / self.rollout.name
+        stored.parent.mkdir()
+        self.rollout.unlink()
+        header = {"type": "session_meta", "payload": {"id": self.tid, "history_mode": "legacy"}}
+        stored.write_text(json.dumps(header) + "\n")
+        twin = stored.with_suffix(".jsonl.zst")
+        twin.touch()
+        with contextlib.closing(sqlite3.connect(self.codex / "state_5.sqlite")) as conn, conn:
+            conn.execute("CREATE UNIQUE INDEX fixture_id ON threads(id)")
+            conn.execute("UPDATE threads SET rollout_path=? WHERE id=?", (str(twin), self.tid))
+        self.json_ok(self.dry("--task-text", "Fixture"))
+        with mock.patch.object(bridge, "_copy_sqlite_snapshot", wraps=bridge._copy_sqlite_snapshot) as copies:
+            result = self.json_ok(self.invoke("status", "--json"))
+        self.assertEqual(result["rollout_observation"]["state"], "plain_with_compressed_twin")
+        self.assertEqual([call.kwargs["byte_limit"] for call in copies.call_args_list if "byte_limit" in call.kwargs],
+                         [32 * 1024 * 1024])
+
+    def test_twin_requires_a_nonempty_event_type_before_dispatch(self):
+        header = {"type": "session_meta", "payload": {"id": self.tid, "history_mode": "legacy"}}
+        self.rollout.with_suffix(".jsonl.zst").touch()
+        for event_type in ("", " \t"):
+            with self.subTest(event_type=event_type):
+                self.rollout.write_text(json.dumps(header) + "\n")
+                self.append_rollout({"type": event_type})
+                for mode in ("--dry-run", "--no-wait"):
+                    result = self.assert_readonly_rejection("dispatch", "--task-text", "Fixture", mode, "--json")
+                    self.assertEqual(result.calls, [])
+                    self.assertEqual(json.loads(result.stdout)["reason"], "rollout_mixed_history")
+
+    def test_format_change_after_reservation_settles_unsent_intent_and_rework(self):
+        twin = self.rollout.with_suffix(".jsonl.zst")
+        write_state = bridge._write_state_unlocked
+
+        def compress_after_intent(root, project, state):
+            saved = write_state(root, project, state)
+            if state["in_flight_rounds"] and self.rollout.exists():
+                self.rollout.rename(twin)
+            return saved
+
+        with mock.patch.object(bridge, "_write_state_unlocked", side_effect=compress_after_intent):
+            command = self.live("--task-text", "Fixture", "--rework", "--allow-queue-while-active", "--json")
+        self.assertEqual((command.rc, command.calls), (1, []))
+        self.assertEqual(json.loads(command.stdout)["reason"], "rollout_compressed_only")
+        state = self.receipt_read(self.state)
+        self.assertEqual(state["batch_loops"], {"default": 0})
+        self.assertEqual(state["in_flight_rounds"], {})
+        self.assertEqual(self.receipt_read(self.results / "round-001" / "dispatch.json")["phase"], "rejected")
 
     def test_preview_and_live_reject_unreadable_and_nonregular_rollouts(self):
         open_fd = os.open

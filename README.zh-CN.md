@@ -57,6 +57,8 @@ git clone https://github.com/91wan/codex-desktop-bridge.git "$plugins_dir/codex-
 
 复制升级会保留已安装清单中的 `disabled` 设置。开发链接使用所指向源码的设置，两者不同时安装器会提示。Antigravity 中已保存的插件设置优先于清单。
 
+v2.3.0 安装器可以升级经校验的 v2.0.0–v2.2.6 复制安装。若要从 v2.3.0 复制安装降级到 v2.2.x，先用 v2.3.0 安装器校验并卸载，再安装旧版。v2.3.0 随包提供[可选 `PreToolUse` 模板](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md)，需在 Codex 中手动启用。
+
 安装后检查运行条件。
 
 ```bash
@@ -66,6 +68,8 @@ bridge doctor
 ```
 
 脚本可使用 `bridge doctor --json` 获取本地只读诊断结果。根据提示处理缺少的前置条件。也可在源码目录运行 `python3 -m pip install .`，在当前 Python 环境安装 `codex-desktop-bridge` 命令。
+
+从 v2.3.0 起，`doctor --json` 会给出选用的 CLI 来源和版本，并提示压缩或分页历史。`status --json` 会显示已绑定的 rollout 是否可观测。新轮次结果可包含终态错误归因及从日志观测到的 token 用量。参见 [v2.3.0 发行说明](https://github.com/91wan/codex-desktop-bridge/blob/main/CHANGELOG.md#v230)。
 
 ### 快速上手
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codex-desktop-bridge"
-version = "2.2.6"
+version = "2.3.0"
 description = "Native Antigravity plugin and CLI for live Codex Desktop collaboration"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -26,4 +26,11 @@ package-dir = {codex_desktop_bridge = "skills/codex-desktop-bridge"}
 include-package-data = false
 
 [tool.setuptools.package-data]
-codex_desktop_bridge = ["templates/*.md", "templates/profiles/*.md"]
+codex_desktop_bridge = [
+    "templates/*.md",
+    "templates/profiles/*.md",
+    "templates/hooks/README.md",
+    "templates/hooks/hooks.example.json",
+    "templates/hooks/guard.py",
+    "templates/hooks/guard-policy.example.json",
+]

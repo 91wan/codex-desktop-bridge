@@ -1,0 +1,37 @@
+# Optional Codex PreToolUse guard
+
+These four files ship with the Bridge copy installer, development checkout, and Python wheel. To use the guard, configure it manually in a dedicated Codex home. Bridge commands never register or consult the hook.
+
+1. Copy `guard.py` and `guard-policy.example.json` to an operator-controlled directory outside the workspace. Rename the policy to `guard-policy.json`. Protect both files and their parent directories from writes by agent tools.
+2. Copy the single `PreToolUse` handler from `hooks.example.json` into the dedicated home's `hooks.json`. Replace all three placeholder paths with canonical absolute paths for Python 3.10+, the script, and the policy. Use shell-safe quoting for paths with spaces and keep Python's `-I` flag. The example uses one synchronous handler and a three-second host timeout.
+3. In that home, review the handler in `/hooks` or the host's hook controls and trust the exact definition. Check the effective project, plugin, user, and managed hook layers for other matching handlers. Test an allowed call and verify the absence of side effects for blocked, failed, and timed-out calls on each tool route you rely on.
+
+Use this as an input guard for trusted tool implementations. Host trust, matching, and tool routing determine whether a call reaches the handler. A later handler can rewrite arguments. File and Git state can change between a check and execution. Keep the corresponding OS permissions, sandbox, trusted-tool checks, and remote branch policies in place. See the [Codex Hooks guide](https://learn.chatgpt.com/docs/hooks).
+
+## Policy schema
+
+The example enables all three guards in `design` mode with empty allowlists. Set `mode` explicitly to `design`, `review`, `impl`, or `custom`. Each enabled guard must permit a call. Use canonical names from hook stdin. A tool may hold only one declared role. Declarations attest to tool behavior and should only name tools you control or have verified.
+
+| Guard | Declaration and accepted input |
+| --- | --- |
+| `read_only` | During `design` and `review`, requires an exact `read_tools` match. A row has `name`, `path_arg`, and `root`. Give one path key and a canonical absolute directory root, or set both fields to `null` for a static empty-argument read. Relative paths are anchored to hook `cwd`. The path must exist under the root, with no symlink components, traversal, or hard-linked regular file. The tool must use the same path semantics and recheck containment when it opens the entry. |
+| `protected_branch` | Blocks raw shell, interpreter, patch, generic dispatch, and tools outside the explicit allowlists. All commit and push calls, including those for `refs/heads/main` and `refs/heads/master`, need an exact grant. Set `repository` to a canonical checkout root and `git_tool` to `{"name": "mcp__example__structured_git"}`. The tool must take exactly `operation`, `repo_path`, `target_ref`, and `expected_head`, plus `remote` and `source_oid` for push. A grant has `operation`, `repository`, `target_ref`, and `remote` (`null` for commit). The tool must verify repository identity, HEAD, full target ref, and push source and remote at execution. Branch switching, extra operands, and implicit refspecs fall outside the contract. |
+| `upload_privacy` | Without an explicit declaration, blocks calls outside the read and local Git allowlists. An `upload_tools` row names one verified inline-text sender using `name`, `text_arg`, and a nonempty `fixed_args` object of literal scalar routing values. The tool must transmit the field as literal UTF-8 to the pinned destination. It must have no indirect sources, attachment resolution, recipient inference, or hidden uploads. File, URL, blob, directory, and archive arguments are unsupported. Git push is blocked while this guard is enabled. |
+
+For an upload, both raw and NFC-normalized text are checked. Text is limited to 32 KiB. Each of `deny_literals` and `deny_regex` accepts up to 32 nonempty entries of at most 256 UTF-8 bytes each. Regex matching has a half-second budget across the call. The command accepts at most 128 KiB of JSON stdin and 64 KiB for the regular, single-link policy file. Duplicate keys, unrecognized schema fields, malformed patterns, and incompatible declarations fail closed.
+
+Exit `0` with empty stdout permits the call. Exit `2` returns a fixed rule identifier on stderr. Invalid input, runtime failure, and regex timeout exit `1` with a fixed diagnostic. The command never prints policy text, tool arguments, or matched values. For hosts in scope, `onFailure: "block"` must enforce error and timeout results.
+
+## Verified host behavior
+
+The app-server from Desktop's `codex-cli 0.173.0-alpha.4.1` was exercised with a temporary `CODEX_HOME`, a loopback model fixture, and synthetic tools and files. `hooks/list` showed the single handler with `matcher: "*"` and confirmed its change from untrusted to trusted. The fixture captured canonical names and checked tool side effects.
+
+| Probe | Observed result |
+| --- | --- |
+| Bash, `apply_patch`, and model-routed MCP | Trusted allow calls reached the tool. Denied calls left their target markers absent. |
+| Subagent and code mode | The subagent launch and a nested Bash call inside code mode were denied before tool execution. |
+| Invalid policy, missing handler executable, and host timeout | With the trusted handler and `onFailure: "block"`, the shell marker remained absent. |
+| Missing, invalid, or untrusted hook registration | The host ran the fixture shell call without an active handler. An unknown JSON root key produced a load warning. |
+| Additional trusted handler | It rewrote an approved MCP path after the guard ran. The tool received the rewritten path. |
+| Direct `mcpServer/tool/call` app-server request | The MCP marker was written without a PreToolUse dispatch. |
+| Structured Git and inline upload fixtures | The trusted Git fixture withheld its execution marker when the checked-out ref changed after hook approval. An inline text call reached its fixture. A call with a substituted attachment source was blocked before reaching it. |

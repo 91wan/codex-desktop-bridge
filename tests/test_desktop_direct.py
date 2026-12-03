@@ -23,6 +23,9 @@ from _loader import bridge
 from test_bridge import _seed_queue_db
 
 
+DIRECT_SERVER_ARGS = ["-c", "features.plugins=false", "app-server", "--stdio"]
+
+
 FAKE_CLI = r'''
 import json
 import os
@@ -83,8 +86,10 @@ if sys.argv[1:2] == ["queue"]:
         connection.execute("UPDATE threads SET archived=1, archived_at=1 WHERE id=?", (thread,))
     sys.exit(0)
 
-assert sys.argv[1:] == ["app-server", "--stdio"]
+assert sys.argv[1:] == ["-c", "features.plugins=false", "app-server", "--stdio"]
 log(pid=os.getpid(), home=str(home), executable=os.environ["FIXTURE_EXECUTABLE"])
+if options.get("startup_exit"):
+    sys.exit(42)
 if options.get("ignore_term"):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 db = home / "state_5.sqlite"
@@ -108,6 +113,7 @@ def store_chat(rollout, cwd, *, save_rollout=True):
         rollout.write_text(json.dumps({"type": "session_meta", "payload": {
             "id": options.get("session_id", thread_id), "cwd": cwd, "source": "vscode",
             "originator": "codex-desktop-bridge",
+            **({"history_mode": options["history_mode"]} if "history_mode" in options else {}),
         }}) + "\n")
         if options.get("link_rollout"):
             saved = rollout.with_suffix(".target")
@@ -139,6 +145,9 @@ for line in sys.stdin:
     if method == options.get("helper_for"):
         start_helper()
     if method == "initialize":
+        if options.get("initialize_rpc_error"):
+            reply({"id": request["id"], "error": {"code": -32602, "message": "Fixture initialize rejection"}})
+            continue
         if options.get("stderr_flood"):
             sys.stderr.buffer.write(b"x" * (512 * 1024))
             sys.stderr.flush()
@@ -147,6 +156,11 @@ for line in sys.stdin:
         reply({"id": request["id"], "result": {"codexHome": options.get("rpc_home", str(home))}})
     elif method == "initialized":
         assert request == {"method": "initialized", "params": {}}
+        if options.get("close_stdout_before_business"):
+            while not (BASE / "business-write-attempted").exists():
+                time.sleep(0.002)
+            os.close(1)
+            (BASE / "stdout-closed").touch()
         for notification in options.get("startup_notifications", ()):
             reply(notification)
     elif method == "thread/start":
@@ -502,6 +516,10 @@ class DesktopDirectTests(unittest.TestCase):
         self.writer = "idle"
         return self.options["id"]
 
+    def use_paginated_history(self):
+        self.options["history_mode"] = "paginated"
+        self.change("ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'paginated'")
+
     def add_spawned_thread(self, parent, *, status="closed", project=None):
         child = str(uuid.uuid4())
         rollout = self.codex / "sessions" / "2025" / "01" / "01" / f"rollout-2025-01-01T00-01-00-{child}.jsonl"
@@ -665,11 +683,11 @@ class DesktopDirectTests(unittest.TestCase):
     def test_direct_settings_record_started_before_activation_stays_pre_activation(self):
         capture = bridge._direct_settings_boundary
 
-        def capture_incomplete(home, path, deadline):
+        def capture_incomplete(home, path, deadline, **options):
             prefix = path.read_bytes()
             self.assertTrue(prefix.endswith(b"\n"))
             path.write_bytes(prefix[:-1])
-            return capture(home, path, deadline)
+            return capture(home, path, deadline, **options)
 
         def desktop_resume():
             self.change("UPDATE threads SET model=?, reasoning_effort=NULL WHERE id=?",
@@ -956,6 +974,78 @@ class DesktopDirectTests(unittest.TestCase):
         self.assertNotIn("thread/start", self.methods())
         self.check_reaped()
 
+    def test_startup_transport_failure_and_native_initialize_rejection_are_distinct(self):
+        launch = subprocess.Popen
+        for failure in ("spawn", "startup_exit", "initialize_rpc_error"):
+            with self.subTest(failure=failure):
+                args = []
+                before = len(self.events())
+                self.options = {"id": str(uuid.uuid4()), "help": "--stdio", failure: True}
+
+                def spawn(argv, **kwargs):
+                    args.append(argv[1:])
+                    if argv[1:] == DIRECT_SERVER_ARGS and failure == "spawn":
+                        raise OSError("fixture could not start")
+                    return launch(argv, **kwargs)
+
+                with mock.patch.object(bridge.subprocess, "Popen", side_effect=spawn):
+                    result = self.new()
+                self.assertEqual(args.count(DIRECT_SERVER_ARGS), 1)
+                self.assertIn(["app-server", "--help"], args)
+                self.assertNotIn("thread/start", self.methods())
+                self.assertFalse(self.slot.exists())
+                if failure == "initialize_rpc_error":
+                    self.receipt(result, 1, "rejected", "app_server_rejected")
+                else:
+                    receipt = self.receipt(result, 1, "rejected", "app_server_startup_failed")
+                    self.assertEqual(receipt["detail"],
+                                     "The direct app server could not start or initialize with the plugin suppression override.")
+                    self.assertEqual(receipt["hint"],
+                                     "Check the selected Codex CLI, configuration compatibility, and process cleanup before retrying.")
+                self.assertLessEqual(len([entry for entry in self.events()[before:] if "pid" in entry]), 1)
+                self.check_reaped()
+
+    def test_created_paginated_plaintext_rollout_is_verified_and_bound(self):
+        self.use_paginated_history()
+        result = self.receipt(self.new(), 0, "bound")
+        self.assertEqual(result["thread_id"], self.options["id"])
+        self.assertEqual(self.methods(), ["initialize", "initialized", "thread/start"])
+        self.assertTrue(self.state()["bound"])
+        self.assertEqual(self.get_field("history_mode"), "paginated")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_business_receipt_changes_only_after_a_possible_send(self):
+        write = os.write
+        for failure, code, status in (("epipe", 1, "rejected"), ("backpressure", 1, "rejected"),
+                                      ("partial", 6, "recovery_required")):
+            with self.subTest(failure=failure):
+                writes = 0
+                self.options = {"id": str(uuid.uuid4()), "close_stdout_before_business": failure == "backpressure"}
+
+                def inject_write(fd, data):
+                    nonlocal writes
+                    if b'"method":"thread/start"' not in bytes(data):
+                        return write(fd, data)
+                    writes += 1
+                    if failure == "partial" and writes == 1:
+                        return write(fd, data[:1])
+                    if failure == "backpressure":
+                        (self.base / "business-write-attempted").touch()
+                        deadline = time.monotonic() + 1
+                        while not (self.base / "stdout-closed").exists() and time.monotonic() < deadline:
+                            time.sleep(0.002)
+                        self.assertTrue((self.base / "stdout-closed").exists())
+                        raise BlockingIOError()
+                    raise BrokenPipeError()
+
+                with mock.patch.object(bridge.os, "write", side_effect=inject_write):
+                    command = self.new()
+                self.receipt(command, code, status, "app_server_startup_failed" if code == 1 else None)
+                self.assertGreater(writes, 0)
+                self.assertNotIn("thread/start", self.methods())
+                self.assertFalse(self.slot.exists())
+                self.check_reaped()
+
     def test_named_target_owner_rechecked_after_start(self):
         self.options["drop_owner_after_start"] = True
         receipt = self.receipt(self.new(), 6, "recovery_required", "root_mismatch")
@@ -1157,7 +1247,7 @@ class DesktopDirectTests(unittest.TestCase):
 
                 def launch(argv, **kwargs):
                     child = launch_process(argv, **kwargs)
-                    if argv == ["/bin/sleep", "20"] or argv[1:] == ["app-server", "--stdio"]:
+                    if argv == ["/bin/sleep", "20"] or argv[1:] == DIRECT_SERVER_ARGS:
                         children.append(child)
                     return child
 
@@ -1528,6 +1618,7 @@ class DesktopDirectTests(unittest.TestCase):
 
     def test_archive_direct_confirms_nested_archived_rollout_and_unbinds(self):
         self.options["originator"] = "Codex Desktop"
+        self.use_paginated_history()
         thread = self.create_for_archive()
         self.workspace.rmdir()
         result = self.receipt(self.archive(), 0, "archived")
@@ -1542,6 +1633,29 @@ class DesktopDirectTests(unittest.TestCase):
         self.assertFalse(self.state()["bound"])
         self.assertIsNone(self.state()["thread_id"])
         self.check_reaped()
+
+    def test_archive_refuses_missing_or_stale_paginated_rollouts_while_idle_or_active(self):
+        self.use_paginated_history()
+        thread = self.create_for_archive()
+        path = Path(self.get_field("rollout_path"))
+        prefix = path.read_bytes()
+        before = self.slot.read_bytes()
+        calls = self.events()
+        for writer in ("idle", "active"):
+            self.writer = writer
+            twin = path.with_suffix(".jsonl.zst")
+            twin.write_bytes(b"compressed fixture")
+            stamp = twin.stat().st_mtime_ns
+            os.utime(path, ns=(stamp, stamp))
+            self.receipt(self.archive(), 1, "rejected", "rollout_mixed_history")
+            path.unlink()
+            self.receipt(self.archive(), 1, "rejected", "rollout_compressed_only")
+            twin.unlink()
+            self.receipt(self.archive(), 1, "rejected", "rollout_paginated_only")
+            path.write_bytes(prefix)
+        self.assertEqual(self.get_field("archived", thread), 0)
+        self.assertEqual(self.slot.read_bytes(), before)
+        self.assertEqual(self.events(), calls)
 
     def test_app_server_archive_retains_legacy_active_rollout_fallback(self):
         self.create_for_archive()
@@ -1755,6 +1869,7 @@ class DesktopDirectTests(unittest.TestCase):
         return archived
 
     def test_self_archive_queues_once_in_exact_never_run_target_and_accepts_interruption(self):
+        self.use_paginated_history()
         thread = self.create_for_archive()
         original = Path(self.get_field("rollout_path"))
         self.writer = "active"
@@ -2042,6 +2157,7 @@ class DesktopDirectTests(unittest.TestCase):
         self.assertEqual(self.slot.read_bytes(), initial)
 
     def test_self_archive_detects_only_matching_post_offset_completion(self):
+        self.use_paginated_history()
         self.create_for_archive()
         self.writer = "active"
         original = Path(self.get_field("rollout_path"))
@@ -2055,7 +2171,7 @@ class DesktopDirectTests(unittest.TestCase):
             return {"type": "response_item", "payload": {"type": "message", "role": "user", "content": text,
                                                         "internal_chat_message_metadata_passthrough": {"turn_id": turn}}}
 
-        for case in ("ours", "ours-with-error", "marker-before-start", "foreign-marker", "foreign-turn", "pre-offset"):
+        for case in ("ours", "native", "ours-with-error", "marker-before-start", "foreign-marker", "foreign-turn", "pre-offset"):
             with self.subTest(case=case):
                 original.write_bytes(prefix)
                 if case == "pre-offset":
@@ -2065,6 +2181,9 @@ class DesktopDirectTests(unittest.TestCase):
                 def wait(*, timeout):
                     text = marker.replace(request_id, "b" * 32) if case == "foreign-marker" else marker
                     records = [event("task_started", "ours"), message(text, "ours"), event("task_complete", "ours")]
+                    if case == "native":
+                        records[1] = event("item_completed", "ours",
+                                           item={"type": "UserMessage", "content": [{"type": "text", "text": marker}]})
                     if case == "ours-with-error":
                         records[-1] = event("turn_complete", "ours", error={"message": "Fixture failure"})
                     if case == "marker-before-start":
@@ -2077,7 +2196,7 @@ class DesktopDirectTests(unittest.TestCase):
                     return 0
 
                 with self.queue_process(wait=wait), mock.patch.object(bridge.secrets, "token_hex", return_value=request_id):
-                    reason = "archive_unconfirmed" if case in ("ours", "ours-with-error", "marker-before-start") else "timeout"
+                    reason = "archive_unconfirmed" if case in ("ours", "native", "ours-with-error", "marker-before-start") else "timeout"
                     result = self.receipt(self.archive("--timeout", "0.6"), 6, "recovery_required", reason)
                 self.assertEqual(result["request_id"], request_id)
                 self.assertTrue(result["bound"])

@@ -232,8 +232,9 @@ class DesktopRelayTests(unittest.TestCase):
     def finish_relay(
         self, argv, *, child_factory=None, archive_value=None, output_transform=None, report_transform=None,
         creation_outcome=None, record_native=True, launcher_terminal="task_complete", launcher_error=None,
+        paginated_input=False, project="target", record_usage=False,
     ):
-        claim = self.read_state()["desktop_relay"]
+        claim = self.read_state(project)["desktop_relay"]
         self.assertEqual(claim["launcher_thread_id"], self.launcher)
         round_dir = self.state_path("launcher").parent / "rounds" / claim["launcher_round_id"]
         dispatch = json.loads((round_dir / "dispatch.json").read_bytes())
@@ -283,7 +284,15 @@ class DesktopRelayTests(unittest.TestCase):
         if output_transform:
             output_transform(tool_call, tool_output)
         trigger = response(argv[5])
-        trigger["payload"]["internal_chat_message_metadata_passthrough"] = {"turn_id": turn_id}
+        if paginated_input:
+            trigger["payload"].pop("internal_chat_message_metadata_passthrough", None)
+            user_items = (trigger, event(
+                "item_completed", thread_id=self.launcher, turn_id=turn_id,
+                item={"type": "UserMessage", "content": [{"type": "text", "text": argv[5]}]},
+            ))
+        else:
+            trigger["payload"]["internal_chat_message_metadata_passthrough"] = {"turn_id": turn_id}
+            user_items = (trigger,)
         native_items = (
             {"type": "response_item", "payload": tool_call},
             {"type": "response_item", "payload": tool_output},
@@ -291,11 +300,15 @@ class DesktopRelayTests(unittest.TestCase):
         terminal = event(launcher_terminal, turn_id=turn_id)
         if launcher_error is not None:
             terminal["payload"]["error"] = launcher_error
+        usage_items = ({"type": "token_usage_record", "payload": {"thread_id": self.launcher, "turn_id": turn_id,
+                       "session_id": self.launcher, "response_id": "fixture-response",
+                       "usage": {"input_tokens": 80, "output_tokens": 20}}},) if record_usage else ()
         with self.launcher_rollout.open("ab") as stream:
             stream.write(wire(
                 event("task_started", turn_id=turn_id, turn_attribution={"turn_trigger": "queue"}),
-                trigger,
+                *user_items,
                 *native_items,
+                *usage_items,
                 terminal,
             ))
         return self.accepted(argv)
@@ -469,6 +482,63 @@ class DesktopRelayTests(unittest.TestCase):
         _seed_queue_db(self.codex, [(str(uuid.uuid4()), target, json.dumps("unrelated"), 1)])
         self.assertEqual(self.archive().rc, 1)
         self.assertEqual(self.state_path().read_bytes(), original)
+        self.assertEqual(self.queue_calls, [])
+
+    def test_unobservable_launcher_and_archive_target_fail_before_the_relay_claim(self):
+        target, target_rollout = self.put_thread()
+        self.bind("target", target)
+        for path, reason in ((self.launcher_rollout, "rollout_compressed_only"), (target_rollout, "rollout_paginated_only")):
+            with self.subTest(reason=reason):
+                original = path.read_bytes()
+                before = self.state_path().read_bytes()
+                if path == self.launcher_rollout:
+                    path.rename(path.with_suffix(".jsonl.zst"))
+                else:
+                    with self.connection() as conn:
+                        conn.execute("ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'legacy'")
+                        conn.execute("UPDATE threads SET history_mode='paginated' WHERE id=?", (target,))
+                    path.unlink()
+                refused = self.assert_result(self.archive(), 1, "rejected")
+                self.assertEqual(refused["reason"], reason)
+                self.assertEqual(self.state_path().read_bytes(), before)
+                self.assertFalse(list((self.state_path("launcher").parent / "rounds").glob("*/round_meta.json")))
+                self.assertEqual(self.queue_calls, [])
+                path.with_suffix(".jsonl.zst").unlink(missing_ok=True)
+                path.write_bytes(original)
+
+    def test_rejected_sidecar_with_retained_claim_can_resume_after_target_compression(self):
+        target, rollout = self.put_thread()
+        self.bind("target", target)
+        write_state = bridge._write_state_unlocked
+
+        def switch_format(root, project, state, *args):
+            saved = write_state(root, project, state, *args)
+            if project == "launcher" and state["in_flight_rounds"] and rollout.exists():
+                rollout.rename(rollout.with_suffix(".jsonl.zst"))
+            return saved
+
+        with (mock.patch.object(bridge, "_write_state_unlocked", side_effect=switch_format),
+              mock.patch.object(bridge, "_relay_release_claim", side_effect=OSError("fixture lost cleanup write"))):
+            first = self.assert_result(self.archive(), 6, "recovery_required")
+        round_dir = self.state_path("launcher").parent / "rounds" / first["launcher_round_id"]
+        self.assertEqual(json.loads((round_dir / "dispatch.json").read_bytes())["phase"], "rejected")
+        self.assertEqual(self.read_state()["desktop_relay"]["request_id"], first["request_id"])
+        for _ in range(2):
+            refused = self.assert_result(self.archive("--resume-relay"), 1, "rejected")
+            self.assertEqual(refused["reason"], "not_dispatched")
+            self.assertEqual(refused["request_id"], first["request_id"])
+            self.assertNotIn("desktop_relay", self.read_state())
+            self.assertEqual(self.read_state()["thread_id"], target)
+        self.assertEqual(self.queue_calls, [])
+
+    def test_malformed_twin_is_refused_before_any_relay_claim_is_written(self):
+        header = {"type": "session_meta", "payload": {"id": self.launcher, "history_mode": "legacy"}}
+        self.launcher_rollout.write_bytes(wire(header) + b"malformed fixture record\n")
+        self.launcher_rollout.with_suffix(".jsonl.zst").touch()
+        refused = self.assert_result(self.new(), 1, "rejected")
+        self.assertEqual(refused["reason"], "rollout_mixed_history")
+        self.assertFalse(self.state_path().exists())
+        self.assertFalse(list(self.runtime.rglob("round_meta.json")))
         self.assertEqual(self.queue_calls, [])
 
     def test_rejected_queue_releases_claim_but_preserves_reserved_round(self):
@@ -866,6 +936,26 @@ class DesktopRelayTests(unittest.TestCase):
         self.assertNotIn("desktop_relay", self.read_state())
         self.assertEqual(len(self.queue_calls), 1)
 
+    def test_paginated_launcher_proves_create_and_archive_from_paired_user_messages(self):
+        victim, victim_path = self.put_thread()
+        self.bind("victim", victim)
+        with self.connection() as conn:
+            conn.execute("ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'paginated'")
+        for path in (self.launcher_rollout, victim_path):
+            first_line, _, tail = path.read_bytes().partition(b"\n")
+            header = json.loads(first_line)
+            header["payload"]["history_mode"] = "paginated"
+            path.write_bytes(wire(header) + tail)
+
+        created = self.assert_result(self.new(queue=lambda argv: self.finish_relay(argv, paginated_input=True)),
+                                     0, "bound")
+        self.assertEqual(self.read_state()["thread_id"], created["thread_id"])
+        archived = self.invoke("archive", "--project", "victim", "--via", "launcher", "--json",
+                               queue=lambda argv: self.finish_relay(argv, archive_value=1, paginated_input=True, project="victim"))
+        self.assert_result(archived, 0, "archived")
+        self.assertFalse(self.read_state("victim")["bound"])
+        self.assertEqual(len(self.queue_calls), 2)
+
     def test_via_live_waits_do_not_create_sidebar_badges(self):
         pending = b""
         waits = []
@@ -909,7 +999,7 @@ class DesktopRelayTests(unittest.TestCase):
 
     def test_launcher_terminal_alias_preserves_relay_proof_and_digest(self):
         def queue(argv):
-            return self.finish_relay(argv, launcher_terminal="turn_complete")
+            return self.finish_relay(argv, launcher_terminal="turn_complete", record_usage=True)
 
         result = self.assert_result(self.new("--timeout", "2", queue=queue), 0, "bound")
         self.assertEqual(self.read_state()["thread_id"], result["thread_id"])
@@ -919,6 +1009,7 @@ class DesktopRelayTests(unittest.TestCase):
         digest = bridge.stat_file_digest(receipt.with_name("report.md"))
         self.assertTrue(digest["non_empty"])
         self.assertEqual(saved["report_digest"], digest)
+        self.assertEqual(saved["token_usage"]["totals"]["total_tokens"], 100)
 
     def test_launcher_task_error_cannot_prove_creation_or_explicit_attach(self):
         children = []
@@ -930,8 +1021,9 @@ class DesktopRelayTests(unittest.TestCase):
 
         def queue(argv):
             return self.finish_relay(
-                argv, child_factory=record_child, launcher_terminal="turn_complete",
-                launcher_error={"codex_error_info": "cyber_policy", "message": "Fixture policy block"},
+                argv, child_factory=record_child, launcher_terminal="turn_complete", record_usage=True,
+                launcher_error={"codexErrorInfo": {"cyberPolicy": {"httpStatusCode": 403}},
+                                "message": "Fixture policy block", "additionalDetails": "fixture availability details"},
             )
 
         first = self.assert_result(self.new("--timeout", "2", queue=queue), 6, "recovery_required")
@@ -939,7 +1031,9 @@ class DesktopRelayTests(unittest.TestCase):
         rdir = self.state_path("launcher").parent / "rounds" / claim["launcher_round_id"]
         saved = json.loads((rdir / "result.json").read_bytes())
         self.assertEqual(saved["status"], "task_error")
-        self.assertEqual(saved["error_code"], "cyber_policy")
+        self.assertEqual((saved["error_code"], saved["error_http_status"], saved["error_limit_kind"]), ("cyberPolicy", 403, "policy"))
+        self.assertEqual(saved["error_additional_details"], "fixture availability details")
+        self.assertEqual(saved["token_usage"]["totals"]["total_tokens"], 100)
         self.assertEqual(saved["delivery_status"], "not_applicable")
         self.assertTrue(saved["report_updated"])
         dispatch = json.loads((rdir / "dispatch.json").read_bytes())

@@ -83,7 +83,7 @@ try:
 except ImportError:  # Python 3.10
     tomllib = None
 
-BRIDGE_VERSION = "2.2.6"
+BRIDGE_VERSION = "2.3.0"
 SIDEBAR_BADGE_RUNNING = "🟢 "
 SIDEBAR_BADGE_ERROR = "🔴 "
 _SIDEBAR_REQUEST_TIMEOUT = 1.5
@@ -107,6 +107,8 @@ DIRECT_CLIENT_VERSION = "2.2.0"
 APP_SERVER_LINE_LIMIT = 1024 * 1024
 APP_SERVER_OUTPUT_LIMIT = 4 * APP_SERVER_LINE_LIMIT
 DIRECT_SETTINGS_ROLLOUT_LIMIT = 4 * 1024 * 1024
+THREAD_HISTORY_DB = "thread_history_1.sqlite"
+ROLLOUT_STORAGE_FLAGS = ("background_paginated_rollout_migration", "local_thread_store_compression")
 TEMPLATES_DIR = PACKAGE_DIR / "templates"
 
 QUEUED_ID_RE = re.compile(r"Queued message\s+([0-9a-fA-F-]+)\s+for thread\s+(\S+)")
@@ -252,7 +254,7 @@ def _sqlite_source_identity(path: Path) -> Optional[tuple[int, int, int, int, in
     return _file_identity(info)
 
 
-def _copy_sqlite_snapshot(source: Path, target: Path) -> bool:
+def _copy_sqlite_snapshot(source: Path, target: Path, *, byte_limit: Optional[int] = None) -> bool:
     paths = (source, source.with_name(source.name + "-wal"))
     copies = (target, target.with_name(target.name + "-wal"))
     before = tuple(_sqlite_source_identity(path) for path in paths)
@@ -283,10 +285,13 @@ def _copy_sqlite_snapshot(source: Path, target: Path) -> bool:
                 fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             except FileNotFoundError:
                 return False
-            stream = closer.enter_context(os.fdopen(fd, "rb"))
+            stream = closer.enter_context(os.fdopen(fd, "rb", buffering=0))
             if _file_identity(os.fstat(fd)) != identity:
                 return False
             inputs.append(stream)
+        # Identities now match the open descriptors, including the WAL, before any copy.
+        if byte_limit is not None and sum(item[2] for item in before if item is not None) > byte_limit:
+            raise SQLiteSnapshotError("snapshot_limit")
         for stream, copy, identity in zip(inputs, copies, before):
             if stream is None:
                 continue
@@ -300,6 +305,7 @@ def _copy_sqlite_snapshot(source: Path, target: Path) -> bool:
                         return False
                     output.write(block)
                     remaining -= len(block)
+                    _relay_wait_budget(deadline, 0.0)
         journal_stable = _sqlite_source_identity(journal) == journal_before and (
             journal_stream is None or _file_identity(os.fstat(journal_stream.fileno())) == journal_before
         )
@@ -328,16 +334,17 @@ def _sqlite_snapshot_parent(source: Path) -> Path:
 
 
 @contextlib.contextmanager
-def open_ro_sqlite_snapshot(path: Path) -> Iterator[sqlite3.Connection]:
+def open_ro_sqlite_snapshot(path: Path, *, byte_limit: Optional[int] = None) -> Iterator[sqlite3.Connection]:
     """Read a stable, private copy of SQLite and WAL without opening the source in SQLite."""
     # Pick an external parent without tempfile.gettempdir() probing inside the live source directory.
     temp_parent = _sqlite_snapshot_parent(path)
-    for attempt in range(3):
+    for attempt in range(1 if byte_limit is not None else 3):
         with contextlib.ExitStack() as closer:
             try:
                 scratch = closer.enter_context(tempfile.TemporaryDirectory(prefix="codex-bridge-sqlite-", dir=temp_parent))
                 target = Path(scratch) / "snapshot.db"
-                if not _copy_sqlite_snapshot(path, target):
+                limits = {} if byte_limit is None else {"byte_limit": byte_limit}
+                if not _copy_sqlite_snapshot(path, target, **limits):
                     continue
             except OSError as exc:
                 raise SQLiteSnapshotError("unreadable") from exc
@@ -346,7 +353,8 @@ def open_ro_sqlite_snapshot(path: Path) -> Iterator[sqlite3.Connection]:
                     raise
                 continue
             try:
-                connection = sqlite3.connect(f"{target.as_uri()}?mode=ro", uri=True, timeout=1.0)
+                timeout = min(1.0, _relay_wait_budget(_RELAY_LOCK_DEADLINE.get(), 1.0)) if limits else 1.0
+                connection = sqlite3.connect(f"{target.as_uri()}?mode=ro", uri=True, timeout=timeout)
                 closer.enter_context(contextlib.closing(connection))
                 connection.execute("PRAGMA query_only = ON")
                 connection.execute("SELECT name FROM sqlite_schema LIMIT 1").fetchone()
@@ -415,42 +423,43 @@ def _line_boundary_on_fd(fd: int, raw_offset: int) -> int:
 
 def snap_offset_to_line_boundary(path: Path, raw_offset: int) -> int:
     try:
-        with path.open("rb") as stream:
-            return _line_boundary_on_fd(stream.fileno(), raw_offset)
-    except OSError:
+        with _open_rollout_snapshot(path) as (fd, _):
+            return _line_boundary_on_fd(fd, raw_offset)
+    except (OSError, ValueError, _RolloutFormatError):
         return 0
 
 
-def compute_fd_fingerprint(fd: int, offset: int) -> dict[str, Any]:
+def compute_fd_fingerprint(fd: int, offset: int, *, require_complete: bool = False) -> dict[str, Any]:
     """Capture `(dev, ino)` + fixed-length head SHA-256 + pre-cursor anchor SHA-256 via os.pread."""
     st = os.fstat(fd)
     eff_offset = min(max(0, offset), st.st_size)
     head_len = min(ANCHOR_WINDOW_BYTES, eff_offset)
     anchor_start = max(0, eff_offset - ANCHOR_WINDOW_BYTES)
     anchor_len = eff_offset - anchor_start
-    head_hash = hashlib.sha256(os.pread(fd, head_len, 0)).hexdigest() if head_len > 0 else ""
-    anchor_hash = hashlib.sha256(os.pread(fd, anchor_len, anchor_start)).hexdigest() if anchor_len > 0 else ""
+    head = os.pread(fd, head_len, 0) if head_len else b""
+    anchor = os.pread(fd, anchor_len, anchor_start) if anchor_len else b""
+    if require_complete and (eff_offset != offset or len(head) != head_len or len(anchor) != anchor_len):
+        raise OSError("Rollout cursor changed while computing its fingerprint.")
     return {
         "dev": st.st_dev,
         "ino": st.st_ino,
         "offset": eff_offset,
         "head_len": head_len,
-        "head_sha256": head_hash,
+        "head_sha256": hashlib.sha256(head).hexdigest() if head_len else "",
         "anchor_start": anchor_start,
         "anchor_len": anchor_len,
-        "anchor_sha256": anchor_hash,
+        "anchor_sha256": hashlib.sha256(anchor).hexdigest() if anchor_len else "",
     }
 
 
 def compute_file_fingerprint(path: Path, offset: int) -> dict[str, Any]:
-    fd = os.open(str(path), os.O_RDONLY)
-    try:
+    with _open_rollout_snapshot(path) as (fd, _):
         return compute_fd_fingerprint(fd, offset)
-    finally:
-        os.close(fd)
 
 
-def verify_fd_fingerprint(fd: int, fp: Optional[dict[str, Any]]) -> bool:
+def verify_fd_fingerprint(
+    fd: int, fp: Optional[dict[str, Any]], *, on_anchor: Optional[Callable[[bytes, int], None]] = None,
+) -> bool:
     """Verify `(dev, ino, head, anchor)` directly on an already-open fd (zero TOCTOU)."""
     if not fp:
         return False
@@ -473,25 +482,25 @@ def verify_fd_fingerprint(fd: int, fp: Optional[dict[str, Any]]) -> bool:
                 return False
         anchor_len = int(fp.get("anchor_len", 0))
         if anchor_len > 0:
-            adata = os.pread(fd, anchor_len, int(fp["anchor_start"]))
+            anchor_start = int(fp["anchor_start"])
+            adata = os.pread(fd, anchor_len, anchor_start)
             if len(adata) != anchor_len or hashlib.sha256(adata).hexdigest() != fp.get("anchor_sha256"):
                 return False
+            if on_anchor is not None:
+                on_anchor(adata, anchor_start)
     except OSError:
         return False
     return True
 
 
 def verify_file_fingerprint(path: Path, fp: Optional[dict[str, Any]]) -> bool:
-    if not fp or not path.exists():
+    if not fp:
         return False
     try:
-        fd = os.open(str(path), os.O_RDONLY)
-    except OSError:
+        with _open_rollout_snapshot(path) as (fd, _):
+            return verify_fd_fingerprint(fd, fp)
+    except (OSError, ValueError, _RolloutFormatError):
         return False
-    try:
-        return verify_fd_fingerprint(fd, fp)
-    finally:
-        os.close(fd)
 
 
 def query_threads(
@@ -623,8 +632,8 @@ def _file_birth_ns(st: os.stat_result) -> int:
 def _segment_timestamp_ns(path: Path) -> Optional[int]:
     """Find the first rollout timestamp without reading an unbounded JSONL line."""
     try:
-        with path.open("rb") as stream:
-            for raw in stream.read(131072).splitlines():
+        with _open_rollout_snapshot(path) as (fd, size):
+            for raw in os.pread(fd, min(size, 131072), 0).splitlines():
                 if b'"timestamp"' not in raw:
                     continue
                 try:
@@ -636,7 +645,7 @@ def _segment_timestamp_ns(path: Path) -> Optional[int]:
                             return int(parsed.timestamp() * 1_000_000_000)
                 except (ValueError, OverflowError):
                     continue
-    except OSError:
+    except (OSError, ValueError, _RolloutFormatError):
         pass
     return None
 
@@ -660,20 +669,22 @@ def find_all_rollout_segments_chronological(
             patterns.append(str(recorded_path.parent / (glob.escape(basename + sep) + "*")))
 
     raw_paths: list[Path] = []
-    if recorded_path and recorded_path.is_file():
+    if recorded_path and _plaintext_rollout_path(recorded_path) == recorded_path:
         raw_paths.append(recorded_path)
     for pat in patterns:
         for p in glob.glob(pat):
             pp = Path(p)
-            if pp.is_file():
+            if _plaintext_rollout_path(pp) == pp:
                 raw_paths.append(pp)
 
     # Deduplicate by (dev, ino), preferring the canonical .jsonl name over .old if hardlinked
     by_inode: dict[tuple[int, int], tuple[Path, os.stat_result]] = {}
     for pp in raw_paths:
         try:
-            st = os.stat(pp)
-        except OSError:
+            st = _rollout_lstat(pp)
+        except (OSError, ValueError):
+            continue
+        if not stat.S_ISREG(st.st_mode):
             continue
         key = (st.st_dev, st.st_ino)
         if key not in by_inode or pp == recorded_path or (
@@ -712,17 +723,23 @@ def find_all_rollout_segments_chronological(
     return segs
 
 
-def find_rollout_by_glob(codex_home: Path, thread_id: str) -> Optional[str]:
+def find_rollout_by_glob(codex_home: Path, thread_id: str, *, compressed: bool = False) -> Optional[str]:
+    home = Path(glob.escape(str(codex_home)))
+    thread = glob.escape(thread_id)
+    suffix = f"rollout-*-{thread}.jsonl.zst" if compressed else f"*{thread}.jsonl"
     patterns = [
-        str(codex_home / "sessions" / "*" / "*" / "*" / f"*{thread_id}.jsonl"),
-        str(codex_home / "archived_sessions" / f"*{thread_id}.jsonl"),
+        str(home / "sessions" / "*" / "*" / "*" / suffix),
+        str(home / "archived_sessions" / suffix),
+        str(home / "archived_sessions" / "*" / "*" / "*" / suffix),
     ]
     candidates: list[tuple[int, str]] = []
     for pat in patterns:
         for path in glob.iglob(pat):
             try:
-                candidates.append((os.stat(path).st_mtime_ns, path))
-            except OSError:
+                info = _rollout_lstat(Path(path))
+                if stat.S_ISREG(info.st_mode):
+                    candidates.append((info.st_mtime_ns, path))
+            except (OSError, ValueError):
                 continue
     return max(candidates)[1] if candidates else None
 
@@ -1409,6 +1426,29 @@ def _assert_no_relay_activity(root: Path, project: str, *, allow: Optional[dict[
             raise _RelayPendingError(claim)
 
 
+def _choose_checkpoint(first: Any, second: Any, first_turn: Optional[str], second_turn: Optional[str]) -> Any:
+    first = first if isinstance(first, dict) and first.get("target_turn_id") in (None, first_turn) else None
+    second = second if isinstance(second, dict) and second.get("target_turn_id") in (None, second_turn) else None
+    if first is None or second is None:
+        return second if first is None else first
+    if _checkpoint_terminal_status(first, first_turn):
+        if _checkpoint_terminal_status(second, second_turn) and any(
+            first.get(key) != second.get(key) for key in ("terminal_event", "terminal_observation_v1")
+        ):
+            print("WARNING: Conflicting terminal checkpoints for one dispatch. Retaining the first checkpoint.", file=sys.stderr)
+        return first
+    if _checkpoint_terminal_status(second, second_turn):
+        return second
+    fp_a, fp_b = first.get("fingerprint"), second.get("fingerprint")
+    if isinstance(fp_a, dict) and isinstance(fp_b, dict):
+        generation = (fp_a.get("dev"), fp_a.get("ino"))
+        if None not in generation and generation == (fp_b.get("dev"), fp_b.get("ino")):
+            a, b = first.get("offset"), second.get("offset")
+            if type(a) is int and type(b) is int and a > b:
+                return first
+    return second  # Sidecar writes lead index writes. Offsets across generations cannot be ordered.
+
+
 def _merge_dispatch_records(a: Optional[dict[str, Any]], b: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
     """Recover the newer attempt or merge richer receipts for the same attempt."""
     if not a:
@@ -1437,24 +1477,39 @@ def _merge_dispatch_records(a: Optional[dict[str, Any]], b: Optional[dict[str, A
         "start_fingerprint",
         "report_before_meta",
         "codex_home",
-        "checkpoint",
     ):
         if not base.get(key) and other.get(key):
             base[key] = other[key]
-    # Prefer the checkpoint with higher offset if both exist on the same inode
-    cp_a = a.get("checkpoint")
-    cp_b = b.get("checkpoint")
-    if isinstance(cp_a, dict) and isinstance(cp_b, dict):
-        fp_a, fp_b = cp_a.get("fingerprint") or {}, cp_b.get("fingerprint") or {}
-        if (fp_a.get("dev"), fp_a.get("ino")) != (fp_b.get("dev"), fp_b.get("ino")):
-            # The sidecar is written first. Byte offsets from two segments cannot be ordered.
-            base["checkpoint"] = cp_b
-            return base
-        if int(cp_b.get("offset") or 0) >= int(cp_a.get("offset") or 0):
-            base["checkpoint"] = cp_b
-        else:
-            base["checkpoint"] = cp_a
+    if "checkpoint" in a or "checkpoint" in b:
+        cp_a, cp_b = a.get("checkpoint"), b.get("checkpoint")
+        turn_a = a.get("target_turn_id") or (cp_a.get("target_turn_id") if isinstance(cp_a, dict) else None)
+        turn_b = b.get("target_turn_id") or (cp_b.get("target_turn_id") if isinstance(cp_b, dict) else None)
+        checkpoint = _choose_checkpoint(cp_a, cp_b, turn_a, turn_b)
+        base["checkpoint"] = checkpoint
+        if checkpoint is not None and checkpoint.get("target_turn_id") is not None:
+            base["target_turn_id"] = checkpoint["target_turn_id"]
     return base
+
+
+def _result_error_projection(result: dict[str, Any]) -> dict[str, Any]:
+    code, http, kind = (result.get(key) for key in _ERROR_SUMMARY_KEYS)
+    if not isinstance(code, str) or not _STATUS_ERROR_CODE.fullmatch(code) or _ERROR_REDACTIONS.search(code):
+        code = None
+    return {"error_code": code,
+            "error_http_status": http if _valid_http_status(http) else None,
+            "error_limit_kind": kind if isinstance(kind, str) and kind in _ERROR_KINDS else None}
+
+
+def _conflicting_result_target(dispatch: dict[str, Any], result: dict[str, Any]) -> bool:
+    return any(dispatch.get(left) is not None and result.get(right) is not None and dispatch[left] != result[right]
+               for left, right in (("thread_id", "thread_id"), ("target_turn_id", "turn_id")))
+
+
+def _last_round_summary(round_id: str, path: Path, result: dict[str, Any]) -> dict[str, Any]:
+    return {"round_id": round_id, "mode": result.get("mode"), "status": result["status"],
+            "delivery_status": result.get("delivery_status"), "turn_id": result.get("turn_id"),
+            "completed_at": result.get("completed_at"), "report_updated": result.get("report_updated"),
+            "result_path": str(path), **_result_error_projection(result)}
 
 
 def _release_rework_token_unlocked(state: dict[str, Any], bkey: Optional[str], run_token: Optional[str]) -> bool:
@@ -1539,7 +1594,8 @@ def reconcile_project_state_unlocked(bridges_dir: Path, project: str, state: dic
         if res and _terminal_receipt(res):
             owner = _receipt_owner(merged, rid, require_sequence=False)
             result_owner = _receipt_owner(res, rid, require_sequence=False)
-            if owner is None or result_owner is None or _conflicting_run_ownership(merged, res):
+            if (owner is None or result_owner is None or _conflicting_run_ownership(merged, res)
+                    or _conflicting_result_target(merged, res)):
                 raise ValueError(f"Terminal result does not prove dispatch ownership for round {rid!r}.")
         checked.append((rid, srec, drec, res, merged))
 
@@ -1557,16 +1613,7 @@ def reconcile_project_state_unlocked(bridges_dir: Path, project: str, state: dic
                 if write:
                     _write_json_atomic(dpath, drec)
             state["in_flight_rounds"].pop(rid, None)
-            state["last_round"] = {
-                "round_id": rid,
-                "mode": res.get("mode"),
-                "status": res["status"],
-                "delivery_status": res.get("delivery_status"),
-                "turn_id": res.get("turn_id"),
-                "completed_at": res.get("completed_at"),
-                "report_updated": res.get("report_updated"),
-                "result_path": str(rpath),
-            }
+            state["last_round"] = _last_round_summary(rid, rpath, res)
             dirty = True
             continue
         if merged.get("phase") == "finalized":
@@ -1607,10 +1654,16 @@ def reconcile_project_state_unlocked(bridges_dir: Path, project: str, state: dic
             # Leave inconsistent history for the lifecycle snapshot to diagnose.
             pass
         else:
-            for key in ("report_updated", "delivery_status"):
-                if key in latest and last.get(key) != latest[key]:
-                    last[key] = latest[key]
+            diagnostics = _result_error_projection(latest)
+            projection = {key: value for key, value in diagnostics.items() if key in last}
+            projection.update({key: latest[key] for key in ("report_updated", "delivery_status") if key in latest})
+            for key, value in projection.items():
+                if key not in last or last[key] != value:
+                    last[key] = value
                     dirty = True
+            if not write:
+                # Missing diagnostics on a legacy summary are populated only in the preview.
+                last.update(diagnostics)
     if dirty and write:
         _write_state_unlocked(bridges_dir, project, state)
     return dirty
@@ -1758,9 +1811,10 @@ def stat_file_digest(path: Optional[Path]) -> dict[str, Any]:
 class ChunkLineSplitter:
     """True O(N) line splitter: scans newlines only inside newly fed chunks and joins once per line."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_line_bytes: Optional[int] = None) -> None:
         self._parts: list[bytes] = []
         self._partial_len: int = 0
+        self._max_line_bytes = max_line_bytes
 
     def clear(self) -> None:
         self._parts.clear()
@@ -1775,12 +1829,16 @@ class ChunkLineSplitter:
         while pos < n:
             nl = data.find(b"\n", pos)
             if nl == -1:
+                if self._max_line_bytes is not None and self._partial_len + n - pos >= self._max_line_bytes:
+                    raise ValueError("Rollout line exceeds the observation limit.")
                 rem = data[pos:]
                 self._parts.append(rem)
                 self._partial_len += len(rem)
                 return
             seg_len = nl - pos
             consumed = self._partial_len + seg_len + 1
+            if self._max_line_bytes is not None and consumed > self._max_line_bytes:
+                raise ValueError("Rollout line exceeds the observation limit.")
             if self._parts:
                 self._parts.append(data[pos:nl])
                 line = b"".join(self._parts)
@@ -1981,32 +2039,120 @@ def _rollout_event_type(value: Any) -> Optional[str]:
     return _ROLLOUT_EVENT_ALIASES.get(value, value) if isinstance(value, str) else None
 
 
-def _extract_task_error(payload: dict[str, Any]) -> tuple[Optional[str], Optional[str]]:
-    """Extract the provider code and message from a turn completion."""
-    error = payload.get("error")
+_ERROR_KINDS = {
+    "spend_limit": ("api_key_spend_limit_exceeded", "project_spend_limit_exceeded",
+                    "organization_spend_limit_exceeded", "spend_limit"),
+    "rate_limit": ("rate_limit_exceeded", "rate_limit", "slow_down"),
+    "usage_limit": ("usage_limit_exceeded", "usage_limit", "insufficient_quota"),
+    "session_budget": ("session_budget_exceeded",),
+    "context_window": ("context_window_exceeded",),
+    "policy": ("cyber_policy", "bio_policy", "misalignment_policy_violation", "inference_hook_denied",
+               "too_many_denials", "policy_capacity_unavailable", "policy_violation"),
+    "transport": ("http_connection_failed", "response_stream_connection_failed",
+                  "response_stream_disconnected", "response_too_many_failed_attempts"),
+}
+_ERROR_KIND_BY_CODE = {code: kind for kind, codes in _ERROR_KINDS.items() for code in codes}
+_HTTP_STATUS_KEYS = ("httpStatusCode", "http_status_code")
+_ERROR_DETAIL_KEYS = ("additional_details", "additionalDetails")
+_ERROR_SUMMARY_KEYS = ("error_code", "error_http_status", "error_limit_kind")
+_ERROR_TEXT_KEYS = ("error_message", "error_additional_details")
+_STATUS_ERROR_CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_PRIVATE_KEY_BLOCK = re.compile(
+    r"(?is)-----BEGIN (?P<label>(?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?)-----"
+    r".*?(?:-----END (?P=label)-----|$)"
+)
+_ERROR_REDACTIONS = re.compile(
+    r"(?i)\b(?:bearer|basic)\s+[a-z0-9._~+/=-]+"
+    r"|\b(?:sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9_]{8,}|github_pat_[a-z0-9_]{8,}|xox[baprs]-[a-z0-9-]{20,}|AKIA[A-Z0-9]{16})\b"
+    r"|\b(?:api[ _-]?key|(?:access|refresh|auth)[ _-]?token|token|password|secret|authorization)"
+    r"[\"']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?(?:\"[^\"]*\"|'[^']*'|[^\s,;\]}]+)"
+    r"|(?<![\w])(?:/(?:Users|home)/[^\s\"'<>]+|/(?:root|var/root)(?:/[^\s\"'<>]*)?"
+    r"|[A-Z]:[\\/](?:Users|Documents and Settings)[\\/][^\s\"'<>]+)"
+    r"|(?<![\w.%+-])[\w.%+-]+@[\w.-]+\.[a-z]{2,}\b"
+)
+
+
+def _error_code_key(code: Optional[str]) -> str:
+    return re.sub(r"(?<=[a-z0-9])([A-Z])", r"_\1", code or "").lower()
+
+
+def _nonempty_text(value: Any) -> Optional[str]:
+    return value.strip() or None if isinstance(value, str) else None
+
+
+def _redact_error_text(value: str, byte_limit: int, *, one_line: bool = False) -> Optional[str]:
+    if one_line:
+        value = " ".join(value.split())
+    value = "".join(" " if char.isspace() else char for char in value
+                    if char.isspace() or unicodedata.category(char) not in ("Cc", "Cf", "Cs"))
+    value = _ERROR_REDACTIONS.sub("[redacted]", _PRIVATE_KEY_BLOCK.sub("[redacted]", value)).strip()
+    if not value.replace("[redacted]", "").strip():
+        return None
+    encoded = value.encode("utf-8")
+    if len(encoded) > byte_limit:
+        suffix = "..." if one_line else ""
+        return encoded[:byte_limit - len(suffix)].decode("utf-8", errors="ignore").rstrip() + suffix
+    return value
+
+
+def _error_variant(value: Any) -> tuple[Optional[str], dict[str, Any]]:
+    if isinstance(value, dict):
+        if "type" in value and set(value) <= {"type", *_HTTP_STATUS_KEYS, "status"}:
+            return _nonempty_text(value["type"]), value
+        if len(value) == 1:
+            tag, body = next(iter(value.items()))
+            return _nonempty_text(tag), body if isinstance(body, dict) else {}
+        return None, {}
+    return _nonempty_text(value), {}
+
+
+def _valid_http_status(value: Any) -> bool:
+    return type(value) is int and 100 <= value <= 599
+
+
+def _decode_turn_error(error: Any) -> dict[str, Any]:
+    fields = dict.fromkeys((*_ERROR_SUMMARY_KEYS, *_ERROR_TEXT_KEYS))
     if isinstance(error, str):
-        return None, error.strip() or None
-    if not error:
-        return None, None
-    if isinstance(error, dict):
+        fields["error_message"] = _nonempty_text(error)
+    elif isinstance(error, dict) and error:
         info = error.get("codex_error_info")
+        legacy = info
         if isinstance(info, dict):
-            variant = info.get("type")
-            if isinstance(variant, str) and variant.strip():
-                info = variant
-            else:
-                info = next((key for key in info if isinstance(key, str) and key.strip()), None)
-        code = next(
-            (value.strip() for value in (info, error.get("code"), error.get("type"))
-             if isinstance(value, str) and value.strip()),
-            None,
-        )
+            legacy = _nonempty_text(info.get("type")) or next(
+                (key for key in info if _nonempty_text(key)), None,
+            )
+        variants = [_error_variant(error[key]) for key in ("codex_error_info", "codexErrorInfo") if key in error]
+        tags = [tag for tag, _ in variants]
+        code = (_nonempty_text(legacy) or next((tag for tag in tags if tag), None)
+                or _nonempty_text(error.get("code")) or _nonempty_text(error.get("type")))
+        fields["error_code"] = code
+        if not tags or (all(tags) and len({_error_code_key(tag) for tag in tags}) == 1):
+            kind = _ERROR_KIND_BY_CODE.get(_error_code_key(tags[0] if tags else code))
+            fields["error_limit_kind"] = kind
+            variant_status_keys = (*_HTTP_STATUS_KEYS, "status") if kind == "transport" else _HTTP_STATUS_KEYS
+            statuses = [error[key] for key in _HTTP_STATUS_KEYS if key in error]
+            statuses.extend(body[key] for _, body in variants for key in variant_status_keys if key in body)
+            if statuses and all(_valid_http_status(value) and value == statuses[0] for value in statuses):
+                fields["error_http_status"] = statuses[0]
+        details = [error[key] for key in _ERROR_DETAIL_KEYS if key in error]
+        if details and all(isinstance(value, str) and value == details[0] for value in details):
+            fields["error_additional_details"] = _redact_error_text(details[0], 1024)
         message = error.get("message")
         if isinstance(message, str) and message.strip():
-            return code, message
-        if code is not None:
-            return code, None
-    return None, json.dumps(error, separators=(",", ":"))
+            fields["error_message"] = message
+        elif code is None:
+            # Keep the historical fallback without treating the new detail field as a message.
+            fields["error_message"] = json.dumps(
+                {key: value for key, value in error.items() if key not in _ERROR_DETAIL_KEYS}, separators=(",", ":"),
+            )
+    elif error:
+        fields["error_message"] = json.dumps(error, separators=(",", ":"))
+    return fields
+
+
+def _extract_task_error(payload: dict[str, Any]) -> tuple[Optional[str], Optional[str]]:
+    fields = _decode_turn_error(payload.get("error"))
+    return fields["error_code"], fields["error_message"]
 
 
 def _task_completion_status(payload: dict[str, Any]) -> str:
@@ -2042,6 +2188,34 @@ def _rollout_timestamp(iso_timestamp: Any, epoch: Any) -> Optional[str]:
         return None
 
 
+def _strict_rollout_object(line: bytes) -> dict[str, Any]:
+    obj = _strict_json(line.decode("utf-8"))
+    if (not isinstance(obj, dict) or not isinstance(obj.get("type"), str) or not obj["type"]
+            or not isinstance(obj.get("payload"), dict)):
+        raise ValueError("Expected a typed rollout record.")
+    if obj["type"] == "event_msg":
+        payload = obj["payload"]
+        event = _rollout_event_type(payload.get("type"))
+        if not event or not event.strip():
+            raise ValueError("Expected a typed rollout event.")
+        turn = payload.get("turn_id")
+        if (event == "task_started" or event in _ROLLOUT_TERMINAL_EVENTS) and turn is not None and not isinstance(turn, str):
+            raise ValueError("Expected a rollout turn ID.")
+    return obj
+
+
+_UNREADABLE_ROLLOUT_RECORD = object()
+
+
+def _followed_rollout_object(line: bytes, *, strict: bool) -> Any:
+    try:
+        return _strict_rollout_object(line) if strict else json.loads(line.strip().decode("utf-8", errors="replace"))
+    except (ValueError, RecursionError) as exc:
+        if strict:
+            raise _RolloutFormatError("mixed_history") from exc
+        return _UNREADABLE_ROLLOUT_RECORD
+
+
 def _rollout_turn_events(fd: int, limit: int, *, strict: bool = False) -> Iterator[tuple[int, dict[str, Any], str, bytes]]:
     """Stream complete lifecycle events in a fixed prefix of an open rollout."""
     splitter = ChunkLineSplitter()
@@ -2058,50 +2232,193 @@ def _rollout_turn_events(fd: int, limit: int, *, strict: bool = False) -> Iterat
             )):
                 continue
             try:
-                obj = _strict_json(line.decode("utf-8")) if strict else json.loads(line.decode("utf-8", errors="replace"))
+                obj = _strict_rollout_object(line) if strict else json.loads(line.decode("utf-8", errors="replace"))
             except (ValueError, RecursionError) as exc:
                 if strict:
                     raise ValueError(f"Malformed rollout JSON at byte {offset}.") from exc
                 continue
-            if strict and (
-                not isinstance(obj, dict) or not isinstance(obj.get("type"), str) or not obj["type"]
-                or not isinstance(obj.get("payload"), dict)
-            ):
-                raise ValueError(f"Malformed rollout record at byte {offset}.")
             if not isinstance(obj, dict) or obj.get("type") != "event_msg":
                 continue
             payload = obj.get("payload")
             event = _rollout_event_type(payload.get("type")) if isinstance(payload, dict) else None
-            if strict and not event:
-                raise ValueError(f"Malformed rollout event at byte {offset}.")
             if event == "task_started" or event in _ROLLOUT_TERMINAL_EVENTS:
-                turn_id = payload.get("turn_id")
-                if strict and turn_id is not None and not isinstance(turn_id, str):
-                    raise ValueError(f"Malformed rollout turn ID at byte {offset}.")
                 yield offset, obj, event, line
     if strict and line_offset != limit:
         raise OSError("Rollout changed at the captured line boundary during the scan.")
 
 
+_ROLLOUT_OBSERVATIONS = {
+    "plain": (None, "Plaintext rollout is observable.", ""),
+    "plain_with_compressed_twin": (None, "Verified plaintext rollout has a compressed twin.", ""),
+    "paginated_with_plaintext": (None, "Paginated thread has a verified plaintext rollout.", ""),
+    "compressed_only": (
+        "rollout_compressed_only", "The bound thread has only a compressed rollout.",
+        "Use a thread with verified plaintext history or recheck after Codex materializes it.",
+    ),
+    "mixed_history": (
+        "rollout_mixed_history", "The plaintext twin does not prove the required history range.",
+        "Recheck the thread in Desktop and wait for a verified plaintext history.",
+    ),
+    "paginated_only": (
+        "rollout_paginated_only", "The bound thread uses paginated history without a plaintext rollout.",
+        "Use a thread with a verified plaintext rollout or recheck after Codex materializes one.",
+    ),
+    "unavailable": (
+        "rollout_history_unavailable", "The bound rollout could not be verified.",
+        "Verify the bound thread and selected Codex home in Desktop, then recheck status.",
+    ),
+}
+
+
+@dataclass(frozen=True)
+class _PlaintextStorage:
+    paginated: bool = False
+    compressed_twin: bool = False
+
+    @property
+    def state(self) -> str:
+        if self.paginated:
+            return "paginated_with_plaintext"
+        return "plain_with_compressed_twin" if self.compressed_twin else "plain"
+
+
+def _rollout_observation(state: str) -> dict[str, Any]:
+    reason, detail, hint = _ROLLOUT_OBSERVATIONS[state]
+    return {"backend": "plaintext_jsonl" if reason is None else None, "state": state,
+            "reason": reason, "detail": detail, "hint": hint}
+
+
+def _plaintext_rollout_path(path: Path) -> Path:
+    return path.with_suffix("") if path.name.endswith(".jsonl.zst") else path
+
+
+def _rollout_lstat(path: Path) -> os.stat_result:
+    checked = _platform_path(path.absolute())
+    try:
+        with _desktop_parent_fd(Path(checked.anchor), checked) as parent:
+            return os.stat(checked.name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise OSError(f"Rollout path could not be checked: {path} ({exc})") from exc
+
+
+def _compressed_twin(path: Path) -> Optional[os.stat_result]:
+    if not path.name.endswith(".jsonl"):
+        return None
+    try:
+        twin = _rollout_lstat(path.with_suffix(".jsonl.zst"))
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(twin.st_mode):
+        raise _RolloutFormatError("unavailable")
+    return twin
+
+
+def _reject_compressed_bytes(path: Path, fd: int) -> None:
+    magic = os.pread(fd, 4, 0)
+    if magic == b"\x28\xb5\x2f\xfd" or len(magic) == 4 and magic[0] & 0xf0 == 0x50 and magic[1:] == b"\x2a\x4d\x18":
+        raise _RolloutFormatError("mixed_history" if _compressed_twin(path) is not None else "compressed_only")
+
+
+def _rollout_header(fd: int) -> Optional[dict[str, Any]]:
+    raw = os.pread(fd, 65536, 0)
+    if b"\n" not in raw and len(raw) == 65536:
+        raw = os.pread(fd, APP_SERVER_LINE_LIMIT, 0)
+    line, sep, _ = raw.partition(b"\n")
+    if sep:
+        try:
+            kind, payload = _direct_rollout_record(line + sep)
+        except (ValueError, RecursionError):
+            return None
+        if kind == "session_meta":
+            return payload
+    return None
+
+
+def _verify_plaintext_rollout(
+    home: Path, thread: str, path: Path, fd: int, *, require_header: bool = False,
+    catalog: Optional[_RolloutCatalog] = None, require_current_path: bool = False,
+) -> _PlaintextStorage:
+    """Admit the exact open descriptor. Reducers separately validate their cursor and turn evidence."""
+    before = os.fstat(fd)
+    _reject_compressed_bytes(path, fd)
+    header = _rollout_header(fd)
+    twin = _compressed_twin(path)
+    owned = header is not None and header.get("id") == thread
+    mode = header.get("history_mode") if owned else None
+    history = None
+    if catalog is not None and catalog.checked:
+        history = catalog.history
+    elif require_current_path or mode != "paginated":
+        history = catalog.read() if catalog is not None else _bounded_thread_history(home, thread)
+    catalog_paginated = _catalog_uses_pagination(history)
+    paginated = mode == "paginated" or catalog_paginated
+    if require_current_path and paginated and history is not None and history.path is not None:
+        indexed = _platform_path(_plaintext_rollout_path(history.path))
+        if indexed != _platform_path(path.absolute()):
+            # An owned historical descriptor can remain readable after the current path changes.
+            raise _RolloutFormatError("unavailable")
+    known_header = owned and ("history_mode" not in header or mode in ("legacy", "paginated"))
+    if twin is not None:
+        if (not known_header or (mode is None and not catalog_paginated) or header.get("history_base") is not None
+                or twin.st_size and before.st_mtime_ns <= twin.st_mtime_ns):
+            raise _RolloutFormatError("mixed_history")
+        if _file_identity(before) != _file_identity(os.fstat(fd)):
+            raise _RolloutFormatError("mixed_history")
+    elif ((require_header or paginated) and not owned or header is not None and not known_header
+          or owned and header.get("history_base") is not None):
+        raise _RolloutFormatError("unavailable")
+    current = _rollout_lstat(path)
+    if (before.st_dev, before.st_ino) != (current.st_dev, current.st_ino):
+        raise _RolloutFormatError("mixed_history" if twin is not None else "unavailable")
+    if twin is not None and _file_identity(before) != _file_identity(current):
+        raise _RolloutFormatError("mixed_history")
+    current_twin = _compressed_twin(path)
+    if ((None if twin is None else _file_identity(twin))
+            != (None if current_twin is None else _file_identity(current_twin))):
+        raise _RolloutFormatError("mixed_history")
+    return _PlaintextStorage(paginated=paginated, compressed_twin=twin is not None)
+
+
 @contextlib.contextmanager
-def _open_rollout_snapshot(path: Path, *, no_symlinks: bool = False) -> Iterator[tuple[int, int]]:
-    # O_NONBLOCK prevents a FIFO or device substituted at the path from hanging discovery.
-    flags = os.O_RDONLY | os.O_NONBLOCK
-    with contextlib.ExitStack() as closer:
-        if no_symlinks:
-            path = _platform_path(path.absolute())
-            try:
-                parent = closer.enter_context(_desktop_parent_fd(Path(path.anchor), path))
-                fd = os.open(path.name, flags | os.O_NOFOLLOW, dir_fd=parent)
-            except OSError as exc:
-                raise OSError(f"Rollout must be a readable regular file: {path} ({exc})") from exc
-        else:
-            fd = os.open(path, flags)
-        closer.callback(os.close, fd)
+def _open_plaintext_rollout(
+    path: Path, home: Optional[Path] = None, thread: Optional[str] = None, *,
+    require_header: bool = False, catalog: Optional[_RolloutCatalog] = None, require_current_path: bool = False,
+) -> Iterator[tuple[int, int, _PlaintextStorage]]:
+    if _plaintext_rollout_path(path) != path:
+        raise _RolloutFormatError("compressed_only")
+    checked = _platform_path(path.absolute())
+    # A substituted FIFO must not block. Directory and leaf opens refuse symlinks.
+    try:
+        with _desktop_parent_fd(Path(checked.anchor), checked) as parent:
+            fd = os.open(checked.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise OSError(f"Rollout must be a readable regular file: {path} ({exc})") from exc
+    try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"Rollout must be a readable regular file: {path}")
-        yield fd, info.st_size
+        storage = _PlaintextStorage()
+        if home is not None and thread:
+            storage = _verify_plaintext_rollout(home, thread, path, fd, require_header=require_header,
+                                                catalog=catalog, require_current_path=require_current_path)
+        else:
+            _reject_compressed_bytes(path, fd)
+        yield fd, info.st_size, storage
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def _open_rollout_snapshot(
+    path: Path, home: Optional[Path] = None, thread: Optional[str] = None, *, require_header: bool = False,
+    catalog: Optional[_RolloutCatalog] = None,
+) -> Iterator[tuple[int, int]]:
+    with _open_plaintext_rollout(path, home, thread, require_header=require_header, catalog=catalog) as (fd, size, _):
+        yield fd, size
 
 
 @dataclass(frozen=True)
@@ -2118,6 +2435,11 @@ class _OpenRolloutHistory:
         self.active: dict[str | int, _OpenRolloutTurn] = {}
         self.pending: list[tuple[dict[str, Any], set[str | int]]] = []
         self.next_anonymous = 0
+        self.prefix_complete = True
+
+    @property
+    def idle(self) -> bool:
+        return self.prefix_complete and not (self.active or self.pending)
 
     @property
     def count(self) -> int:
@@ -2233,6 +2555,7 @@ def _scan_open_rollout_turns(fd: int, limit: int, *, strict: bool = False) -> _O
 
 def scan_history_state_before_offset(
     rollout_path: Path, limit_offset: int, *, fd: Optional[int] = None, require_complete: bool = False,
+    open_history: Optional[_OpenRolloutHistory] = None,
 ) -> tuple[set[str], list[tuple[dict[str, Any], set[str]]]]:
     """Reconstruct keyed turns and unresolved anonymous aborts strictly before the cursor."""
     active: set[str] = set()
@@ -2243,7 +2566,12 @@ def scan_history_state_before_offset(
         with contextlib.ExitStack() as cleanup:
             if fd is None:
                 fd, _ = cleanup.enter_context(_open_rollout_snapshot(rollout_path))
-            for _, obj, event, _ in _rollout_turn_events(fd, limit_offset):
+            for offset, obj, event, line in _rollout_turn_events(fd, limit_offset):
+                if open_history is not None:
+                    if event == "task_started":
+                        open_history.start(obj, offset, line)
+                    else:
+                        open_history.close(obj, event)
                 tid = obj["payload"].get("turn_id")
                 if event == "task_started" and isinstance(tid, str):
                     active.add(tid)
@@ -2257,6 +2585,8 @@ def scan_history_state_before_offset(
                     elif len(active) > 1:
                         pending_null_aborts.append((obj, set(active)))
     except OSError:
+        if open_history is not None:
+            open_history.prefix_complete = False
         if require_complete:
             raise
     return active, pending_null_aborts
@@ -2333,6 +2663,8 @@ class TurnWatchState:
     attached_key: Optional[str | int] = None
     checkpoint_warning: Optional[str] = None
     queued_message_id: Optional[str] = None
+    observation_prefix_idle: Optional[bool] = None
+    terminal_observation: Optional[dict[str, Any]] = None
 
     @property
     def marker(self) -> Optional[str]:
@@ -2343,7 +2675,8 @@ class TurnWatchState:
         return self.target_turn_id is not None or self.pending_correlation
 
     def unclaimed_queue_turn(self, turn_id: str) -> bool:
-        return turn_id not in self.foreign_turn_ids and turn_id not in self.ordinary_turn_ids
+        return (self.remembered_turn_id in (None, turn_id)
+                and turn_id not in self.foreign_turn_ids and turn_id not in self.ordinary_turn_ids)
 
     def match_single_queued_turn(self) -> None:
         self.tentative_turn_id = None
@@ -2374,6 +2707,7 @@ class TurnWatchState:
             "requires_explicit_abort": self.requires_explicit_abort,
             "terminal_status": self.terminal_status,
             "terminal_event": self.terminal_event,
+            **({"terminal_observation_v1": self.terminal_observation} if self.terminal_observation else {}),
             "compactions": self.compactions,
             "non_object_lines_skipped": self.non_object_lines_skipped,
         }
@@ -2413,6 +2747,27 @@ def extract_message_text(payload: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
+def _completed_user_message(payload: dict[str, Any]) -> Optional[tuple[str, str]]:
+    item, turn = payload.get("item"), payload.get("turn_id")
+    if (payload.get("type") != "item_completed" or not isinstance(item, dict)
+            or item.get("type") != "UserMessage" or not isinstance(turn, str) or not turn.strip()):
+        return None
+    content = item.get("content")
+    first = content[0] if isinstance(content, list) and content else None
+    text = first.get("text") if isinstance(first, dict) and first.get("type") == "text" else None
+    return (text if isinstance(text, str) else ""), turn
+
+
+def _rollout_user_message(kind: Any, payload: dict[str, Any]) -> Optional[tuple[str, Optional[str]]]:
+    if kind == "event_msg":
+        return _completed_user_message(payload)
+    if kind == "response_item" and payload.get("type") == "message" and payload.get("role") == "user":
+        metadata = payload.get("internal_chat_message_metadata_passthrough")
+        turn = metadata.get("turn_id") if isinstance(metadata, dict) else None
+        return extract_message_text(payload), turn if isinstance(turn, str) and turn else None
+    return None
+
+
 def _is_explicit_terminal(obj: Any, turn_id: str) -> bool:
     if not isinstance(obj, dict) or obj.get("type") != "event_msg":
         return False
@@ -2423,13 +2778,23 @@ def _is_explicit_terminal(obj: Any, turn_id: str) -> bool:
     )
 
 
-def _fd_has_recovery_evidence(fd: int, offset: int, token: Optional[str], turn_id: Optional[str]) -> bool:
-    """Disambiguate a copied cursor when the live file repeats exactly the same prefix."""
+@dataclass(frozen=True)
+class _CopiedCursorProof:
+    end_offset: int
+    digest: bytes
+
+
+def _fd_recovery_evidence(
+    fd: int, offset: int, token: Optional[str], turn_id: Optional[str],
+) -> Optional[_CopiedCursorProof]:
+    """Find the record that proves the copied tail, preferring a known turn's explicit terminal."""
+    marker = None
     with os.fdopen(os.dup(fd), "rb") as stream:
         stream.seek(offset)
         for raw in stream:
             if not raw.endswith(b"\n"):
-                return False
+                break
+            offset += len(raw)
             if b"AGY-BRIDGE-RUN:" not in raw and not (
                 turn_id and (b"task_complete" in raw or b"turn_complete" in raw or b"turn_aborted" in raw)
             ):
@@ -2439,13 +2804,17 @@ def _fd_has_recovery_evidence(fd: int, offset: int, token: Optional[str], turn_i
             except (ValueError, UnicodeError):
                 continue
             if turn_id and _is_explicit_terminal(obj, turn_id):
-                return True
-            if token and isinstance(obj, dict) and obj.get("type") == "response_item":
+                return _CopiedCursorProof(offset, hashlib.sha256(raw[:-1]).digest())
+            if marker is None and token and isinstance(obj, dict):
                 payload = obj.get("payload")
-                if isinstance(payload, dict) and payload.get("type") == "message" and payload.get("role") == "user":
-                    if extract_bridge_header_token(extract_message_text(payload), token) == token:
-                        return True
-    return False
+                message = _rollout_user_message(obj.get("type"), payload) if isinstance(payload, dict) else None
+                if message is not None:
+                    text, message_turn = message
+                    if (turn_id is None or message_turn == turn_id) and extract_bridge_header_token(text, token) == token:
+                        marker = _CopiedCursorProof(offset, hashlib.sha256(raw[:-1]).digest())
+                        if turn_id is None:
+                            break
+    return marker
 
 
 def _fingerprint_content(fingerprint: dict[str, Any]) -> dict[str, Any]:
@@ -2571,12 +2940,10 @@ def process_rollout_object(obj: Any, st: TurnWatchState) -> bool:
                 st.match_single_queued_turn()
         return False
 
-    if top_type == "response_item" and ptype == "message" and payload.get("role") == "user":
-        text = extract_message_text(payload)
+    message = _rollout_user_message(top_type, payload)
+    if message is not None:
+        text, tid_str = message
         header_token = extract_bridge_header_token(text, st.run_token)
-        meta = payload.get("internal_chat_message_metadata_passthrough")
-        tid = meta.get("turn_id") if isinstance(meta, dict) else None
-        tid_str = tid if (isinstance(tid, str) and tid) else None
 
         if st.run_token and header_token is None:
             if tid_str:
@@ -2586,11 +2953,14 @@ def process_rollout_object(obj: Any, st: TurnWatchState) -> bool:
             if st.pending_correlation:
                 st.match_single_queued_turn()
         if st.run_token and header_token is not None:
+            if tid_str is None and header_token == st.run_token and st.target_turn_id is not None:
+                return False  # The same input may also be projected without its turn ID.
             if tid_str:
                 st.unassigned_headers.discard(header_token)
             else:
                 st.unassigned_headers.add(header_token)
-            if header_token != st.run_token:
+            known_turn = st.target_turn_id or st.remembered_turn_id
+            if header_token != st.run_token or (tid_str is not None and known_turn not in (None, tid_str)):
                 if tid_str:
                     st.foreign_turn_ids.add(tid_str)
                     if st.target_turn_id == tid_str:
@@ -2723,28 +3093,47 @@ def process_rollout_object(obj: Any, st: TurnWatchState) -> bool:
     return False
 
 
-def replay_segment_into_state(segment_path: Path, st: TurnWatchState, start_offset: int = 0) -> bool:
+def replay_segment_into_state(
+    segment_path: Path, st: TurnWatchState, *, home: Path, thread: str, start_fingerprint: dict[str, Any],
+    already_open: Optional[int] = None, strict_records: bool = False,
+) -> bool:
     """Replay a rollout segment sequentially into an existing TurnWatchState. Returns True on terminal match."""
     splitter = ChunkLineSplitter()
+    strict = strict_records
     try:
-        with open(segment_path, "rb") as f:
-            if start_offset > 0:
-                f.seek(start_offset)
-            while True:
-                chunk = f.read(131072)
+        if already_open is None:
+            source = _open_plaintext_rollout(segment_path, home, thread)
+        else:
+            # The fd was admitted before queueing. A rename can leave its accepted marker
+            # readable even while the live pathname now contains a compressed successor.
+            _reject_compressed_bytes(segment_path, already_open)
+            source = contextlib.nullcontext((already_open, os.fstat(already_open).st_size, _PlaintextStorage()))
+        with source as (fd, size, storage):
+            strict = strict_records or storage.compressed_twin or (
+                already_open is not None and _compressed_twin(segment_path) is not None
+            )
+            matches = verify_fd_fingerprint(fd, start_fingerprint)
+            if not matches and already_open is not None:
+                return False
+            if not matches and storage.compressed_twin:
+                raise _RolloutFormatError("mixed_history")
+            offset = start_fingerprint["offset"] if matches else 0
+            parsed_offset = offset
+            while offset < size:
+                chunk = os.pread(fd, min(size - offset, 131072), offset)
                 if not chunk:
                     break
-                for raw_line in splitter.feed(chunk):
-                    raw_line = raw_line.strip()
-                    if not raw_line:
-                        continue
-                    try:
-                        obj = json.loads(raw_line.decode("utf-8", errors="replace"))
-                    except json.JSONDecodeError:
-                        continue
-                    if process_rollout_object(obj, st):
+                offset += len(chunk)
+                for raw_line, consumed in splitter.feed_with_lengths(chunk):
+                    parsed_offset += consumed
+                    obj = _followed_rollout_object(raw_line, strict=strict)
+                    if obj is not _UNREADABLE_ROLLOUT_RECORD and process_rollout_object(obj, st):
                         return True
-    except OSError:
+            if strict and parsed_offset != size:
+                raise _RolloutFormatError("mixed_history")
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise _RolloutFormatError("mixed_history") from exc
         return False
     return False
 
@@ -2793,6 +3182,486 @@ class KqueueWatcher:
         self._kqueue.close()
 
 
+_OBSERVATION_CHUNK = 128 * 1024
+_OBSERVATION_WINDOW = 64 * 1024 * 1024
+_OBSERVATION_LINE = 1024 * 1024
+_OBSERVATION_SECONDS = 0.750
+_OBSERVATION_RECEIPT_LIMIT = 32 * 1024
+_MAX_OBSERVED_OPENINGS = 16
+_MAX_TOKEN_RESPONSES = 4096
+_MAX_TOKEN_MODELS = 32
+_MAX_TOKEN_COUNT = 2**53 - 1
+_TOKEN_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens")
+_TOKEN_SUBCOUNTS = ("cached_input_tokens", "reasoning_output_tokens")
+_TOKEN_MODEL = re.compile(r"[A-Za-z0-9._-]{1,128}")
+_HEX_SHA256 = re.compile(r"[a-f0-9]{64}")
+_THREAD_KEYS = ("thread_id", "threadId")
+_TURN_KEYS = ("turn_id", "turnId")
+_TOKEN_EPOCH_EVENTS = {"context_compacted", "thread_rolled_back"}
+
+
+def _consensus_text(record: dict[str, Any], keys: tuple[str, str]) -> Optional[str]:
+    values = [record[key] for key in keys if key in record]
+    if values and all(isinstance(value, str) and value.strip() and value == values[0] for value in values):
+        return values[0]
+    return None
+
+
+def _observation_ids_agree(record: dict[str, Any], thread: str, turn: Optional[str]) -> bool:
+    for keys, expected in ((_THREAD_KEYS, thread), (_TURN_KEYS, turn)):
+        if any(record.get(key) is not None for key in keys):
+            actual = _consensus_text(record, keys)
+            if actual is None or (expected is not None and actual != expected):
+                return False
+    return True
+
+
+def _bounded_utf8(value: Any, byte_limit: int) -> bool:
+    if not isinstance(value, str) or not value.strip() or len(value) > byte_limit:
+        return False
+    try:
+        return len(value.encode("utf-8")) <= byte_limit
+    except UnicodeError:
+        return False
+
+
+def _token_integer(value: Any) -> bool:
+    return type(value) is int and 0 <= value <= _MAX_TOKEN_COUNT
+
+
+def _token_counts(raw: Any, *, stored: bool = False) -> Optional[dict[str, Optional[int]]]:
+    if not isinstance(raw, dict) or (stored and raw.keys() != set(_TOKEN_FIELDS)):
+        return None
+    counts: dict[str, Optional[int]] = {}
+    for key in ("input_tokens", "output_tokens", *_TOKEN_SUBCOUNTS):
+        keys = (key, "cache_read_input_tokens") if key == "cached_input_tokens" else (key,)
+        values = [raw[name] for name in keys if name in raw]
+        if key in _TOKEN_SUBCOUNTS and (not values or stored and values == [None]):
+            counts[key] = None
+            continue
+        if not values or not all(_token_integer(value) and value == values[0] for value in values):
+            return None
+        counts[key] = values[0]
+    total = counts["input_tokens"] + counts["output_tokens"]
+    supplied = raw.get("total_tokens", total)
+    if not _token_integer(total) or not _token_integer(supplied) or supplied != total:
+        return None
+    if ((counts["cached_input_tokens"] or 0) > counts["input_tokens"]
+            or (counts["reasoning_output_tokens"] or 0) > counts["output_tokens"]):
+        return None
+    return {key: total if key == "total_tokens" else counts[key] for key in _TOKEN_FIELDS}
+
+
+def _sum_token_counts(left: dict[str, Any], right: dict[str, Any]) -> Optional[dict[str, Optional[int]]]:
+    return _token_counts({
+        key: None if left[key] is None or right[key] is None else left[key] + right[key] for key in _TOKEN_FIELDS
+    }, stored=True)
+
+
+def _observed_token_usage(source: str, buckets: dict[Optional[str], dict[str, Any]]) -> Optional[dict[str, Any]]:
+    if not buckets:
+        return None
+    totals: Optional[dict[str, Any]] = dict.fromkeys(_TOKEN_FIELDS, 0)
+    by_model = []
+    for model in sorted(buckets, key=lambda model: (model is None, model or "")):
+        counts = buckets[model]
+        totals = _sum_token_counts(totals, counts)
+        if totals is None:
+            return None
+        by_model.append({"model": model, "totals": counts})
+    return {"coverage": "observed", "source": source, "totals": totals, "by_model": by_model}
+
+
+def _legacy_snapshot(payload: dict[str, Any]) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+    info = payload.get("info")
+    if not isinstance(info, dict):
+        return None, None
+    total = _token_counts(info.get("total_token_usage"))
+    capacity = info.get("model_context_window")
+    if total is None or (capacity is not None and (
+        not _token_integer(capacity) or total["total_tokens"] >= capacity
+    )):
+        return None, None
+    return total, _token_counts(info.get("last_token_usage"))
+
+
+def _legacy_delta(before: dict[str, Any], after: dict[str, Any], last: dict[str, Any]) -> Optional[dict[str, Any]]:
+    delta = {}
+    for key in _TOKEN_FIELDS:
+        old, new = before[key], after[key]
+        change = None if old is None or new is None else new - old
+        if change is not None and (change < 0 or last[key] is not None and change != last[key]):
+            return None
+        delta[key] = change if last[key] is not None else None
+    candidate = _token_counts(delta, stored=True)
+    # Check known subset differences even if the corresponding last count was omitted.
+    if candidate is None or any(
+        before[key] is not None and after[key] is not None and after[key] - before[key] > delta[parent]
+        for key, parent in zip(_TOKEN_SUBCOUNTS, ("input_tokens", "output_tokens"))
+    ):
+        return None
+    return candidate
+
+
+def _anchor_token_baseline(anchor: bytes, offset: int, thread_id: str) -> Optional[dict[str, Any]]:
+    # Reuse bytes verified by the cursor fingerprint. The first record of a
+    # nonzero anchor may have started before the verified bytes.
+    baseline = None
+    lines = anchor.split(b"\n")
+    for raw in lines[1 if offset else 0:-1]:
+        try:
+            record = _strict_json(raw.decode("utf-8"))
+        except (ValueError, RecursionError):
+            baseline = None
+            continue
+        if not isinstance(record, dict):
+            continue
+        kind, payload = record.get("type"), record.get("payload")
+        event = _rollout_event_type(payload.get("type")) if kind == "event_msg" and isinstance(payload, dict) else None
+        if kind in ("compacted", "token_usage_record") or event in _TOKEN_EPOCH_EVENTS:
+            baseline = None
+        elif event == "token_count":
+            if _observation_ids_agree(payload, thread_id, None):
+                baseline, _ = _legacy_snapshot(payload)
+            else:
+                baseline = None
+    return baseline
+
+
+class _WindowAccounting:
+    def __init__(self, thread_id: str, turn_id: str, *, exclusive: bool, baseline: Optional[dict[str, Any]]):
+        self.thread_id = thread_id
+        self.turn_id = turn_id
+        self.exclusive = exclusive
+        self.native_seen = False
+        self.native_valid = True
+        self.responses: dict[str, tuple[Optional[str], dict[str, Any]]] = {}
+        self.buckets: dict[Optional[str], dict[str, Any]] = {}
+        self.legacy_valid = True
+        self.previous = baseline
+        self.legacy_totals: Optional[dict[str, Any]] = None
+        self.abort_error: Optional[dict[str, Any]] = None
+
+    def _native_usage(self, payload: dict[str, Any], thread: Optional[str], turn: Optional[str]) -> None:
+        if thread not in (None, self.thread_id) or turn not in (None, self.turn_id):
+            return
+        self.native_seen = True
+        if not self.native_valid:
+            return
+        response = payload.get("response_id")
+        counts = _token_counts(payload.get("usage"))
+        if (thread != self.thread_id or turn != self.turn_id or not _nonempty_text(payload.get("session_id"))
+                or not _bounded_utf8(response, 256) or counts is None):
+            self.native_valid = False
+            return
+        value = payload.get("model")
+        model = value if isinstance(value, str) and _TOKEN_MODEL.fullmatch(value) else None
+        record = (model, counts)
+        if response in self.responses:
+            self.native_valid = self.responses[response] == record
+            return
+        if len(self.responses) >= _MAX_TOKEN_RESPONSES or (
+            model is not None and model not in self.buckets and len(self.buckets) - (None in self.buckets) >= _MAX_TOKEN_MODELS
+        ):
+            self.native_valid = False
+            return
+        self.responses[response] = record
+        prior = self.buckets.get(model)
+        summed = counts if prior is None else _sum_token_counts(prior, counts)
+        if summed is None:
+            self.native_valid = False
+        else:
+            self.buckets[model] = summed
+
+    def _legacy_usage(self, payload: dict[str, Any], *, before_opening: bool) -> None:
+        total, last = _legacy_snapshot(payload)
+        if before_opening:
+            self.previous = total
+            return
+        if not self.legacy_valid or total is None or self.previous is None:
+            self.legacy_valid = False
+            return
+        if total == self.previous:
+            return
+        delta = _legacy_delta(self.previous, total, last) if last is not None else None
+        if delta is not None and self.legacy_totals is not None:
+            delta = _sum_token_counts(self.legacy_totals, delta)
+        self.legacy_valid = delta is not None
+        self.legacy_totals, self.previous = delta, total
+
+    def accept(self, obj: Any, *, before_opening: bool, opening: bool) -> None:
+        if not isinstance(obj, dict):
+            return
+        kind, payload = obj.get("type"), obj.get("payload")
+        if not isinstance(payload, dict):
+            if kind == "token_usage_record" and not before_opening:
+                self.native_seen, self.native_valid = True, False
+            return
+        thread, turn = _consensus_text(payload, _THREAD_KEYS), _consensus_text(payload, _TURN_KEYS)
+        event = _rollout_event_type(payload.get("type")) if kind == "event_msg" else None
+        own_scope = _observation_ids_agree(payload, self.thread_id, self.turn_id)
+        if kind == "response_item":
+            metadata = payload.get("internal_chat_message_metadata_passthrough")
+            if isinstance(metadata, dict):
+                own_scope = own_scope and _observation_ids_agree(metadata, self.thread_id, self.turn_id)
+        if not own_scope and kind in ("event_msg", "token_usage_record", "turn_context", "response_item"):
+            self.exclusive = False
+        if kind == "compacted" or event in _TOKEN_EPOCH_EVENTS:
+            if before_opening:
+                self.previous = None
+            else:
+                self.legacy_valid = False
+        elif kind == "token_usage_record":
+            if before_opening:
+                self.previous = None
+                if thread == self.thread_id and turn == self.turn_id:
+                    self.native_seen, self.native_valid = True, False
+            else:
+                self._native_usage(payload, thread, turn)
+        elif event == "token_count" and own_scope:
+            self._legacy_usage(payload, before_opening=before_opening)
+        if not opening and (event == "task_started" or event in _ROLLOUT_TERMINAL_EVENTS):
+            self.exclusive = False
+        if before_opening or opening or not self.exclusive:
+            return
+        # A later unscoped record may be output or sampling for the same turn.
+        # Only the last explicitly non-retrying error can survive to the abort.
+        self.abort_error = None
+        if event == "error" and thread == self.thread_id and turn == self.turn_id:
+            retry = [payload[key] for key in ("will_retry", "willRetry") if key in payload]
+            if retry and all(value is False for value in retry):
+                flat = {key: value for key, value in payload.items()
+                        if key not in {"type", *_THREAD_KEYS, *_TURN_KEYS, "will_retry", "willRetry"}}
+                fields = _decode_turn_error(payload.get("error", flat))
+                if fields["error_code"] is not None or fields["error_message"] is not None:
+                    self.abort_error = _bounded_side_error(fields)
+
+    def usage(self) -> Optional[dict[str, Any]]:
+        if self.native_seen:
+            return _observed_token_usage("token_usage_record", self.buckets) if self.native_valid else None
+        if self.exclusive and self.legacy_valid and self.legacy_totals is not None:
+            return _observed_token_usage("token_count", {None: self.legacy_totals})
+        return None
+
+
+def _canonical_observation_json(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+
+
+def _bounded_side_error(fields: dict[str, Any]) -> dict[str, Any]:
+    bounded = dict(fields)
+    for key, limit in (("error_code", 128), ("error_message", 2048)):
+        value = fields[key]
+        if value:
+            encoded = value.encode("utf-8", errors="replace")[:limit]
+            text = encoded.decode("utf-8", errors="ignore")
+            bounded[key] = text if text.strip() else None
+    return bounded
+
+
+class _TerminalWindow:
+    """Bind supplemental data to the complete raw lines already observed on one FD."""
+
+    def __init__(self, fingerprint: dict[str, Any], *, exclusive: bool):
+        self.fingerprint = fingerprint
+        self.floor = fingerprint["offset"]
+        self.exclusive = exclusive
+        self.baseline: Optional[dict[str, Any]] = None
+        self.sha256 = hashlib.sha256()
+        self.openings: dict[str, Optional[int]] = {}
+
+    def add(self, raw_line: bytes, start: int, end: int) -> bool:
+        if end - self.floor > _OBSERVATION_WINDOW or end - start > _OBSERVATION_LINE:
+            return False
+        self.sha256.update(raw_line)
+        self.sha256.update(b"\n")
+        return True
+
+    def track_opening(self, obj: Any, start: int, thread_id: str) -> bool:
+        if not isinstance(obj, dict) or obj.get("type") != "event_msg":
+            return True
+        payload = obj.get("payload")
+        if not isinstance(payload, dict) or _rollout_event_type(payload.get("type")) != "task_started":
+            return True
+        thread = _consensus_text(payload, _THREAD_KEYS)
+        turn = _consensus_text(payload, _TURN_KEYS)
+        if (turn != payload.get("turn_id") or not _bounded_utf8(turn, 256)
+                or (any(key in payload for key in _THREAD_KEYS) and thread != thread_id)):
+            return True
+        if turn in self.openings:
+            self.openings[turn] = None  # Repeated openings cannot prove a unique start.
+        else:
+            self.openings[turn] = start
+        return len(self.openings) <= _MAX_OBSERVED_OPENINGS
+
+    def finish(
+        self, fd: int, end: int, thread_id: str, turn_id: str, state: TurnWatchState,
+        dispatch_seq: Optional[int], deadline: float,
+    ) -> Optional[tuple[dict[str, Any], dict[str, Any]]]:
+        opening = self.openings.get(turn_id)
+        if opening is None or not 0 <= self.floor <= opening < end <= self.floor + _OBSERVATION_WINDOW:
+            return None
+        cutoff = min(deadline, time.monotonic() + _OBSERVATION_SECONDS)
+        if time.monotonic() >= cutoff:
+            return None
+        try:
+            before = os.fstat(fd)
+            if (end > before.st_size or (before.st_dev, before.st_ino) != (self.fingerprint["dev"], self.fingerprint["ino"])
+                    or not verify_fd_fingerprint(fd, self.fingerprint)):
+                return None
+            accounting = _WindowAccounting(thread_id, turn_id, exclusive=self.exclusive, baseline=self.baseline)
+            splitter = ChunkLineSplitter(_OBSERVATION_LINE)
+            digest = hashlib.sha256()
+            position = line_end = self.floor
+            while position < end:
+                if time.monotonic() >= cutoff:
+                    return None
+                size = min(_OBSERVATION_CHUNK, end - position)
+                raw = os.pread(fd, size, position)
+                if len(raw) != size:
+                    return None
+                position += size
+                digest.update(raw)
+                for line, length in splitter.feed_with_lengths(raw):
+                    start, line_end = line_end, line_end + length
+                    obj = _strict_json(line.decode("utf-8"))
+                    if line_end < end:
+                        accounting.accept(obj, before_opening=start < opening, opening=start == opening)
+            if line_end != end or digest.digest() != self.sha256.digest():
+                return None
+            cursor = compute_fd_fingerprint(fd, end, require_complete=True)
+            if _file_identity(os.fstat(fd)) != _file_identity(before) or time.monotonic() >= cutoff:
+                return None
+            side = accounting.abort_error if (accounting.exclusive and state.terminal_status == "turn_aborted"
+                                               and state.terminal_event["payload"].get("error") is None) else None
+            observation = {
+                "v": 1, "thread_id": thread_id, "turn_id": turn_id, "run_token": state.run_token,
+                "dispatch_seq": dispatch_seq, "dev": before.st_dev, "ino": before.st_ino,
+                "floor": self.floor, "opening": opening, "end": end, "range_sha256": digest.hexdigest(),
+                "terminal_sha256": hashlib.sha256(_canonical_observation_json(state.terminal_event)).hexdigest(),
+                "abort_error": side, "token_usage": accounting.usage(),
+            }
+            if len(_canonical_observation_json(observation)) <= _OBSERVATION_RECEIPT_LIMIT and time.monotonic() < cutoff:
+                return observation, cursor
+        except (OSError, ValueError, RecursionError):
+            return None
+        return None
+
+
+def _valid_observation_cursor(fp: Any, offset: int, dev: Any, ino: Any) -> bool:
+    if not isinstance(fp, dict) or not all(type(value) is int for value in (offset, dev, ino)):
+        return False
+    if offset < 0 or dev < 0 or ino <= 0:
+        return False
+    size = min(ANCHOR_WINDOW_BYTES, offset)
+    expected = {"dev": dev, "ino": ino, "offset": offset, "head_len": size,
+                "anchor_start": offset - size, "anchor_len": size}
+    if any(type(fp.get(key)) is not int or fp[key] != value for key, value in expected.items()):
+        return False
+    hashes = (fp.get("head_sha256"), fp.get("anchor_sha256"))
+    return all(isinstance(value, str) and (_HEX_SHA256.fullmatch(value) if size else value == "") for value in hashes)
+
+
+def _checkpoint_terminal_status(checkpoint: dict[str, Any], expected_turn: Optional[str]) -> Optional[str]:
+    target = checkpoint.get("target_turn_id") or expected_turn
+    if not isinstance(target, str) or not target or expected_turn not in (None, target):
+        return None
+    event = checkpoint.get("terminal_event")
+    payload = event.get("payload") if isinstance(event, dict) and event.get("type") == "event_msg" else None
+    if not isinstance(payload, dict):
+        return None
+    wire = _rollout_event_type(payload.get("type"))
+    if wire not in _ROLLOUT_TERMINAL_EVENTS:
+        return None
+    if payload.get("turn_id") != target and not (
+        wire == "turn_aborted" and payload.get("turn_id") is None
+        and isinstance(checkpoint.get("turn_start_times"), dict) and checkpoint.get("requires_explicit_abort") is not True
+    ):
+        return None
+    status = _task_completion_status(payload) if wire == "task_complete" else wire
+    return status if checkpoint.get("terminal_status") in (wire, status) else None
+
+
+def _valid_stored_token_usage(usage: Any) -> bool:
+    if usage is None:
+        return True
+    if (not isinstance(usage, dict) or usage.keys() != {"coverage", "source", "totals", "by_model"}
+            or usage["coverage"] != "observed" or usage["source"] not in ("token_usage_record", "token_count")
+            or _token_counts(usage["totals"], stored=True) is None):
+        return False
+    rows = usage["by_model"]
+    if not isinstance(rows, list) or not 1 <= len(rows) <= _MAX_TOKEN_MODELS + 1:
+        return False
+    buckets = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.keys() != {"model", "totals"}:
+            return False
+        model, counts = row["model"], _token_counts(row["totals"], stored=True)
+        if (model is not None and (not isinstance(model, str) or not _TOKEN_MODEL.fullmatch(model))
+                or counts is None or model in buckets):
+            return False
+        buckets[model] = counts
+    if len(buckets) - (None in buckets) > _MAX_TOKEN_MODELS or (usage["source"] == "token_count" and set(buckets) != {None}):
+        return False
+    return usage == _observed_token_usage(usage["source"], buckets)
+
+
+def _valid_stored_side_error(fields: Any) -> bool:
+    if fields is None:
+        return True
+    if not isinstance(fields, dict) or fields.keys() != {*_ERROR_SUMMARY_KEYS, *_ERROR_TEXT_KEYS}:
+        return False
+    if not all(fields[key] is None or _bounded_utf8(fields[key], limit) for key, limit in (
+        ("error_code", 128), ("error_message", 2048), ("error_additional_details", 1024),
+    )):
+        return False
+    kind, status, details = (fields[key] for key in ("error_limit_kind", "error_http_status", "error_additional_details"))
+    return ((kind is None or isinstance(kind, str) and kind in _ERROR_KINDS)
+            and (status is None or _valid_http_status(status))
+            and (details is None or details == _redact_error_text(details, 1024))
+            and (fields["error_code"] is not None or fields["error_message"] is not None))
+
+
+def _validated_terminal_observation(
+    dispatch: dict[str, Any], checkpoint: dict[str, Any], thread_id: str,
+) -> Optional[dict[str, Any]]:
+    obs = checkpoint.get("terminal_observation_v1")
+    required = {"v", "thread_id", "turn_id", "run_token", "dispatch_seq", "dev", "ino", "floor", "opening", "end",
+                "range_sha256", "terminal_sha256", "abort_error", "token_usage"}
+    if not isinstance(obs, dict) or obs.keys() != required or type(obs["v"]) is not int or obs["v"] != 1:
+        return None
+    target = checkpoint.get("target_turn_id") or dispatch.get("target_turn_id")
+    token, seq = dispatch.get("run_token"), dispatch.get("dispatch_seq")
+    status = _checkpoint_terminal_status(checkpoint, dispatch.get("target_turn_id"))
+    if (status is None or dispatch.get("thread_id") != thread_id or obs["thread_id"] != thread_id
+            or obs["turn_id"] != target or not isinstance(token, str) or not token or obs["run_token"] != token
+            or type(seq) is not int or seq <= 0 or type(obs["dispatch_seq"]) is not int or obs["dispatch_seq"] != seq):
+        return None
+    floor, opening, end = (obs[key] for key in ("floor", "opening", "end"))
+    if (not all(type(value) is int for value in (floor, opening, end, checkpoint.get("offset")))
+            or not 0 <= floor <= opening < end <= floor + _OBSERVATION_WINDOW
+            or end != checkpoint["offset"] or floor != dispatch.get("start_offset")
+            or not _valid_observation_cursor(checkpoint.get("fingerprint"), end, obs["dev"], obs["ino"])
+            or not _valid_observation_cursor(dispatch.get("start_fingerprint"), floor, obs["dev"], obs["ino"])):
+        return None
+    if not all(isinstance(obs[key], str) and _HEX_SHA256.fullmatch(obs[key]) for key in ("range_sha256", "terminal_sha256")):
+        return None
+    event = checkpoint["terminal_event"]
+    payload = event["payload"]
+    if (any(key in payload for key in _THREAD_KEYS) and _consensus_text(payload, _THREAD_KEYS) != thread_id
+            or obs["abort_error"] is not None and (status != "turn_aborted" or payload.get("error") is not None)):
+        return None
+    if not _valid_stored_token_usage(obs["token_usage"]) or not _valid_stored_side_error(obs["abort_error"]):
+        return None
+    try:
+        if (len(_canonical_observation_json(obs)) <= _OBSERVATION_RECEIPT_LIMIT
+                and hashlib.sha256(_canonical_observation_json(event)).hexdigest() == obs["terminal_sha256"]):
+            return obs
+    except (ValueError, RecursionError):
+        pass
+    return None
+
+
 class RolloutFollower:
     """
     Zero-polling macOS kqueue follower with:
@@ -2810,9 +3679,12 @@ class RolloutFollower:
         codex_home: Path,
         thread_id: str,
         expected_fingerprint: Optional[dict[str, Any]] = None,
+        *,
+        require_header: bool = False,
     ):
         self.rollout_path = rollout_path
-        self.live_path = rollout_path
+        self.live_path = _plaintext_rollout_path(rollout_path)
+        self.require_header = require_header or rollout_path != self.live_path
         self.offset = start_offset
         self.parsed_offset = start_offset
         self.codex_home = codex_home
@@ -2820,6 +3692,7 @@ class RolloutFollower:
         self.expected_fingerprint = expected_fingerprint
         self.splitter = ChunkLineSplitter()
         self.fd: Optional[int] = None
+        self.strict_records = False
         self.dev: Optional[int] = None
         self.ino: Optional[int] = None
         self.head_len: int = 0
@@ -2833,18 +3706,21 @@ class RolloutFollower:
         self.seen_inodes: set[tuple[int, int]] = set()
         self.recovery_successors: set[tuple[int, int]] = set()
         self.explicit_terminal_only: Optional[str] = None
+        self.copied_cursor_proof: Optional[_CopiedCursorProof] = None
         self.repeated_live_prefix: Optional[dict[str, Any]] = None
         self.directory_mtime_ns: Optional[int] = None
         self.watcher: Optional[FileWatcher] = None
         self.replay_opening: Optional[_OpenRolloutTurn] = None
+        self.observation_window: Optional[_TerminalWindow] = None
+        self.terminal_checkpoint: Optional[dict[str, Any]] = None
 
-    def open(self, *, snapshot_fd: Optional[int] = None) -> None:
+    def open(self, *, snapshot_fd: Optional[int] = None, storage: _PlaintextStorage = _PlaintextStorage()) -> None:
         self.watcher = KqueueWatcher()
         self.directory_mtime_ns = self._live_directory_mtime()
         if snapshot_fd is not None:
             if not verify_fd_fingerprint(snapshot_fd, self.expected_fingerprint):
                 raise RuntimeError("The rollout changed during attachment. Retry watch --attach-active.")
-            self._attach_open_fd(os.dup(snapshot_fd), self.live_path)
+            self._attach_open_fd(os.dup(snapshot_fd), self.live_path, storage)
             self.boundary_verified = True
             return
         if self.expected_fingerprint:
@@ -2857,14 +3733,23 @@ class RolloutFollower:
             self.offset = 0
             self.parsed_offset = 0
         try:
-            fd = os.open(str(self.live_path), os.O_RDONLY)
+            fd, storage = self._open_segment_fd(self.live_path)
         except FileNotFoundError:
             self.offset = 0
             self.parsed_offset = 0
             self.splitter.clear()
             self.pending_reopen = True
             return
-        self._attach_open_fd(fd, self.live_path)
+        if self.expected_fingerprint and storage.compressed_twin:
+            os.close(fd)
+            raise _RolloutFormatError("mixed_history")
+        self._attach_open_fd(fd, self.live_path, storage)
+
+    def _open_segment_fd(self, path: Path) -> tuple[int, _PlaintextStorage]:
+        with _open_plaintext_rollout(
+            path, self.codex_home, self.thread_id, require_header=self.require_header and path == self.live_path,
+        ) as (fd, _, storage):
+            return os.dup(fd), storage
 
     def _initial_candidates(self) -> list[Path]:
         paths = find_all_rollout_segments_chronological(self.codex_home, self.thread_id, self.live_path)
@@ -2877,17 +3762,21 @@ class RolloutFollower:
         ]
 
     def _open_matching_start(
-        self, paths: list[Path], offset: int, fingerprint: dict[str, Any], token: Optional[str] = None,
+        self, paths: list[Path], offset: int, fingerprint: dict[str, Any],
+        evidence: Optional[tuple[Optional[str], Optional[str]]] = None,
     ) -> bool:
         # A live replacement can repeat the first session_meta line while earlier work lives in archives.
         # Content alone therefore identifies an initial dispatch boundary only in an archived segment.
-        if self._open_matching_cursor(paths, offset, fingerprint, allow_copy=False):
-            if self.rollout_path == self.live_path and token:
-                self._recover_copied_fd((token, None))
+        if self._open_matching_cursor(paths, offset, fingerprint, allow_copy=False, evidence=evidence):
+            if self.rollout_path == self.live_path and evidence is not None:
+                self._recover_copied_fd(evidence)
             return True
         archived = self._archive_candidates(paths)
-        if token and self._open_matching_cursor(archived, offset, fingerprint, evidence=(token, None)):
-            return True
+        if evidence is not None:
+            if self._open_matching_cursor(archived, offset, fingerprint, evidence=evidence):
+                return True
+            if evidence[1] is not None:
+                return False
         return self._open_matching_cursor(archived, offset, fingerprint)
 
     def _open_matching_cursor(
@@ -2902,26 +3791,39 @@ class RolloutFollower:
         if allow_copy and offset > 0 and content_fingerprint.get("head_sha256") and content_fingerprint.get("anchor_sha256"):
             fingerprints.append(content_fingerprint)
         for expected in fingerprints:
+            original = expected.get("dev") is not None and expected.get("ino") is not None
             for path in paths:
                 try:
-                    fd = os.open(str(path), os.O_RDONLY)
-                except OSError:
+                    fd, storage = self._open_segment_fd(path)
+                except (OSError, ValueError, _RolloutFormatError):
                     continue
-                if verify_fd_fingerprint(fd, expected) and (
-                    evidence is None or _fd_has_recovery_evidence(fd, offset, *evidence)
-                ):
+                try:
+                    if not verify_fd_fingerprint(fd, expected):
+                        continue
+                    proof = None
+                    if not original and evidence is not None:
+                        proof = _fd_recovery_evidence(fd, offset, *evidence)
+                        if proof is None:
+                            continue
+                    if storage.compressed_twin:
+                        _check_rollout_turns(fd, offset, storage)
                     self.offset = self.parsed_offset = offset
-                    self._attach_open_fd(fd, path)
+                    attached_fd, fd = fd, None
+                    self._attach_open_fd(attached_fd, path, storage)
                     self.offset = self.parsed_offset = offset
                     self.head_len = expected.get("head_len", min(ANCHOR_WINDOW_BYTES, offset))
                     self.head_sha256 = expected.get("head_sha256", "")
                     self.anchor_start = expected.get("anchor_start", 0)
                     self.anchor_len = expected.get("anchor_len", 0)
                     self.anchor_sha256 = expected.get("anchor_sha256", "")
+                    if evidence is not None and evidence[1] is not None:
+                        self.copied_cursor_proof = proof
                     if path != self.live_path:
                         self.repeated_live_prefix = content_fingerprint
                     return True
-                os.close(fd)
+                finally:
+                    if fd is not None:
+                        os.close(fd)
         return False
 
     def open_for_resume(self, inflight: dict[str, Any]) -> TurnWatchState:
@@ -2940,26 +3842,27 @@ class RolloutFollower:
             if isinstance(turn_id, str) and _parse_timing_timestamp(timestamp) is not None
         } if current_checkpoint else {}
         event = checkpoint.get("terminal_event")
-        payload = event.get("payload") if isinstance(event, dict) and event.get("type") == "event_msg" else None
-        wire_terminal = _rollout_event_type(payload.get("type")) if isinstance(payload, dict) else None
-        terminal = _task_completion_status(payload) if wire_terminal == "task_complete" else wire_terminal
-        if (
-            target and wire_terminal in _ROLLOUT_TERMINAL_EVENTS and isinstance(payload, dict)
-            # Older checkpoints stored the completion event type even when it carried an error.
-            and checkpoint.get("terminal_status") in (wire_terminal, terminal)
-            and (payload.get("turn_id") == target or (
-                current_checkpoint and not requires_explicit_abort
-                and terminal == "turn_aborted" and payload.get("turn_id") is None
-            ))
-        ):
+        terminal = _checkpoint_terminal_status(checkpoint, inflight.get("target_turn_id"))
+        if terminal:
             self.rollout_path = Path(checkpoint.get("rollout_path") or self.live_path)
             return TurnWatchState(
                 run_token=inflight.get("run_token"), target_turn_id=target, saw_target_marker=True,
                 terminal_status=terminal, terminal_event=event, turn_start_times=turn_start_times,
+                terminal_observation=_validated_terminal_observation(inflight, checkpoint, self.thread_id),
                 compactions=checkpoint.get("compactions", 0),
                 non_object_lines_skipped=checkpoint.get("non_object_lines_skipped", 0),
             )
 
+        candidate = self._live_candidate()
+        storage = _PlaintextStorage()
+        if candidate is not None:
+            try:
+                with _open_plaintext_rollout(
+                    candidate, self.codex_home, self.thread_id, require_header=self.require_header,
+                ) as (_, _, storage):
+                    pass
+            except FileNotFoundError:
+                pass  # Continue consulting already-recorded rotations during a rename gap.
         paths = self._initial_candidates()
         cp_fp = checkpoint.get("fingerprint")
         cp_offset = checkpoint.get("offset")
@@ -2971,7 +3874,7 @@ class RolloutFollower:
         if (
             current_checkpoint and target and (active is None or target in active)
             and isinstance(cp_fp, dict) and isinstance(cp_offset, int)
-            and self._open_matching_cursor(cp_paths, cp_offset, cp_fp)
+            and self._open_matching_cursor(cp_paths, cp_offset, cp_fp, evidence=(inflight.get("run_token"), target))
         ):
             if self.rollout_path == self.live_path:
                 self._recover_copied_fd((inflight.get("run_token"), target))
@@ -2998,14 +3901,16 @@ class RolloutFollower:
         start_fp = inflight.get("start_fingerprint")
         start_offset = int(inflight["start_offset"])
         if isinstance(start_fp, dict):
-            self.boundary_verified = self._open_matching_start(paths, start_offset, start_fp, state.run_token)
-        elif self.live_path.is_file():
+            evidence = (state.run_token, target) if state.run_token or target else None
+            self.boundary_verified = self._open_matching_start(paths, start_offset, start_fp, evidence)
+        elif self.live_path.is_file() and not storage.compressed_twin:
             self._open_segment_from_start(self.live_path, start_offset)
             self.boundary_verified = self.offset == start_offset
         # A verified dispatch prefix can survive a rewrite that erased the checkpoint's
         # active turns. Only infer anonymous aborts when the same replay FD proves both cursors.
         checkpoint_verified = not checkpoint or (
             self.fd is not None and isinstance(cp_fp, dict) and isinstance(cp_offset, int)
+            and cp_fp.get("dev") is not None and cp_fp.get("ino") is not None
             and cp_fp.get("offset") == cp_offset and verify_fd_fingerprint(self.fd, cp_fp)
         )
         state.requires_explicit_abort = (
@@ -3013,11 +3918,17 @@ class RolloutFollower:
             or not isinstance(start_fp, dict) or not checkpoint_verified
         )
         if self.boundary_verified:
+            open_history = _OpenRolloutHistory()
             state.active_turns, state.pending_null_aborts = scan_history_state_before_offset(
-                self.rollout_path, start_offset, fd=self.fd,
+                self.rollout_path, start_offset, fd=self.fd, open_history=open_history,
             )
+            state.observation_prefix_idle = open_history.idle
+            if checkpoint_verified and isinstance(start_fp, dict):
+                self.expected_fingerprint = start_fp
             self._allow_newer_unstamped_segments(start_fp, paths)
         else:
+            if storage.compressed_twin:
+                raise _RolloutFormatError("mixed_history")
             self.pending_reopen = True
             self.replay_initial_archives = True
         return state
@@ -3045,11 +3956,11 @@ class RolloutFollower:
 
     def _open_segment_from_start(self, path: Path, offset: int) -> None:
         try:
-            fd = os.open(str(path), os.O_RDONLY)
-        except OSError:
+            fd, storage = self._open_segment_fd(path)
+        except (OSError, ValueError):
             return
         self.offset = self.parsed_offset = offset
-        self._attach_open_fd(fd, path)
+        self._attach_open_fd(fd, path, storage)
 
     def _refresh_digests_from_fd(self) -> None:
         if self.fd is None:
@@ -3109,7 +4020,8 @@ class RolloutFollower:
             return False
         return True
 
-    def _attach_open_fd(self, fd: int, path: Path) -> None:
+    def _attach_open_fd(self, fd: int, path: Path, storage: _PlaintextStorage) -> None:
+        self.observation_window = None
         if self.fd is not None:
             try:
                 os.close(self.fd)
@@ -3117,7 +4029,9 @@ class RolloutFollower:
                 pass
             self.fd = None
         self.fd = fd
+        self.strict_records = storage.compressed_twin
         self.explicit_terminal_only = None
+        self.copied_cursor_proof = None
         st = os.fstat(self.fd)
         self.dev = st.st_dev
         self.ino = st.st_ino
@@ -3151,13 +4065,30 @@ class RolloutFollower:
                 pass
             self.watcher = None
 
+    def _revalidate_attached_twin(self) -> None:
+        if self.fd is None or _compressed_twin(self.rollout_path) is None:
+            return
+        try:
+            current = _rollout_lstat(self.rollout_path)
+        except FileNotFoundError:
+            return  # The open inode can still supply its tail after a rename.
+        if (current.st_dev, current.st_ino) != (self.dev, self.ino):
+            return
+        storage = _verify_plaintext_rollout(self.codex_home, self.thread_id, self.rollout_path, self.fd)
+        if storage.compressed_twin and not self.strict_records:
+            _check_rollout_turns(self.fd, self.parsed_offset, storage)
+            self.strict_records = True
+
     def _iter_current_fd_objects(self) -> Iterator[Any]:
         """Stream all unread lines from the CURRENTLY OPEN `self.fd` without switching inodes."""
         if self.fd is None:
             return
         st = os.fstat(self.fd)
+        if self.copied_cursor_proof is not None and st.st_size < self.copied_cursor_proof.end_offset:
+            raise RuntimeError("The copied rollout lost the record that proved its turn.")
         if st.st_size <= self.offset:
             return
+        self._revalidate_attached_twin()
         remaining = st.st_size - self.offset
         advanced = False
         try:
@@ -3169,6 +4100,7 @@ class RolloutFollower:
                 remaining -= len(data)
                 advanced = True
                 for raw_line, consumed_bytes in self.splitter.feed_with_lengths(data):
+                    line_start = self.parsed_offset
                     if self.replay_opening is not None:
                         opening = self.replay_opening
                         if (
@@ -3178,24 +4110,34 @@ class RolloutFollower:
                             raise RuntimeError("The selected turn opening changed. Retry watch --attach-active.")
                         self.replay_opening = None
                     self.parsed_offset += consumed_bytes
-                    raw_line = raw_line.strip()
-                    if not raw_line:
-                        continue
-                    try:
-                        obj = json.loads(raw_line.decode("utf-8", errors="replace"))
-                    except (ValueError, RecursionError):
+                    proof = self.copied_cursor_proof
+                    if proof is not None and self.parsed_offset >= proof.end_offset:
+                        if self.parsed_offset != proof.end_offset or hashlib.sha256(raw_line).digest() != proof.digest:
+                            raise RuntimeError("The copied rollout record that proved its turn changed.")
+                        self.copied_cursor_proof = None
+                    obj = _followed_rollout_object(raw_line, strict=self.strict_records)
+                    window = self.observation_window
+                    if window is not None and (
+                        not window.add(raw_line, line_start, self.parsed_offset)
+                        or not window.track_opening(obj, line_start, self.thread_id)
+                    ):
+                        self.observation_window = None
+                    if obj is _UNREADABLE_ROLLOUT_RECORD:
                         continue
                     if self.explicit_terminal_only is None or _is_explicit_terminal(obj, self.explicit_terminal_only):
                         yield obj
+            if self.copied_cursor_proof is not None:
+                raise RuntimeError("The copied rollout lost the record that proved its turn.")
         finally:
             if advanced:
                 self._refresh_digests_from_fd()
 
     def _live_candidate(self) -> Optional[Path]:
-        if self.live_path.is_file():
-            return self.live_path
-        found = find_rollout_by_glob(self.codex_home, self.thread_id)
-        return Path(found) if found else None
+        try:
+            return _resolve_rollout_path(self.codex_home, self.thread_id, str(self.live_path),
+                                         require_header=self.require_header)
+        except FileNotFoundError:
+            return None
 
     def _live_directory_mtime(self) -> Optional[int]:
         try:
@@ -3218,7 +4160,7 @@ class RolloutFollower:
         candidates = []
         for path in paths:
             try:
-                candidates.append((path, path.stat()))
+                candidates.append((path, _rollout_lstat(path)))
             except OSError:
                 continue
         return candidates
@@ -3232,8 +4174,9 @@ class RolloutFollower:
             "head_len": self.head_len, "head_sha256": self.head_sha256,
             "anchor_start": self.anchor_start, "anchor_len": self.anchor_len, "anchor_sha256": self.anchor_sha256,
         }
+        # A successor's format cannot disqualify the unread tail of the open FD.
         archived = [
-            path for path, st in self._replacement_segments(self._live_candidate())
+            path for path, st in self._replacement_segments(self.live_path)
             if (st.st_dev, st.st_ino) not in self.seen_inodes
         ]
         if self._open_matching_cursor(archived, self.offset, fp, evidence=evidence):
@@ -3253,19 +4196,36 @@ class RolloutFollower:
             directory_mtime = self._live_directory_mtime()
             directory_changed = directory_mtime != self.directory_mtime_ns
             self.directory_mtime_ns = directory_mtime
+            token = watch_state.run_token if watch_state is not None else None
+            target = (watch_state.target_turn_id or watch_state.remembered_turn_id) if watch_state is not None else None
             if not self._verify_fd_continuity():
-                if not self._recover_copied_fd():
+                self.observation_window = None
+                evidence = (token, target) if target is not None else None
+                if not self._recover_copied_fd(evidence):
+                    if self.strict_records:
+                        raise _RolloutFormatError("mixed_history")
+                    _reject_compressed_bytes(self.rollout_path, self.fd)
+                    if self._live_inode_is_attached() and _verify_plaintext_rollout(
+                        self.codex_home, self.thread_id, self.live_path, self.fd,
+                    ).compressed_twin:
+                        raise _RolloutFormatError("mixed_history")
                     self.offset = self.parsed_offset = 0
                     self.splitter.clear()
+                    self.copied_cursor_proof = None
                     self._refresh_digests_from_fd()
                     if watch_state is not None:
                         watch_state.lose_cursor()
             elif (
-                directory_changed and watch_state and watch_state.run_token
+                directory_changed and token
                 and self.rollout_path == self.live_path and self._live_inode_is_attached()
             ):
                 # A replacement may have restored the same prefix at the same inode.
-                self._recover_copied_fd((watch_state.run_token, watch_state.target_turn_id))
+                self._recover_copied_fd((token, target))
+            if self.head_len == 0:
+                if self.rollout_path == self.live_path and self._live_inode_is_attached():
+                    _verify_plaintext_rollout(self.codex_home, self.thread_id, self.live_path, self.fd)
+                else:
+                    _reject_compressed_bytes(self.rollout_path, self.fd)
         if self.fd is not None:
             yield from self._iter_current_fd_objects()
 
@@ -3273,11 +4233,12 @@ class RolloutFollower:
         current_inode = (self.dev, self.ino)
         if live is not None:
             try:
-                st = live.stat()
+                st = _rollout_lstat(live)
             except OSError:
                 live = None
             else:
                 if (st.st_dev, st.st_ino) == current_inode:
+                    _verify_plaintext_rollout(self.codex_home, self.thread_id, live, self.fd)
                     self.pending_reopen = live != self.live_path
                     return
 
@@ -3310,7 +4271,7 @@ class RolloutFollower:
             if inferred and inferred_target is None:
                 continue
             try:
-                new_fd = os.open(str(path), os.O_RDONLY)
+                new_fd, storage = self._open_segment_fd(path)
             except OSError:
                 return
             try:
@@ -3319,6 +4280,14 @@ class RolloutFollower:
                     return  # A concurrent rotation changed the candidate; rediscover on the next wakeup.
                 yield from self._iter_current_fd_objects()
                 offset = 0
+                if storage.compressed_twin:
+                    if self.fd is not None:
+                        cursor, fingerprint = self.current_checkpoint_cursor()
+                        if not cursor or not verify_fd_fingerprint(new_fd, _fingerprint_content(fingerprint)):
+                            raise _RolloutFormatError("mixed_history")
+                        offset = cursor
+                    elif watch_state is not None and watch_state.run_token is not None:
+                        raise _RolloutFormatError("mixed_history")
                 if path == live and self.repeated_live_prefix:
                     latest_offset, latest_fp = self.current_checkpoint_cursor()
                     if latest_offset >= self.repeated_live_prefix["offset"] and verify_fd_fingerprint(
@@ -3331,7 +4300,7 @@ class RolloutFollower:
                 self.offset = self.parsed_offset = offset
                 self.splitter.clear()
                 attached_fd, new_fd = new_fd, None
-                self._attach_open_fd(attached_fd, path)
+                self._attach_open_fd(attached_fd, path, storage)
                 if inferred and watch_state is not None:
                     self.explicit_terminal_only = inferred_target
                     watch_state.requires_explicit_abort = True
@@ -3341,6 +4310,45 @@ class RolloutFollower:
                     os.close(new_fd)
             self.pending_reopen = path != self.live_path
             yield from self._iter_current_fd_objects()
+
+    def _begin_observation(self, state: TurnWatchState) -> None:
+        self.observation_window = None
+        fp, floor = self.expected_fingerprint, self.parsed_offset
+        if (self.fd is None or not self.boundary_verified or state.requires_explicit_abort
+                or self.offset != floor or not _valid_observation_cursor(fp, floor, self.dev, self.ino)):
+            return
+        exclusive = floor == 0 or state.observation_prefix_idle is True
+        window = _TerminalWindow(fp, exclusive=exclusive)
+        aligned = floor == 0
+
+        def capture_baseline(anchor: bytes, offset: int) -> None:
+            nonlocal aligned
+            aligned = anchor.endswith(b"\n")
+            if aligned and exclusive:
+                window.baseline = _anchor_token_baseline(anchor, offset, self.thread_id)
+
+        if verify_fd_fingerprint(self.fd, fp, on_anchor=capture_baseline) and aligned:
+            self.observation_window = window
+
+    def _finish_observation(
+        self, obj: Any, state: TurnWatchState, dispatch_seq: Optional[int], deadline: float, *, checkpoint: bool,
+    ) -> None:
+        window, self.observation_window = self.observation_window, None
+        if window is None or self.fd is None or state.terminal_event is not obj:
+            return  # An earlier anonymous terminal can settle here without a proven end cursor.
+        if state.run_token is not None and (type(dispatch_seq) is not int or dispatch_seq <= 0):
+            return
+        payload = obj["payload"]
+        explicit = _consensus_text(payload, _TURN_KEYS)
+        turn = explicit or state.target_turn_id or state.standalone_abort_turn_id
+        if (not turn or (explicit is None and any(payload.get(key) is not None for key in _TURN_KEYS))
+                or (any(key in payload for key in _THREAD_KEYS) and _consensus_text(payload, _THREAD_KEYS) != self.thread_id)):
+            return
+        observed = window.finish(self.fd, self.parsed_offset, self.thread_id, turn, state, dispatch_seq, deadline)
+        if observed is not None:
+            state.terminal_observation, fingerprint = observed
+            if checkpoint and state.target_turn_id is not None:
+                self.terminal_checkpoint = state.snapshot_for_checkpoint(self.rollout_path, self.parsed_offset, fingerprint)
 
     def wait_for_terminal(
         self,
@@ -3353,6 +4361,7 @@ class RolloutFollower:
         on_checkpoint: Optional[Callable[[dict[str, Any]], None]] = None,
         queue_probe: Optional[Callable[[], tuple[str, Optional[str]]]] = None,
         on_wait: Optional[Callable[[], None]] = None,
+        dispatch_seq: Optional[int] = None,
     ) -> str:
         """
         Block via macOS kqueue until terminal event, watchdog failure, or timeout.
@@ -3365,6 +4374,7 @@ class RolloutFollower:
             return watch_state.terminal_status
         started_monotonic = time.monotonic()
         deadline = started_monotonic + timeout_sec
+        self._begin_observation(watch_state)
         was_busy = bool(watch_state.active_turns)
         idle_since: Optional[float] = None if was_busy else started_monotonic
         consumed_seen_at: Optional[float] = None
@@ -3388,12 +4398,10 @@ class RolloutFollower:
         def _persist_checkpoint_with_retry() -> None:
             if on_checkpoint is None or watch_state.target_turn_id is None:
                 return
-            cp_off, cp_fp = self.current_checkpoint_cursor()
-            cp = watch_state.snapshot_for_checkpoint(
-                self.rollout_path,
-                cp_off,
-                cp_fp,
-            )
+            cp = self.terminal_checkpoint
+            if cp is None:
+                cp_off, cp_fp = self.current_checkpoint_cursor()
+                cp = watch_state.snapshot_for_checkpoint(self.rollout_path, cp_off, cp_fp)
             last_err: Optional[Exception] = None
             for attempt in range(3):
                 try:
@@ -3416,7 +4424,15 @@ class RolloutFollower:
             for obj in self.iter_new_objects(watch_state):
                 prev_tid = watch_state.target_turn_id
                 had_start = prev_tid in watch_state.turn_start_times
-                done_flag = process_rollout_object(obj, watch_state)
+                proof_pending = self.copied_cursor_proof is not None
+                requires_explicit_abort = watch_state.requires_explicit_abort
+                watch_state.requires_explicit_abort = requires_explicit_abort or proof_pending
+                try:
+                    done_flag = process_rollout_object(obj, watch_state)
+                finally:
+                    watch_state.requires_explicit_abort = requires_explicit_abort
+                if done_flag and proof_pending:
+                    raise RuntimeError("The copied rollout reached a terminal before its verified turn record.")
 
                 # Update busy <-> idle transitions PER EVENT so same-batch start+complete refreshes idle_since!
                 is_busy = bool(watch_state.active_turns)
@@ -3431,9 +4447,14 @@ class RolloutFollower:
 
                 # Checkpoint correlation and a start timestamp first seen after the marker.
                 target = watch_state.target_turn_id
-                if target is not None and (
+                checkpoint_ready = target is not None and (
                     prev_tid != target or (not had_start and target in watch_state.turn_start_times)
-                ):
+                )
+                if done_flag or checkpoint_ready:
+                    self._revalidate_attached_twin()
+                if done_flag:
+                    self._finish_observation(obj, watch_state, dispatch_seq, deadline, checkpoint=on_checkpoint is not None)
+                if checkpoint_ready and not proof_pending:
                     _persist_checkpoint_with_retry()
 
                 if done_flag:
@@ -3606,15 +4627,22 @@ def build_result_summary(
 ) -> dict[str, Any]:
     terminal_event = watch_state.terminal_event or {}
     term_payload = terminal_event.get("payload", {})
-    error_code = error_message = None
+    error = _decode_turn_error(None)
+    observation = watch_state.terminal_observation or {}
     if status in ("task_complete", "task_error") and _rollout_event_type(term_payload.get("type")) == "task_complete":
-        error_code, error_message = _extract_task_error(term_payload)
-        if error_code is not None or error_message is not None:
+        error = _decode_turn_error(term_payload.get("error"))
+        if error["error_code"] is not None or error["error_message"] is not None:
             status = "task_error"
-    if status == "task_error":
-        note = _interpret_status_note(
-            status=status, project=project, error_code=error_code, error_message=error_message,
-        )
+    if status == "turn_aborted":
+        embedded = term_payload.get("error")
+        error = _decode_turn_error(embedded) if embedded is not None else observation.get("abort_error") or error
+    if status in ("task_error", "turn_aborted"):
+        note = _interpret_status_note(status=status, project=project, **{key: error[key] for key in _ERROR_SUMMARY_KEYS})
+        message = error["error_message"]
+        if message:
+            summary = _redact_error_text(message, 200, one_line=True)
+            if summary:
+                note = f"{note} {summary}"
     attached = watch_state.attached_turn
     turn_id = term_payload.get("turn_id") or watch_state.target_turn_id or (attached.turn_id if attached else None)
     timing_turn_id = turn_id or watch_state.standalone_abort_turn_id
@@ -3678,8 +4706,8 @@ def build_result_summary(
         "turn_id": turn_id,
         "duration_ms": term_payload.get("duration_ms"),
         "abort_reason": term_payload.get("reason") if status == "turn_aborted" else None,
-        "error_code": error_code,
-        "error_message": error_message,
+        **error,
+        "token_usage": observation.get("token_usage") if status in TERMINAL_STATUSES else None,
         "compactions_during_turn": watch_state.compactions,
         "non_object_lines_skipped": watch_state.non_object_lines_skipped,
         "task_path": str(task_path) if task_path else None,
@@ -3743,6 +4771,8 @@ def commit_round_result(
     dispatch_seq: Optional[int],
     result: dict[str, Any],
     queue_status_note: Optional[Callable[[str], Optional[str]]] = None,
+    terminal_checkpoint: Optional[dict[str, Any]] = None,
+    watch_state: Optional[TurnWatchState] = None,
 ) -> tuple[dict[str, Any], Optional[Path]]:
     """
     Atomically commit result.json, dispatch.json, and state.json under the SAME exclusive project lock.
@@ -3766,28 +4796,29 @@ def commit_round_result(
         _check_round_identity(dmeta, project, round_id, dpath)
         _check_round_identity(existing, project, round_id, result_path)
         _check_round_identity(result, project, round_id, result_path)
-        _assert_round_scope(rdir, state, dmeta, state["in_flight_rounds"].get(round_id))
+        indexed = state["in_flight_rounds"].get(round_id)
+        _assert_round_scope(rdir, state, dmeta, indexed)
+        owner = _merge_dispatch_records(indexed, dmeta) or {}
         inc_seq = int(dispatch_seq or 0)
 
-        # 1. Verify ownership against current dispatch.json
-        if dmeta and run_token is not None:
-            cur_tok = dmeta.get("run_token")
-            cur_seq = int(dmeta.get("dispatch_seq") or 0)
+        # 1. Check the owning attempt after recovering a possible sidecar-first write.
+        if owner and run_token is not None:
+            cur_tok = owner.get("run_token")
+            cur_seq = int(owner.get("dispatch_seq") or 0)
             if cur_tok and cur_tok != run_token:
                 # Another newer retry owns this round directory! Refuse stale write!
                 if existing is not None:
                     return existing, result_path
                 return result, None
-            if cur_seq > inc_seq and inc_seq > 0:
+            if cur_seq and inc_seq and cur_seq != inc_seq:
                 if existing is not None:
                     return existing, result_path
                 return result, None
-            if dmeta.get("phase") == "rejected":
+            if owner.get("phase") == "rejected":
                 raise RuntimeError(f"Cannot commit a result for rejected dispatch {round_id!r}.")
 
         queue_id = None
         if run_token is not None:
-            indexed = state["in_flight_rounds"].get(round_id)
             for record in (dmeta, indexed):
                 if not record or record.get("run_token") != run_token:
                     continue
@@ -3804,6 +4835,8 @@ def commit_round_result(
 
         # 2. Verify against existing result.json (terminal-wins & delivery monotonicity)
         incoming_terminal = result.get("status") in TERMINAL_STATUSES
+        if incoming_terminal and (_conflicting_run_ownership(owner, result) or _conflicting_result_target(owner, result)):
+            raise ValueError(f"Terminal result has a different dispatch owner or target for round {round_id!r}.")
         if existing:
             ex_tok = existing.get("run_token")
             ex_seq = int(existing.get("dispatch_seq") or 0)
@@ -3812,21 +4845,47 @@ def commit_round_result(
                 if existing.get("status") in TERMINAL_STATUSES or ex_seq >= inc_seq:
                     return existing, result_path
             elif existing.get("status") in TERMINAL_STATUSES:
-                # Keep a settled task error when report evidence changes.
-                if (
-                    not incoming_terminal or existing.get("status") == "task_error" or existing.get("reverified_at")
-                    or _delivery_rank(existing.get("delivery_status")) >= _delivery_rank(result.get("delivery_status"))
-                ):
+                delivery_upgrade = (
+                    existing.get("status") == result.get("status") == "task_complete"
+                    and existing.get("turn_id") == result.get("turn_id")
+                    and existing.get("thread_id") == result.get("thread_id")
+                    and existing.get("report_path") == result.get("report_path")
+                    and not _conflicting_run_ownership(existing, result) and not existing.get("reverified_at")
+                    and _delivery_rank(existing.get("delivery_status")) < _delivery_rank(result.get("delivery_status"))
+                )
+                if not delivery_upgrade:
                     if queue_id and ex_tok == run_token and ex_seq in (0, inc_seq) and queue_id != existing.get("queued_message_id"):
                         existing["queued_message_id"] = queue_id
                         _write_json_atomic(result_path, existing)
                     reconcile_project_state_unlocked(bridges_dir, project, state)
                     return existing, result_path
-                # Preserve initial_delivery_status when upgrading delivery_status
-                result["initial_delivery_status"] = existing.get(
-                    "initial_delivery_status", existing.get("delivery_status")
-                )
+                # The first terminal receipt owns both the terminal and its observation.
+                upgraded = {**existing, "initial_delivery_status": existing.get(
+                    "initial_delivery_status", existing.get("delivery_status"),
+                )}
+                for key in ("delivery_status", "report_exists", "report_updated", "report_digest", "report_preview",
+                            "report_truncated", "note", "queued_message_id"):
+                    if key in result:
+                        upgraded[key] = result[key]
+                result = upgraded
+                terminal_checkpoint = None
+                watch_state = None
 
+        checkpoint = owner.get("checkpoint")
+        target = owner.get("target_turn_id")
+        if incoming_terminal:
+            saved_status = _checkpoint_terminal_status(checkpoint, target) if isinstance(checkpoint, dict) else None
+            if saved_status and not (existing and _terminal_receipt(existing)):
+                saved_observation = _validated_terminal_observation(owner, checkpoint, result.get("thread_id"))
+                if saved_status != result["status"] or (watch_state is not None and (
+                    checkpoint.get("terminal_event") != watch_state.terminal_event
+                    or saved_observation != watch_state.terminal_observation
+                )):
+                    raise RuntimeError(f"Conflicting terminal evidence for {round_id!r}. Resume the original checkpoint.")
+            if terminal_checkpoint is not None and _validated_terminal_observation(
+                owner, terminal_checkpoint, result.get("thread_id"),
+            ) is not None:
+                checkpoint = _choose_checkpoint(checkpoint, terminal_checkpoint, target, result.get("turn_id"))
         _write_json_atomic(result_path, result)
 
         if incoming_terminal:
@@ -3835,19 +4894,12 @@ def commit_round_result(
                 state["in_flight_rounds"].pop(round_id, None)
             if dmeta and (run_token is None or dmeta.get("run_token") == run_token):
                 dmeta["phase"] = "finalized"
+                if checkpoint is not None:
+                    dmeta["checkpoint"] = checkpoint
                 if result.get("turn_id"):
                     dmeta["target_turn_id"] = result["turn_id"]
                 _write_json_atomic(dpath, dmeta)
-            state["last_round"] = {
-                "round_id": round_id,
-                "mode": result.get("mode"),
-                "status": result["status"],
-                "delivery_status": result.get("delivery_status"),
-                "turn_id": result.get("turn_id"),
-                "completed_at": result.get("completed_at"),
-                "report_updated": result.get("report_updated"),
-                "result_path": str(result_path),
-            }
+            state["last_round"] = _last_round_summary(round_id, result_path, result)
             _write_state_unlocked(bridges_dir, project, state)
 
     return result, result_path
@@ -3869,10 +4921,23 @@ def print_result_for_agent(result: dict[str, Any], result_json_path: Optional[Pa
     print(f"- compactions:    {result['compactions_during_turn']}")
     if result.get("abort_reason"):
         print(f"- abort_reason:   {result['abort_reason']}")
-    if result.get("error_code") is not None:
-        print(f"- error_code:     {result['error_code']}")
-    if result.get("error_message") is not None:
-        print(f"- error_message:  {result['error_message']}")
+    if result.get("error_code"):
+        print(f"- error_code:     {_redact_error_text(result['error_code'], 128, one_line=True) or '-'}")
+    if result.get("error_limit_kind"):
+        print(f"- error_limit_kind: {result['error_limit_kind']}")
+    if _valid_http_status(result.get("error_http_status")):
+        print(f"- error_http_status: {result['error_http_status']}")
+    if result.get("error_message"):
+        message = _redact_error_text(result["error_message"], 200, one_line=True)
+        if message:
+            print(f"- error_message:  {message}")
+    usage = result.get("token_usage")
+    if usage is not None:
+        totals = usage["totals"]
+        cached, reasoning = totals["cached_input_tokens"], totals["reasoning_output_tokens"]
+        print(f"Tokens observed: {totals['total_tokens']} total · {totals['input_tokens']} input "
+              f"({cached if cached is not None else 'unknown'} cached) · {totals['output_tokens']} output "
+              f"({reasoning if reasoning is not None else 'unknown'} reasoning) · {len(usage['by_model'])} model buckets")
     if result.get("note"):
         print(f"- note:           {result['note']}")
     if result.get("task_path"):
@@ -4037,10 +5102,13 @@ def _bounded_probe_stdout(
 def _probe_cli_output(
     binary: Path, args: tuple[str, ...], scratch: str, *, timeout: float = 2.0,
 ) -> Optional[str]:
-    env = {"HOME": scratch, "CODEX_HOME": scratch, "TMPDIR": scratch,
-           "PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C"}
-    data = _bounded_probe_stdout([str(binary), *args], timeout, 64 * 1024, cwd=scratch, env=env)
+    data = _bounded_probe_stdout([str(binary), *args], timeout, 64 * 1024, cwd=scratch, env=_probe_cli_env(scratch))
     return data.decode("utf-8", errors="replace") if data is not None else None
+
+
+def _probe_cli_env(scratch: str) -> dict[str, str]:
+    return {"HOME": scratch, "CODEX_HOME": scratch, "TMPDIR": scratch,
+            "PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C"}
 
 
 def _probe_codex_cli(binary: Path) -> CodexCapabilities:
@@ -4073,7 +5141,7 @@ def _probe_app_server(binary: Path, scratch: str, *, timeout: float = 2.0) -> bo
     return bool(re.search(r"(?<![\w-])--stdio(?![\w-])", help_text or ""))
 
 
-def _doctor_cli_checks(add: Callable[..., None]) -> None:
+def _doctor_cli_checks(add: Callable[..., None]) -> tuple[Optional[Path], Optional[str], Optional[str]]:
     desktop = _desktop_binaries()
     add("desktop_bundle", "ok" if desktop else "warning", "codex",
         "A Desktop bundle contains an executable Codex CLI." if desktop else "No eligible Desktop CLI bundle was found.",
@@ -4085,6 +5153,7 @@ def _doctor_cli_checks(add: Callable[..., None]) -> None:
             probes[binary] = _probe_codex_cli(binary)
         return probes[binary]
 
+    selected = selected_source = selected_version = None
     try:
         selected, source = _discover_codex_binary()
     except FileNotFoundError as exc:
@@ -4098,6 +5167,8 @@ def _doctor_cli_checks(add: Callable[..., None]) -> None:
         add("codex_cli", "warning" if legacy else "ok", "codex", f"Selected the executable from {source}.",
             "CODEX_BRIDGE_BIN is deprecated. Set CODEX_BIN instead." if legacy else "")
         capabilities = probe(selected)
+        selected_source = {"desktop": "desktop_bundle", "PATH": "path"}.get(source, "env")
+        selected_version = capabilities.version.text if capabilities.version else None
         add("codex_version", "ok" if capabilities.version else "warning", "codex",
             capabilities.version.text if capabilities.version else "No recognizable version was returned.")
         add("queue_capability", "ok" if capabilities.queue else "error", "codex",
@@ -4127,6 +5198,7 @@ def _doctor_cli_checks(add: Callable[..., None]) -> None:
     cleanup = next((capability.process_cleanup for capability in probes.values() if capability.process_cleanup is not None), None)
     if cleanup is not None:
         add("process_cleanup", "warning", "codex", cleanup)
+    return selected, selected_source, selected_version
 
 
 def _table_columns(connection: sqlite3.Connection, name: str) -> set[str]:
@@ -4142,6 +5214,84 @@ class DesktopTaskError(RuntimeError):
         super().__init__(detail)
         self.reason = reason
         self.fields = fields
+
+
+class _RolloutFormatError(DesktopTaskError):
+    def __init__(self, state: str):
+        reason, detail, hint = _ROLLOUT_OBSERVATIONS[state]
+        super().__init__(reason, detail, hint=hint)
+        self.state = state
+
+
+@dataclass(frozen=True)
+class _CatalogHistory:
+    mode: Optional[str]
+    path: Optional[Path]
+
+
+@dataclass
+class _RolloutCatalog:
+    """One optional lookup shared by resolution and admission of the same observed thread."""
+    home: Path
+    thread: str
+    checked: bool = False
+    history: Optional[_CatalogHistory] = None
+
+    def read(self) -> Optional[_CatalogHistory]:
+        if not self.checked:
+            self.checked = True
+            self.history = _bounded_thread_history(self.home, self.thread)
+        return self.history
+
+
+def _thread_history_from_snapshot(connection: sqlite3.Connection, thread: str) -> Optional[_CatalogHistory]:
+    # Do not let an unexpected schema turn a point lookup into a table scan.
+    deadline = time.monotonic() + 0.02
+    callbacks = iter(range(40))
+    connection.set_progress_handler(lambda: int(next(callbacks, None) is None or time.monotonic() >= deadline), 100)
+    try:
+        columns = _table_columns(connection, "threads")
+        if "id" not in columns or not columns.intersection({"history_mode", "rollout_path"}):
+            return None
+        projection = ", ".join(name if name in columns else "NULL" for name in ("history_mode", "rollout_path"))
+        query = f"SELECT {projection} FROM threads WHERE id COLLATE BINARY = ? LIMIT 2"
+        plan = connection.execute("EXPLAIN QUERY PLAN " + query, (thread,)).fetchall()
+        if not any(detail.startswith("SEARCH threads USING ") and "(id=?)" in detail for *_, detail in plan):
+            return None
+        rows = connection.execute(query, (thread,)).fetchall()
+        if len(rows) == 1:
+            mode, path = rows[0]
+            known_mode = mode if mode in (None, "legacy", "paginated") else "unknown"
+            return _CatalogHistory(known_mode, Path(path) if _absolute_text_path(path) else None)
+    except sqlite3.Error:
+        pass
+    finally:
+        connection.set_progress_handler(None, 0)
+    return None
+
+
+def _bounded_thread_history(home: Path, thread: str) -> Optional[_CatalogHistory]:
+    deadline = time.monotonic() + 0.25
+    enclosing = _RELAY_LOCK_DEADLINE.get()
+    scope = _RELAY_LOCK_DEADLINE.set(min(deadline, enclosing) if enclosing is not None else deadline)
+    try:
+        if _sqlite_home_is_local(home, _root_codex_config(home)):
+            with open_ro_sqlite_snapshot(home / "state_5.sqlite", byte_limit=32 * 1024 * 1024) as snapshot:
+                _relay_wait_budget(_RELAY_LOCK_DEADLINE.get(), 0.0)
+                return _thread_history_from_snapshot(snapshot, thread)
+    except (SQLiteSnapshotError, DesktopTaskError, OSError, sqlite3.Error, ValueError):
+        pass
+    finally:
+        _RELAY_LOCK_DEADLINE.reset(scope)
+    return None
+
+
+def _catalog_uses_pagination(history: Optional[_CatalogHistory]) -> bool:
+    if history is None:
+        return False
+    if history.mode == "unknown":
+        raise _RolloutFormatError("unavailable")
+    return history.mode == "paginated"
 
 
 class _RelayPendingError(DesktopTaskError):
@@ -4640,7 +5790,7 @@ _TOML_DATETIME = re.compile(
 )
 
 
-def _toml_scalar(raw: str) -> Optional[str]:
+def _toml_scalar(raw: str) -> Any:
     if raw.startswith(('"', "'")):
         width = 3 if raw.startswith(('"""', "'''")) else 1
         body = raw[width:-width]
@@ -4649,7 +5799,9 @@ def _toml_scalar(raw: str) -> Optional[str]:
         if re.search(r"[\x00-\x08\x0b-\x1f\x7f]", body) or (width == 1 and "\n" in body):
             raise ValueError("Invalid TOML string")
         return _toml_basic_string(body, multiline=width == 3) if raw[0] == '"' else body
-    if raw in ("true", "false") or _TOML_NUMBER.fullmatch(raw):
+    if raw in ("true", "false"):
+        return raw == "true"
+    if _TOML_NUMBER.fullmatch(raw):
         return None
     match = _TOML_DATETIME.fullmatch(raw)
     if match:
@@ -4666,13 +5818,14 @@ def _toml_scalar(raw: str) -> Optional[str]:
     raise ValueError("Invalid TOML value")
 
 
-def _fallback_default_model(content: str) -> Optional[str]:
-    """Extract a root model from ordinary TOML assignments on Python 3.10."""
+def _fallback_root_settings(content: str) -> dict[str, Any]:
+    """Validate ordinary TOML and retain only the root settings needed by Bridge on Python 3.10."""
     if re.search(r"[\x00-\x08\x0b-\x1f\x7f]", content):
         raise ValueError("Invalid TOML control character")
-    model = None
+    result: dict[str, Any] = {}
     all_keys = set()
     declared_tables = set()
+    implicit_tables = set()
     dotted_tables = set()
     array_entries = {}
     table = ()
@@ -4703,7 +5856,7 @@ def _fallback_default_model(content: str) -> Optional[str]:
                 raise ValueError("Invalid TOML key")
         return tuple(keys)
 
-    def parse_value(tokens: list[str], start: int) -> tuple[int, Optional[str]]:
+    def parse_value(tokens: list[str], start: int) -> tuple[int, Any]:
         if start >= len(tokens):
             raise ValueError("Missing TOML value")
         token = tokens[start]
@@ -4716,7 +5869,8 @@ def _fallback_default_model(content: str) -> Optional[str]:
             return end, _toml_scalar(raw)
         close = "]" if token == "[" else "}"
         pos = start + 1
-        keys = set()
+        keys, prefixes = set(), set()
+        members = {}
         while tokens[pos] != close:
             if token == "{":
                 previous = offsets[pos - 1][1]
@@ -4726,11 +5880,14 @@ def _fallback_default_model(content: str) -> Optional[str]:
                 key = key_path(tokens[pos:eq])
                 if "\n" in content[offsets[pos][0]:offsets[eq + 1][0]]:
                     raise ValueError("Unexpected TOML inline table newline")
-                if any(key[:len(other)] == other or other[:len(key)] == key for other in keys):
+                if key in prefixes or any(key[:size] in keys for size in range(1, len(key) + 1)):
                     raise ValueError("Conflicting TOML inline keys")
                 keys.add(key)
+                prefixes.update(key[:size] for size in range(1, len(key)))
                 pos = eq + 1
-            pos, _ = parse_value(tokens, pos)
+            pos, value = parse_value(tokens, pos)
+            if token == "{":
+                members[key[0]] = value if len(key) == 1 else None
             if token == "{" and "\n" in content[offsets[pos - 1][1]:offsets[pos][0]]:
                 raise ValueError("Unexpected TOML inline table newline")
             if tokens[pos] == close:
@@ -4740,10 +5897,10 @@ def _fallback_default_model(content: str) -> Optional[str]:
             pos += 1
         if token == "{" and "\n" in content[offsets[pos - 1][1]:offsets[pos][0]]:
             raise ValueError("Unexpected TOML inline table newline")
-        return pos + 1, None
+        return pos + 1, members if token == "{" else None
 
     def finish() -> None:
-        nonlocal model, table
+        nonlocal table
         if not statement:
             return
         if statement[0] == "[":
@@ -4758,8 +5915,18 @@ def _fallback_default_model(content: str) -> Optional[str]:
             name = parent + path[-1:]
             if any(name[:size] in all_keys for size in range(1, len(name) + 1)):
                 raise ValueError("Conflicting TOML table")
-            if name in declared_tables or name in dotted_tables or (not array_table and name in array_entries):
+            if (name in declared_tables or name in dotted_tables or (not array_table and name in array_entries)
+                    or (array_table and name in implicit_tables and name not in array_entries)):
                 raise ValueError("Duplicate TOML table")
+            implicit_tables.update(name[:size] for size in range(1, len(name)))
+            if name == ("features",):
+                result["features"] = None if array_table else result.get("features", {})
+            elif name[:1] == ("sqlite_home",):
+                result["sqlite_home"] = None
+            elif name[:1] == ("features",) and isinstance(name[1], str):
+                features = result.setdefault("features", {})
+                if isinstance(features, dict):
+                    features.setdefault(name[1], None)
             if array_table:
                 array_entries[name] = object()
                 table = name + (array_entries[name],)
@@ -4769,16 +5936,24 @@ def _fallback_default_model(content: str) -> Optional[str]:
             return
         split = statement.index("=")
         key = table + key_path(statement[:split])
-        if (key in declared_tables or key in array_entries
-                or any(key[:len(other)] == other or other[:len(key)] == key for other in all_keys)):
+        if (key in declared_tables or key in dotted_tables or key in implicit_tables or key in array_entries
+                or any(key[:size] in all_keys for size in range(1, len(key) + 1))
+                or any(key[:size] in declared_tables or key[:size] in array_entries
+                       for size in range(len(table) + 1, len(key)))):
             raise ValueError("Conflicting TOML assignment")
         all_keys.add(key)
         dotted_tables.update(key[:size] for size in range(len(table) + 1, len(key)))
         end, value = parse_value(statement, split + 1)
         if end != len(statement):
             raise ValueError("Invalid TOML assignment")
-        if key == ("model",):
-            model = value
+        if len(key) == 1 and key[0] in ("model", "sqlite_home", "features"):
+            result[key[0]] = value
+        elif key[:1] == ("features",) and isinstance(key[1], str):
+            features = result.setdefault("features", {})
+            if isinstance(features, dict):
+                features[key[1]] = value if len(key) == 2 else None
+        elif key[:1] == ("sqlite_home",):
+            result["sqlite_home"] = None
 
     for match in _CONFIG_TOKEN.finditer(content + "\n"):
         kind = match.lastgroup
@@ -4798,7 +5973,7 @@ def _fallback_default_model(content: str) -> Optional[str]:
             offsets.append(match.span())
     if stack:
         raise ValueError("Unclosed TOML delimiter")
-    return model
+    return result
 
 
 def _toml_basic_string(raw: str, *, multiline: bool = False) -> str:
@@ -4820,26 +5995,191 @@ def _toml_basic_string(raw: str, *, multiline: bool = False) -> str:
     return re.sub(r"\\" + r"(?:" + continuation + r"u.{0,4}|U.{0,8}|.|$)", decode, raw)
 
 
-def _default_codex_model(raw_home: Optional[str]) -> Optional[str]:
+def _root_codex_config(home: Path) -> Optional[dict[str, Any]]:
+    path = home / "config.toml"
     try:
-        home = _resolve_effective_codex_home(raw_home)
-        path = home / "config.toml"
         with _desktop_parent_fd(home, path) as parent:
-            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-            with os.fdopen(fd, "rb") as stream:
-                info = os.fstat(fd)
-                limit = 1024 * 1024
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
-                    return None
-                raw = stream.read(limit + 1)
+            try:
+                fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            except FileNotFoundError:
+                return {}
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            limit = 1024 * 1024
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
+                return None
+            raw = stream.read(limit + 1)
+            with _desktop_parent_fd(home, path) as parent:
                 current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
-                if len(raw) != info.st_size or _file_identity(info) != _file_identity(current):
-                    return None
+            if (len(raw) != info.st_size or current.st_nlink != 1
+                    or _file_identity(info) != _file_identity(current) or _file_identity(info) != _file_identity(os.fstat(fd))):
+                return None
         content = raw.decode("utf-8").replace("\r\n", "\n")
-        model = (tomllib.loads(content).get("model") if tomllib is not None else _fallback_default_model(content))
-        return model if isinstance(model, str) else None
+        return tomllib.loads(content) if tomllib is not None else _fallback_root_settings(content)
     except (OSError, ValueError, RuntimeError, IndexError):
         return None
+
+
+def _default_codex_model(raw_home: Optional[str]) -> Optional[str]:
+    try:
+        config = _root_codex_config(_resolve_effective_codex_home(raw_home))
+    except (OSError, ValueError, RuntimeError):
+        return None
+    model = (config or {}).get("model")
+    return model if isinstance(model, str) else None
+
+
+def _parse_rollout_features(data: bytes) -> dict[str, bool]:
+    stages = {"under development", "experimental", "stable", "deprecated", "removed"}
+    seen, values = set(), {}
+    for raw in data.decode("utf-8", errors="replace").splitlines():
+        fields = raw.split()
+        if not fields or fields[0] not in ROLLOUT_STORAGE_FLAGS:
+            continue
+        flag = fields[0]
+        if flag in seen:
+            values.pop(flag, None)
+        elif len(fields) >= 3 and " ".join(fields[1:-1]) in stages and fields[-1] in ("true", "false"):
+            values[flag] = fields[-1] == "true"
+        seen.add(flag)
+    return values
+
+
+def _probe_rollout_features(binary: Optional[Path]) -> dict[str, bool]:
+    sandbox = "/usr/bin/sandbox-exec"
+    if binary is None or sys.platform != "darwin" or not os.access(sandbox, os.X_OK):
+        return {}
+    policy = "(version 1) (allow default) (deny file-write*) (deny network*)"
+    try:
+        with tempfile.TemporaryDirectory(prefix="codex-bridge-features-") as scratch:
+            data = _bounded_probe_stdout([sandbox, "-p", policy, str(binary), "features", "list"],
+                                         2.0, 64 * 1024, cwd=scratch, env=_probe_cli_env(scratch))
+    except OSError:
+        return {}
+    return _parse_rollout_features(data) if data is not None else {}
+
+
+def _compressed_rollout_sample(home: Path) -> tuple[Optional[Path], bool]:
+    """Sample only the fixed active and archived directories, returning a hit and an incomplete flag."""
+    deadline = time.monotonic() + 0.25
+    today = _watch_dates()
+    dates = dict.fromkeys(day - dt.timedelta(days=age) for age in range(3) for day in today)
+    directories = [home / "sessions" / day.strftime("%Y/%m/%d") for day in dates]
+    directories.append(home / "archived_sessions")
+    incomplete = False
+    total = 0
+    for directory in directories:
+        if time.monotonic() >= deadline:
+            return None, True
+        try:
+            with _desktop_parent_fd(home, directory / "rollout") as parent, os.scandir(parent) as entries:
+                for count, entry in enumerate(entries, 1):
+                    if time.monotonic() >= deadline:
+                        return None, True
+                    total += 1
+                    if entry.name.startswith("rollout-") and entry.name.endswith(".jsonl.zst"):
+                        try:
+                            fd = os.open(entry.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+                            try:
+                                if stat.S_ISREG(os.fstat(fd).st_mode):
+                                    return directory / entry.name, incomplete
+                            finally:
+                                os.close(fd)
+                        except OSError:
+                            pass
+                        incomplete = True
+                    if total >= 512:
+                        return None, True
+                    if count >= 128:
+                        incomplete = True
+                        break
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            incomplete = True
+    return None, incomplete or time.monotonic() >= deadline
+
+
+def _sqlite_home_is_local(home: Path, config: Optional[dict[str, Any]]) -> bool:
+    if config is None:
+        return False
+    for value in (os.environ.get("CODEX_SQLITE_HOME", str(home)), config.get("sqlite_home", str(home))):
+        if not _absolute_text_path(value) or _canonical_desktop_path(value) != str(home):
+            return False
+    return True
+
+
+def _paginated_artifact_sample(home: Path) -> tuple[bool, bool]:
+    incomplete = False
+    for suffix, signatures in (
+        ("", (b"SQLite format 3\x00",)),
+        ("-wal", (b"\x37\x7f\x06\x82", b"\x37\x7f\x06\x83")),
+        ("-shm", ()),
+    ):
+        path = home / (THREAD_HISTORY_DB + suffix)
+        try:
+            with _desktop_parent_fd(home, path) as parent:
+                fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+                try:
+                    if stat.S_ISREG(os.fstat(fd).st_mode) and signatures and os.read(fd, len(signatures[0])) in signatures:
+                        return True, incomplete
+                finally:
+                    os.close(fd)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            pass
+        incomplete = True
+    return False, incomplete
+
+
+def _doctor_rollout_checks(
+    home: Optional[Path], config: Optional[dict[str, Any]], binary: Optional[Path], add: Callable[..., None],
+) -> None:
+    try:
+        defaults = _probe_rollout_features(binary)
+        cleanup_unverified = False
+    except _UnverifiedProbeCleanup:
+        defaults, cleanup_unverified = {}, True
+    features = config.get("features", {}) if config is not None else None
+    enabled = [flag for flag in ROLLOUT_STORAGE_FLAGS if defaults.get(flag) is True
+               or isinstance(features, dict) and features.get(flag) is True]
+    if enabled:
+        add("rollout_storage_features", "warning", "rollout",
+            "Rollout storage feature enabled in checked evidence: " + ", ".join(enabled) + ".",
+            "Check the effective Desktop settings and the bound thread's observed history format.")
+    elif (not cleanup_unverified and isinstance(features, dict)
+          and all(features.get(flag, defaults.get(flag)) is False for flag in ROLLOUT_STORAGE_FLAGS)):
+        add("rollout_storage_features", "ok", "rollout",
+            "No rollout storage feature enabled in the checked CLI defaults or root config.")
+    else:
+        add("rollout_storage_features", "warning", "rollout", "Rollout storage feature settings could not be fully checked.",
+            "Review the selected Codex home's root config and the bound thread in status --json.")
+
+    compressed, incomplete = _compressed_rollout_sample(home) if home is not None else (None, True)
+    if compressed:
+        add("compressed_rollout_artifacts", "warning", "rollout", "Compressed rollouts were found in the bounded sample.",
+            "Use status --project PROJECT --json to check the bound thread.")
+    elif incomplete:
+        add("compressed_rollout_artifacts", "warning", "rollout", "Compressed rollout sampling was incomplete.",
+            "Check the bound thread directly with status --project PROJECT --json.")
+    else:
+        add("compressed_rollout_artifacts", "ok", "rollout", "No compressed rollouts found in the bounded sample.")
+
+    paginated, incomplete = _paginated_artifact_sample(home) if home is not None else (False, True)
+    if paginated:
+        add("paginated_thread_history", "warning", "rollout",
+            "Paginated history database artifacts were found at the checked Codex home paths.",
+            "Use status --project PROJECT --json to check the bound thread's history format.")
+    elif incomplete or not _sqlite_home_is_local(home, config):
+        add("paginated_thread_history", "warning", "rollout", "Paginated history database artifact checks were incomplete.",
+            "Check the effective SQLite home and the bound thread in Desktop.")
+    else:
+        add("paginated_thread_history", "ok", "rollout",
+            "No paginated history database artifacts found at the checked Codex home paths.")
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -4859,7 +6199,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     add("kqueue", "ok" if kqueue else "error", "runtime", "kqueue opened and closed." if kqueue else "kqueue is unavailable.")
     python_ok = sys.version_info >= (3, 10)
     add("python", "ok" if python_ok else "error", "runtime", "Python 3.10 or newer is required.")
-    _doctor_cli_checks(add)
+    selected, selected_source, selected_version = _doctor_cli_checks(add)
+    try:
+        home = _resolve_effective_codex_home(args.codex_home)
+    except (OSError, ValueError, RuntimeError):
+        home = None
+    config = _root_codex_config(home) if home is not None else None
+    _doctor_rollout_checks(home, config, selected, add)
     queue_ok = _doctor_sqlite_checks(args.codex_home, add)
     try:
         _local_desktop_home(args.codex_home)
@@ -4890,8 +6236,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     )
     exit_code = int(not readiness["dispatch"])
     if args.json:
+        model = (config or {}).get("model")
         print(json.dumps({"checks": checks, "ready_for": readiness, "exit_code": exit_code,
-                          "plugin_version": BRIDGE_VERSION, "default_model": _default_codex_model(args.codex_home)},
+                          "plugin_version": BRIDGE_VERSION, "default_model": model if isinstance(model, str) else None,
+                          "selected_cli_source": selected_source, "selected_cli_version": selected_version},
                          ensure_ascii=False, indent=2))
     else:
         for check in checks:
@@ -5189,7 +6537,7 @@ def _environment_preamble(text: str, cwd: str) -> bool:
 def _rollout_in_sessions(codex_home: Path, value: Any, *, archived: bool = False) -> Optional[Path]:
     if not isinstance(value, str) or not os.path.isabs(value) or "\x00" in value:
         return None
-    path = _platform_path(Path(value))
+    path = _platform_path(_plaintext_rollout_path(Path(value)))
     sessions = codex_home / ("archived_sessions" if archived else "sessions")
     if ".." in path.parts or sessions not in path.parents or path.suffix != ".jsonl":
         return None
@@ -5406,23 +6754,18 @@ def _prove_rollout_nonce(
     codex_home: Path, path: Path, thread_id: str, marker: str, cwd: str, *, relay: Optional[dict[str, Any]] = None,
 ) -> str:
     try:
-        with _desktop_parent_fd(codex_home, path) as parent:
-            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-            with os.fdopen(fd, "rb") as stream:
+        with _open_plaintext_rollout(path, codex_home, thread_id) as (fd, _, _):
+            with os.fdopen(os.dup(fd), "rb") as stream:
                 before = os.fstat(fd)
-                if not stat.S_ISREG(before.st_mode):
-                    return "rejected"
                 observed = _rollout_first_nonce(stream, thread_id, marker, cwd, relay=relay)
                 if _file_identity(before) != _file_identity(os.fstat(fd)):
                     return "pending"
-                with _desktop_parent_fd(codex_home, path) as current_parent:
-                    current = os.stat(path.name, dir_fd=current_parent, follow_symlinks=False)
-                    if _file_identity(before) != _file_identity(current):
-                        return "pending"
+                if _file_identity(before) != _file_identity(_rollout_lstat(path)):
+                    return "pending"
                 return observed
     except FileNotFoundError:
         return "pending"
-    except OSError:
+    except (OSError, ValueError, _RolloutFormatError):
         return "rejected"
 
 
@@ -5622,6 +6965,7 @@ def _relay_rollout_result(stream: BinaryIO, dispatch: dict[str, Any], claim: dic
         return None
     remaining = 64 * 1024 * 1024
     marker_seen = False
+    marker_sources: set[str] = set()
     call_id, call_time, projection = None, None, None
     program = _desktop_relay_program(claim)
     while remaining > 0:
@@ -5638,6 +6982,16 @@ def _relay_rollout_result(stream: BinaryIO, dispatch: dict[str, Any], claim: dic
             return None
         kind, payload = record.get("type"), record["payload"]
         member = payload.get("type")
+        message = _rollout_user_message(kind, payload)
+        if message is not None:
+            text, turn = message
+            if extract_bridge_header_token(text, dispatch["run_token"]) == dispatch["run_token"]:
+                if (kind in marker_sources or turn not in (None, expected_turn)
+                        or kind == "event_msg" and payload.get("thread_id") not in (None, claim["launcher_thread_id"])):
+                    return None
+                marker_sources.add(kind)
+                marker_seen = marker_seen or turn == expected_turn
+            continue
         if kind == "event_msg" and payload.get("turn_id") == expected_turn:
             terminal = _rollout_event_type(member)
             if terminal in _ROLLOUT_TERMINAL_EVENTS:
@@ -5648,13 +7002,6 @@ def _relay_rollout_result(stream: BinaryIO, dispatch: dict[str, Any], claim: dic
             continue
         metadata = payload.get("internal_chat_message_metadata_passthrough")
         turn = metadata.get("turn_id") if isinstance(metadata, dict) else None
-        if member == "message" and payload.get("role") == "user":
-            header = extract_bridge_header_token(extract_message_text(payload), dispatch["run_token"])
-            if header == dispatch["run_token"]:
-                if marker_seen or turn != expected_turn:
-                    return None
-                marker_seen = True
-            continue
         if turn != expected_turn:
             if call_id is not None and payload.get("call_id") == call_id:
                 return None
@@ -5699,24 +7046,19 @@ def _prove_relay_launch(codex_home: Path, dispatch: dict[str, Any], claim: dict[
             or fingerprint.get("offset") != offset):
         return None
     try:
-        with _desktop_parent_fd(codex_home, path) as parent:
-            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-            with os.fdopen(fd, "rb") as stream:
-                before = os.fstat(fd)
-                if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or not verify_fd_fingerprint(fd, fingerprint):
-                    return None
-                initial = stream.readline(4 * 1024 * 1024 + 1)
-                first = _strict_json(initial.decode("utf-8"))
-                if (not isinstance(first, dict) or first.get("type") != "session_meta"
-                        or not isinstance(first.get("payload"), dict) or first["payload"].get("id") != claim["launcher_thread_id"]):
-                    return None
-                if os.pread(fd, 1, offset - 1) != b"\n":
-                    return None
-                stream.seek(offset)
-                result = _relay_rollout_result(stream, dispatch, claim)
-                current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
-                if current.st_nlink == 1 and _file_identity(before) == _file_identity(os.fstat(fd)) == _file_identity(current):
-                    return result
+        with _open_direct_rollout(codex_home, path, claim["launcher_thread_id"]) as stream:
+            fd = stream.fileno()
+            before = os.fstat(fd)
+            if not verify_fd_fingerprint(fd, fingerprint):
+                return None
+            _direct_session_meta(stream, claim["launcher_thread_id"])
+            if os.pread(fd, 1, offset - 1) != b"\n":
+                return None
+            stream.seek(offset)
+            result = _relay_rollout_result(stream, dispatch, claim)
+            current = _rollout_lstat(path)
+            if current.st_nlink == 1 and _file_identity(before) == _file_identity(os.fstat(fd)) == _file_identity(current):
+                return result
     except (OSError, KeyError, ValueError, RecursionError):
         pass
     return None
@@ -6069,9 +7411,17 @@ def _pending_relay(root: Path, project: str) -> Optional[dict[str, Any]]:
     return None
 
 
+@dataclass(frozen=True)
+class _DesktopThreadRollout:
+    archived: int
+    path: str
+    catalog: _RolloutCatalog
+
+
 def _relay_thread_row(
     home: Path, state: dict[str, Any], *, exact: bool = False, require_archive_timestamp: bool = False,
-) -> tuple[int, str]:
+    verify_history: bool = False,
+) -> _DesktopThreadRollout:
     thread = state.get("thread_id")
     if not _is_uuid(thread) or _canonical_desktop_path(state.get("codex_home")) != str(home):
         raise DesktopTaskError("binding_mismatch", "Relay requires an exact local Desktop UUID binding.")
@@ -6091,16 +7441,30 @@ def _relay_thread_row(
             "AND originator COLLATE BINARY IN (?, ?) AND attached_thread_parent_id IS NULL",
             (thread, *sorted(DESKTOP_ORIGINATORS)),
         ).fetchall()
-    if len(rows) != 1 or not _absolute_text_path(rows[0][1]) or not _absolute_text_path(rows[0][2]):
+        history = (_thread_history_from_snapshot(connection, thread)
+                   if verify_history and len(rows) == 1 and "history_mode" in columns else None)
+    if len(rows) != 1 or not _absolute_text_path(rows[0][1]):
         raise DesktopTaskError("binding_mismatch", "The bound UUID does not identify one local Desktop chat.")
     archived, cwd, rollout, archived_at = rows[0]
     if require_archive_timestamp and archived == 1 and archived_at is None:
         raise DesktopTaskError("archive_unconfirmed", "Desktop has not recorded an archive timestamp.")
     if _canonical_desktop_path(cwd) != _canonical_desktop_path(state.get("repo_path")):
         raise DesktopTaskError("binding_mismatch", "The bound Desktop chat moved to another workspace.")
-    if archived == 0 and _canonical_desktop_path(rollout) != _canonical_desktop_path(state.get("rollout_path")):
-        raise DesktopTaskError("binding_mismatch", "The bound Desktop rollout no longer matches the binding.")
-    return archived, rollout
+    catalog = _RolloutCatalog(home, thread, checked=True, history=history)
+    paginated = _catalog_uses_pagination(history)
+    if not _absolute_text_path(rollout):
+        if paginated and rollout in (None, ""):
+            _resolve_rollout_path(home, thread, state.get("rollout_path"), catalog=catalog)
+        raise DesktopTaskError("binding_mismatch", "The bound UUID does not identify one local Desktop rollout.")
+    if archived == 0:
+        bound = state.get("rollout_path")
+        if paginated and bound in (None, ""):
+            _resolve_rollout_path(home, thread, rollout, catalog=catalog)
+        if not _absolute_text_path(bound) or _canonical_desktop_path(str(_plaintext_rollout_path(Path(rollout)))) != (
+            _canonical_desktop_path(str(_plaintext_rollout_path(Path(bound))))
+        ):
+            raise DesktopTaskError("binding_mismatch", "The bound Desktop rollout no longer matches the binding.")
+    return _DesktopThreadRollout(archived, rollout, catalog)
 
 
 def _require_empty_relay_queue(home: Path, thread: str) -> None:
@@ -6114,13 +7478,17 @@ def _require_empty_relay_queue(home: Path, thread: str) -> None:
         raise DesktopTaskError("queue_busy", "The Desktop chat already has queued work.")
 
 
-def _relay_archive_readback(root: Path, home: Path, state: dict[str, Any], victim: str) -> int:
+def _relay_archive_readback(
+    root: Path, home: Path, state: dict[str, Any], victim: str, *, verify_history: bool = True,
+) -> int:
     _assert_unique_thread_binding(root, state["project"], str(home), victim)
-    archived, _ = _relay_thread_row(home, state)
+    row = _relay_thread_row(home, state, verify_history=verify_history)
+    if verify_history:
+        _direct_archive_rollout(home, {**state, "rollout_path": state.get("rollout_path") or row.path}, row)
     if writer_lock_state(home, victim) != "idle":
         raise DesktopTaskError("target_busy", "The archive target must have an idle writer.")
     _require_empty_relay_queue(home, victim)
-    return archived
+    return row.archived
 
 
 def _relay_target_state(root: Path, project: str) -> dict[str, Any]:
@@ -6130,6 +7498,23 @@ def _relay_target_state(root: Path, project: str) -> dict[str, Any]:
     if any(os.path.lexists(pdir / name) for name in ("rounds", "archive")):
         raise DesktopTaskError("binding_conflict", "The target has round history without a valid bridge state.")
     return _empty_binding(project)
+
+
+def _verify_relay_queue_scope(root: Path, home: Path, claim: dict[str, Any], rollout_path: Path) -> _RolloutCatalog:
+    with _relay_locks(root, claim["project"], claim["launcher_project"]):
+        target = _relay_target_state(root, claim["project"])
+        if target.get("desktop_relay") != claim:
+            raise DesktopTaskError("relay_changed", "The original relay claim is no longer current.")
+        launcher = _read_state_unlocked(root, claim["launcher_project"])
+        row = _relay_thread_row(home, launcher, verify_history=True)
+        if (row.archived or launcher.get("thread_id") != claim["launcher_thread_id"]
+                or _rollout_in_sessions(home, row.path) != rollout_path):
+            raise DesktopTaskError("launcher_unavailable", "The launcher rollout changed before queueing.")
+        if claim["action"] == "archive":
+            victim = claim["target"]["thread_id"]
+            if target.get("thread_id") != victim or _relay_archive_readback(root, home, target, victim) != 0:
+                raise DesktopTaskError("binding_mismatch", "The bound archive target changed before queueing.")
+        return row.catalog
 
 
 def _relay_dispatch_args(root: Path, claim: dict[str, Any], task: str, timeout: float) -> argparse.Namespace:
@@ -6167,7 +7552,8 @@ def _reserve_desktop_relay(
         launcher_state = _read_state_unlocked(root, launcher)
         _require_binding(launcher_state)
         _assert_unique_thread_binding(root, launcher, str(home), launcher_state.get("thread_id"))
-        launcher_archived, rollout = _relay_thread_row(home, launcher_state)
+        launcher_row = _relay_thread_row(home, launcher_state, verify_history=True)
+        launcher_archived, rollout = launcher_row.archived, launcher_row.path
         for directory, state in ((pdir, target_state), (launcher_dir, launcher_state)):
             _validate_round_snapshot(directory, state, settled=True)
 
@@ -6194,6 +7580,10 @@ def _reserve_desktop_relay(
             if _rollout_in_sessions(home, rollout) is None:
                 raise DesktopTaskError("launcher_unavailable", "The launcher lacks a safe Desktop rollout.")
             _require_empty_relay_queue(home, launcher_state["thread_id"])
+        launcher_path = _rollout_in_sessions(home, rollout, archived=bool(launcher_archived))
+        if launcher_path is None:
+            raise DesktopTaskError("launcher_unavailable", "The launcher lacks a safe Desktop rollout.")
+        _direct_session_file(home, launcher_path, launcher_state["thread_id"], catalog=launcher_row.catalog)
         round_id = _allocate_free_round_id_unlocked(launcher_dir, launcher_state)
         rdir = _active_round_path(launcher_dir, round_id, launcher_state)
         claim = {
@@ -6583,7 +7973,9 @@ def _recover_published_relay(
             _validate_round_snapshot(state_path.parent, target_state, settled=True)
             if target is None:
                 victim = claim["target"]["thread_id"]
-                if target_state.get("thread_id") != victim or _relay_archive_readback(root, home, target_state, victim) != 0:
+                if target_state.get("thread_id") != victim or _relay_archive_readback(
+                    root, home, target_state, victim, verify_history=False,
+                ) != 0:
                     raise DesktopTaskError("binding_mismatch", "The refused archive target is not the same bound, unarchived chat.")
             elif any(target_state.get(key) != value for key, value in _UNBOUND_FIELDS.items()):
                 raise DesktopTaskError("binding_mismatch", "The refused creation target is no longer unbound.")
@@ -6659,14 +8051,19 @@ def _cmd_desktop_relay(args: argparse.Namespace, action: str, *, attach: bool = 
             if reservation is not None:
                 dispatch_args, plan, dispatch, binary = reservation
                 claim = receipt["claim"]
+                format_error = None
                 try:
                     _run_dispatch(dispatch_args, plan, dispatch, binary, deadline=deadline, relay=claim)
+                except _RolloutFormatError as exc:
+                    format_error = exc
                 except RuntimeError:
                     # A persisted strong transport rejection can release the claim. Other phases remain fenced.
                     pass
                 if target is not None:
                     _wait_for_relay_child(root, home, claim, target, deadline, receipt)
                 _finish_desktop_relay(root, home, claim, target, deadline, receipt)
+                if format_error is not None and receipt["status"] == "rejected":
+                    receipt.update(reason=format_error.reason, detail=str(format_error), **format_error.fields)
     except (DesktopTaskError, SQLiteSnapshotError, sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
         claim = receipt.get("claim")
         reason = getattr(exc, "reason", getattr(exc, "code", "unsafe_or_unavailable"))
@@ -6759,6 +8156,14 @@ class _AppServerRPCError(DesktopTaskError):
         self.code = code
 
 
+def _app_server_startup_failure() -> DesktopTaskError:
+    return DesktopTaskError(
+        "app_server_startup_failed",
+        "The direct app server could not start or initialize with the plugin suppression override.",
+        hint="Check the selected Codex CLI, configuration compatibility, and process cleanup before retrying.",
+    )
+
+
 class _DesktopAppServer:
     """One bounded JSONL connection to the selected local Codex CLI."""
 
@@ -6769,15 +8174,25 @@ class _DesktopAppServer:
         self.output = bytearray()
         self.output_size = 0
         self.next_id = 0
+        self.business_sent = False
 
     def _pump(self, outgoing: Optional[memoryview] = None, on_send: Optional[Callable[[], None]] = None) -> int:
         for key, _ in self.selector.select(min(0.05, _direct_remaining(self.deadline))):
             try:
                 if key.fileobj is self.child.stdin:
+                    if self.child.stdout not in self.selector.get_map():
+                        return 0
                     _direct_remaining(self.deadline)
-                    if on_send is not None:
-                        on_send()
-                    return os.write(key.fd, outgoing)
+                    try:
+                        written = os.write(key.fd, outgoing)
+                        if written and on_send is not None:
+                            on_send()
+                    except (KeyboardInterrupt, SystemExit):
+                        # A signal may interrupt the return from a write that already sent bytes.
+                        if on_send is not None:
+                            on_send()
+                        raise
+                    return written
                 block = os.read(key.fd, 65536)
             except BlockingIOError:
                 continue
@@ -6801,7 +8216,10 @@ class _DesktopAppServer:
             while offset < len(data):
                 if self.child.stdout not in self.selector.get_map():
                     raise DesktopTaskError("app_server_eof", "The app server closed stdout before the request was sent.")
-                offset += self._pump(memoryview(data)[offset:], on_send if offset == 0 else None)
+                written = self._pump(memoryview(data)[offset:], on_send if offset == 0 else None)
+                if written and message["method"] not in ("initialize", "initialized"):
+                    self.business_sent = True
+                offset += written
         finally:
             self.selector.unregister(stdin)
 
@@ -6891,18 +8309,33 @@ def _direct_app_server(binary: Path, home: Path, deadline: float, receipt: dict[
     _direct_remaining(deadline)
     env = dict(os.environ, CODEX_HOME=str(home))
     with selectors.DefaultSelector() as selector:
-        child = subprocess.Popen(
-            [str(binary), "app-server", "--stdio"], env=env, start_new_session=True, bufsize=0,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
+        try:
+            child = subprocess.Popen(
+                [str(binary), "-c", "features.plugins=false", "app-server", "--stdio"],
+                env=env, start_new_session=True, bufsize=0,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+        except OSError as exc:
+            raise _app_server_startup_failure() from exc
         server = _DesktopAppServer(child, selector, deadline)
         try:
-            for stream in (child.stdin, child.stdout, child.stderr):
-                os.set_blocking(stream.fileno(), False)
-            for stream in (child.stdout, child.stderr):
-                selector.register(stream, selectors.EVENT_READ)
-            server.initialize(home)
+            try:
+                for stream in (child.stdin, child.stdout, child.stderr):
+                    os.set_blocking(stream.fileno(), False)
+                for stream in (child.stdout, child.stderr):
+                    selector.register(stream, selectors.EVENT_READ)
+                server.initialize(home)
+            except OSError as exc:
+                raise _app_server_startup_failure() from exc
             yield server
+        except BrokenPipeError as exc:
+            if not server.business_sent:
+                raise _app_server_startup_failure() from exc
+            raise
+        except DesktopTaskError as exc:
+            if exc.reason == "app_server_eof" and not server.business_sent:
+                raise _app_server_startup_failure() from exc
+            raise
         finally:
             clean = False
             with contextlib.suppress(OSError):
@@ -6930,14 +8363,24 @@ def _direct_catalog(connection: sqlite3.Connection, target: DesktopTarget) -> tu
 
 
 @contextlib.contextmanager
-def _open_direct_rollout(home: Path, path: Path) -> Iterator[BinaryIO]:
-    with _desktop_parent_fd(home, path) as parent:
-        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+def _open_direct_rollout(
+    home: Path, path: Path, thread: Optional[str] = None, *,
+    catalog: Optional[_RolloutCatalog] = None, require_complete_twin: bool = False,
+) -> Iterator[BinaryIO]:
+    if home not in path.parents or ".." in path.parts:
+        raise ValueError("Desktop rollout must be beneath CODEX_HOME.")
+    try:
+        with _open_plaintext_rollout(path, home, thread, catalog=catalog) as (fd, size, storage):
+            if os.fstat(fd).st_nlink != 1:
                 raise ValueError("Expected a regular rollout with one name.")
-            yield stream
+            if require_complete_twin and storage.compressed_twin:
+                _check_rollout_turns(fd, size, storage)
+            with os.fdopen(os.dup(fd), "rb") as stream:
+                yield stream
+    except FileNotFoundError:
+        if _compressed_twin(path) is not None:
+            raise _RolloutFormatError("compressed_only") from None
+        raise
 
 
 def _direct_rollout_identity(home: Path, path: Path) -> tuple[int, int, int, int, int]:
@@ -6960,14 +8403,22 @@ def _direct_session_meta(stream: BinaryIO, thread: str) -> None:
         raise ValueError("The rollout does not start with the exact session UUID.")
 
 
-def _direct_session_file(home: Path, path: Path, thread: str) -> None:
+def _direct_session_file(home: Path, path: Path, thread: str, *, catalog: Optional[_RolloutCatalog] = None) -> None:
     problem = DesktopTaskError("rollout_unverified", "The exact Desktop rollout could not be verified.")
     try:
-        with _open_direct_rollout(home, path) as stream:
+        with _open_direct_rollout(home, path, thread, catalog=catalog, require_complete_twin=True) as stream:
             identity = _file_identity(os.fstat(stream.fileno()))
             _direct_session_meta(stream, thread)
             if identity != _direct_rollout_identity(home, path):
                 raise problem
+    except _RolloutFormatError as exc:
+        if exc.state != "unavailable":
+            raise
+        raise problem from exc
+    except FileNotFoundError as exc:
+        if catalog is not None and _catalog_uses_pagination(catalog.history):
+            _resolve_rollout_path(home, thread, str(path), catalog=catalog)
+        raise problem from exc
     except (OSError, ValueError, RecursionError) as exc:
         raise problem from exc
 
@@ -6992,9 +8443,9 @@ class _DirectSettingsBoundary:
     digest: bytes
 
 
-def _direct_settings_boundary(home: Path, path: Path, deadline: float) -> _DirectSettingsBoundary:
+def _direct_settings_boundary(home: Path, path: Path, deadline: float, *, thread: str) -> _DirectSettingsBoundary:
     _direct_remaining(deadline)
-    with _open_direct_rollout(home, path) as stream:
+    with _open_direct_rollout(home, path, thread) as stream:
         identity = _file_identity(os.fstat(stream.fileno()))
         size = identity[2]
         if size > DIRECT_SETTINGS_ROLLOUT_LIMIT:
@@ -7013,7 +8464,7 @@ def _direct_rollout_settings(
     latest: Optional[dict[str, Any]] = {}
     latest_start = -1
     _direct_remaining(deadline)
-    with _open_direct_rollout(home, path) as stream:
+    with _open_direct_rollout(home, path, thread) as stream:
         identity = _file_identity(os.fstat(stream.fileno()))
         size = identity[2]
         if size > DIRECT_SETTINGS_ROLLOUT_LIMIT:
@@ -7078,6 +8529,7 @@ def _direct_created_row(
             f"SELECT archived, source, originator, cwd, rollout_path, attached_thread_parent_id, name, title, {projection} "
             "FROM threads WHERE id COLLATE BINARY = ?", (thread,),
         ).fetchall()
+        history = _thread_history_from_snapshot(connection, thread) if "history_mode" in columns else None
     if len(rows) != 1:
         raise DesktopTaskError("thread_unverified", "The app-server UUID does not identify one thread in the Desktop catalog.")
     archived, source, originator, cwd, recorded, parent, stored_name, title, project, *settings_values = rows[0]
@@ -7090,7 +8542,7 @@ def _direct_created_row(
         raise DesktopTaskError("rollout_unverified", "The catalog rollout differs from the app-server rollout.")
     if name is not None and stored_name != name:
         raise DesktopTaskError("title_unverified", "The Desktop catalog does not confirm the requested chat title.")
-    _direct_session_file(home, rollout, thread)
+    _direct_session_file(home, rollout, thread, catalog=_RolloutCatalog(home, thread, checked=True, history=history))
     return {"id": thread, "rollout_path": str(rollout), "name": stored_name if isinstance(stored_name, str) else None,
             "title": title if isinstance(title, str) else None, **dict(zip(settings_columns, settings_values))}
 
@@ -7111,28 +8563,31 @@ def _direct_idle(home: Path, thread: str) -> None:
 
 
 def _direct_archived_rollout(
-    home: Path, original: Path, value: str, thread: str, *, require_relocated: bool = False,
+    home: Path, original: Path, row: _DesktopThreadRollout, *, require_relocated: bool = False,
 ) -> None:
+    value = row.path
     if _rollout_in_sessions(home, value) == original:
         folder = home / "archived_sessions"
         # A catalog can retain its original recording path after the rollout is moved.
         paths = {folder / original.name, folder / original.relative_to(home / "sessions")}
         if not require_relocated:
             paths.add(original)
-        candidates = [path for path in paths if os.path.lexists(path)]
+        candidates = [path for path in paths if os.path.lexists(path) or _compressed_twin(path) is not None]
     else:
         path = _rollout_in_sessions(home, value, archived=True)
         candidates = [path] if path is not None and path.name == original.name and not os.path.lexists(original) else []
     if len(candidates) != 1:
+        if not candidates and _catalog_uses_pagination(row.catalog.history):
+            _resolve_rollout_path(home, row.catalog.thread, value, catalog=row.catalog)
         raise DesktopTaskError("rollout_unverified", "The archived catalog row does not identify one exact rollout.")
-    _direct_session_file(home, candidates[0], thread)
+    _direct_session_file(home, candidates[0], row.catalog.thread, catalog=row.catalog)
 
 
 def _direct_archive_binding_row(
     root: Path, home: Path, state: dict[str, Any], *, self_archive: bool = False,
-) -> tuple[int, str]:
+) -> _DesktopThreadRollout:
     thread = state.get("thread_id")
-    row = _relay_thread_row(home, state, exact=True, require_archive_timestamp=self_archive)
+    row = _relay_thread_row(home, state, exact=True, require_archive_timestamp=self_archive, verify_history=True)
     _assert_unique_thread_binding(root, state["project"], str(home), thread)
     workspace = _canonical_desktop_path(state.get("repo_path"))
     if workspace is None or _within_existing_path(Path(workspace), root):
@@ -7144,9 +8599,9 @@ def _direct_archive_row(
     root: Path, home: Path, state: dict[str, Any], *, require_queue_db: bool = True, check_subtree: bool = False,
 ) -> int:
     thread = state["thread_id"]
-    archived, value = _direct_archive_binding_row(root, home, state)
-    _direct_archive_rollout(home, state, archived, value)
-    if check_subtree and archived == 0:
+    row = _direct_archive_binding_row(root, home, state)
+    _direct_archive_rollout(home, state, row)
+    if check_subtree and row.archived == 0:
         _assert_direct_archive_subtree(root, state["project"], home, thread)
     if require_queue_db:
         _require_empty_relay_queue(home, thread)
@@ -7155,21 +8610,22 @@ def _direct_archive_row(
         if not readable or items:
             raise DesktopTaskError("queue_busy", "The new chat's queue could not be confirmed empty.")
     _direct_idle(home, thread)
-    return archived
+    return row.archived
 
 
-def _direct_archive_rollout(home: Path, state: dict[str, Any], archived: int, value: str) -> None:
+def _direct_archive_rollout(home: Path, state: dict[str, Any], row: _DesktopThreadRollout) -> None:
+    archived, value = row.archived, row.path
     thread = state["thread_id"]
     original = _rollout_in_sessions(home, state.get("rollout_path"))
     already_relocated = _rollout_in_sessions(home, state.get("rollout_path"), archived=True)
     if archived == 1 and already_relocated is not None and _rollout_in_sessions(home, value, archived=True) == already_relocated:
-        _direct_session_file(home, already_relocated, thread)
+        _direct_session_file(home, already_relocated, thread, catalog=row.catalog)
     elif original is None:
         raise DesktopTaskError("rollout_unverified", "The binding has no safe Desktop sessions rollout.")
     elif archived == 1:
-        _direct_archived_rollout(home, original, value, thread)
+        _direct_archived_rollout(home, original, row)
     elif _rollout_in_sessions(home, value) == original:
-        _direct_session_file(home, original, thread)
+        _direct_session_file(home, original, thread, catalog=row.catalog)
     else:
         raise DesktopTaskError("rollout_unverified", "The catalog rollout differs from the bound Desktop rollout.")
 
@@ -7448,6 +8904,8 @@ def _create_direct_chat(
             problem = _direct_settings_mismatch(settings, model, effort)
             if problem is None:
                 _validate_direct_settings(model, effort)
+                if os.path.lexists(rollout) or _compressed_twin(rollout) is not None:
+                    _direct_session_file(home, rollout, thread_id)
                 if name is None:
                     name = _direct_default_title(home, target, rollout, thread)
                 if name is not None:
@@ -7501,13 +8959,15 @@ def _close_self_archive_turn(open_turns: set[Optional[str]], event: str, turn: A
     return turn
 
 
-def _self_archive_rollout_snapshot(home: Path, path: Path, thread: str, deadline: float) -> tuple[int, int, int, int, int]:
+def _self_archive_rollout_snapshot(
+    home: Path, path: Path, catalog: _RolloutCatalog, deadline: float,
+) -> tuple[int, int, int, int, int]:
     problem = DesktopTaskError("rollout_unverified", "The exact Desktop rollout could not prove a settled turn history.")
     open_turns: set[Optional[str]] = set()
     try:
-        with _open_direct_rollout(home, path) as stream:
+        with _open_direct_rollout(home, path, catalog.thread, catalog=catalog) as stream:
             identity = _file_identity(os.fstat(stream.fileno()))
-            _direct_session_meta(stream, thread)
+            _direct_session_meta(stream, catalog.thread)
             while stream.tell() < identity[2]:
                 _direct_remaining(deadline)
                 kind, payload = _direct_rollout_record(stream.readline(APP_SERVER_LINE_LIMIT + 1))
@@ -7536,10 +8996,13 @@ def _self_archive_rollout_snapshot(home: Path, path: Path, thread: str, deadline
     return identity
 
 
-def _assert_self_archive_snapshot(home: Path, rollout: Path, identity: tuple[int, int, int, int, int]) -> None:
+def _assert_self_archive_snapshot(
+    home: Path, rollout: Path, identity: tuple[int, int, int, int, int], catalog: _RolloutCatalog,
+) -> None:
     try:
-        if _direct_rollout_identity(home, rollout) == identity:
-            return
+        with _open_direct_rollout(home, rollout, catalog.thread, catalog=catalog) as stream:
+            if _file_identity(os.fstat(stream.fileno())) == identity == _direct_rollout_identity(home, rollout):
+                return
     except (OSError, ValueError):
         pass
     raise DesktopTaskError("rollout_unverified", "The Desktop rollout changed before self-archive.")
@@ -7576,11 +9039,11 @@ class _SelfArchiveTail:
     snapshot: Optional[_SelfArchiveSnapshot] = None
     usable: bool = True
 
-    def completed(self, home: Path, path: Path, deadline: float) -> Optional[tuple[str, int]]:
+    def completed(self, home: Path, path: Path, deadline: float, catalog: _RolloutCatalog) -> Optional[tuple[str, int]]:
         if not self.usable:
             return None
         try:
-            with _open_direct_rollout(home, path) as stream:
+            with _open_direct_rollout(home, path, catalog.thread, catalog=catalog) as stream:
                 fd = stream.fileno()
                 observed = _file_identity(os.fstat(fd))
                 previous_end = self.snapshot.identity[2] if self.snapshot is not None else self.offset
@@ -7704,6 +9167,10 @@ class _SelfArchiveEvidence:
         event = _ROLLOUT_EVENT_ALIASES.get(event, event)
         if event == "user_message":
             self._observe_user(payload.get("message"), turn)
+        elif event == "item_completed":
+            message = _completed_user_message(payload)
+            if message is not None:
+                self._observe_user(*message)
         elif event == "task_started":
             if (turn is not None and (not isinstance(turn, str) or not turn)) or turn in self.open_turns:
                 raise ValueError("Cannot identify the open Desktop turns.")
@@ -7731,9 +9198,9 @@ class _SelfArchiveEvidence:
                         self.completion = (turn, offset)
 
 
-def _confirm_self_archive(home: Path, thread: str, original: Path, value: str) -> None:
-    _direct_idle(home, thread)
-    _direct_archived_rollout(home, original, value, thread, require_relocated=True)
+def _confirm_self_archive(home: Path, original: Path, row: _DesktopThreadRollout) -> None:
+    _direct_idle(home, row.catalog.thread)
+    _direct_archived_rollout(home, original, row, require_relocated=True)
     problem = DesktopTaskError("rollout_unverified", "The self-archived rollout must leave the active sessions directory.")
     try:
         _direct_rollout_identity(home, original)
@@ -7760,12 +9227,12 @@ def _wait_self_archive(
         _direct_remaining(deadline)
         _assert_direct_state_db(home, expected_state)
         try:
-            archived, value = _relay_thread_row(home, state, exact=True, require_archive_timestamp=True)
-            if archived == 1:
-                _confirm_self_archive(home, state["thread_id"], original, value)
+            row = _relay_thread_row(home, state, exact=True, require_archive_timestamp=True, verify_history=True)
+            if row.archived == 1:
+                _confirm_self_archive(home, original, row)
                 _assert_direct_state_db(home, expected_state)
                 return
-            completion = tail.completed(home, original, deadline)
+            completion = tail.completed(home, original, deadline, row.catalog)
             now = time.monotonic()
             if completion is None:
                 settling = None
@@ -7773,8 +9240,8 @@ def _wait_self_archive(
                 settling = (completion, now)
             elif now - settling[1] >= 0.2:
                 _assert_direct_state_db(home, expected_state)
-                archived, _ = _relay_thread_row(home, state, exact=True, require_archive_timestamp=True)
-                if archived == 0 and tail.completed(home, original, deadline) == completion:
+                current = _relay_thread_row(home, state, exact=True, require_archive_timestamp=True, verify_history=True)
+                if current.archived == 0 and tail.completed(home, original, deadline, current.catalog) == completion:
                     break
                 settling = None
         except SQLiteSnapshotError as exc:
@@ -7791,21 +9258,22 @@ def _wait_self_archive(
 
 def _direct_archive_preflight(
     root: Path, home: Path, state: dict[str, Any],
-) -> tuple[tuple[int, int], int, str]:
+) -> tuple[tuple[int, int], _DesktopThreadRollout]:
     expected_state = _direct_state_db_identity(home)
-    archived, value = _direct_archive_binding_row(root, home, state)
-    _direct_archive_rollout(home, state, archived, value)
+    row = _direct_archive_binding_row(root, home, state)
+    _direct_archive_rollout(home, state, row)
     _require_empty_relay_queue(home, state["thread_id"])
     _assert_direct_state_db(home, expected_state)
-    return expected_state, archived, value
+    return expected_state, row
 
 
-def _verify_self_archive_scope(root: Path, home: Path, state: dict[str, Any], original: Path) -> None:
-    archived, current = _direct_archive_binding_row(root, home, state, self_archive=True)
-    if archived != 0 or _rollout_in_sessions(home, current) != original:
+def _verify_self_archive_scope(root: Path, home: Path, state: dict[str, Any], original: Path) -> _RolloutCatalog:
+    row = _direct_archive_binding_row(root, home, state, self_archive=True)
+    if row.archived != 0 or _rollout_in_sessions(home, row.path) != original:
         raise DesktopTaskError("binding_mismatch", "The catalog row changed before self-archive.")
     _require_empty_relay_queue(home, state["thread_id"])
     _assert_direct_archive_subtree(root, state["project"], home, state["thread_id"], require_lineage=True)
+    return row.catalog
 
 
 def _archive_direct_chat(root: Path, project: str, home: Path, deadline: float, receipt: dict[str, Any]) -> None:
@@ -7819,7 +9287,7 @@ def _archive_direct_chat(root: Path, project: str, home: Path, deadline: float, 
             thread = state["thread_id"]
             target = DesktopTarget(_canonical_desktop_path(state.get("repo_path")) or "")
             state = _binding_slot(root, project, home, target, thread)
-            expected_state, archived, value = _direct_archive_preflight(root, home, state)
+            expected_state, row = _direct_archive_preflight(root, home, state)
             receipt.update(bound=True, thread_id=thread, thread_url=f"codex://threads/{thread}",
                            state_file=str(project_dir(root, project) / "state.json"))
 
@@ -7833,7 +9301,7 @@ def _archive_direct_chat(root: Path, project: str, home: Path, deadline: float, 
                 saved = _write_direct_state(root, project, {**state, **_UNBOUND_FIELDS}, deadline)
                 receipt.update(status="archived", bound=False, state_file=str(saved))
 
-            if archived == 1:
+            if row.archived == 1:
                 receipt.update(archive_path="already_archived")
                 _direct_idle(home, thread)
                 unbind()
@@ -7841,10 +9309,10 @@ def _archive_direct_chat(root: Path, project: str, home: Path, deadline: float, 
 
             writer = _direct_writer_state(home, thread)
             if writer == "active":
-                original = _rollout_in_sessions(home, value)
+                original = _rollout_in_sessions(home, row.path)
                 if original is None:
                     raise DesktopTaskError("rollout_unverified", "The catalog rollout is outside the active Desktop sessions.")
-                identity = _self_archive_rollout_snapshot(home, original, thread, deadline)
+                identity = _self_archive_rollout_snapshot(home, original, row.catalog, deadline)
                 try:
                     queue_binary, _ = _discover_codex_binary()
                 except FileNotFoundError as exc:
@@ -7854,10 +9322,10 @@ def _archive_direct_chat(root: Path, project: str, home: Path, deadline: float, 
                 queue_argv = [str(queue_binary), "queue", "--thread", thread, "--message", prompt]
                 queue_env = dict(os.environ, CODEX_HOME=str(home))
                 recheck_binding()
-                _verify_self_archive_scope(root, home, state, original)
+                catalog = _verify_self_archive_scope(root, home, state, original)
                 writer = _direct_writer_state(home, thread)
                 _assert_direct_state_db(home, expected_state)
-                _assert_self_archive_snapshot(home, original, identity)
+                _assert_self_archive_snapshot(home, original, identity, catalog)
             if writer == "idle":
                 receipt.update(archive_path="app_server")
                 binary = _select_direct_binary(home, deadline, receipt)
@@ -7890,11 +9358,11 @@ def _archive_direct_chat(root: Path, project: str, home: Path, deadline: float, 
                 recheck_binding()
                 _assert_direct_state_db(home, expected_state)
                 try:
-                    archived, value = _direct_archive_binding_row(root, home, state, self_archive=True)
-                    if archived != 1:
+                    row = _direct_archive_binding_row(root, home, state, self_archive=True)
+                    if row.archived != 1:
                         raise DesktopTaskError("archive_unconfirmed", "Desktop did not confirm archived=1 for the exact bound UUID.")
                     _direct_remaining(deadline)
-                    _confirm_self_archive(home, thread, original, value)
+                    _confirm_self_archive(home, original, row)
                 except SQLiteSnapshotError as exc:
                     if exc.code != "snapshot_busy":
                         raise
@@ -7958,7 +9426,11 @@ def _cmd_desktop_direct(args: argparse.Namespace, action: str) -> int:
                         expected_state = _create_direct_chat(root, args.project, home, target, settings, deadline, receipt)
                     # Retain the binding lock while Desktop activates this chat.
                     try:
-                        before = _direct_settings_boundary(home, Path(receipt["rollout_path"]), deadline)
+                        before = _direct_settings_boundary(
+                            home, Path(receipt["rollout_path"]), deadline, thread=receipt["thread_id"],
+                        )
+                    except _RolloutFormatError:
+                        raise
                     except (OSError, DesktopTaskError, ValueError):
                         before = None
                         _warn_direct(receipt, "desktop_settings_unverified")
@@ -8122,8 +9594,8 @@ def _status_direct_archive(root: Path, state: dict[str, Any], codex_home_arg: Op
     with _binding_command_lock(root, project, shared=True):
         if _binding_slot(root, project, home, target, thread) != state:
             raise DesktopTaskError("binding_mismatch", "The binding changed during status.")
-        expected_state, archived, value = _direct_archive_preflight(root, home, state)
-        if archived == 1:
+        expected_state, row = _direct_archive_preflight(root, home, state)
+        if row.archived == 1:
             _direct_idle(home, thread)
             path = "already_archived"
         else:
@@ -8133,12 +9605,12 @@ def _status_direct_archive(root: Path, state: dict[str, Any], codex_home_arg: Op
                 _direct_idle(home, thread)
                 path = "app_server"
             elif writer == "active":
-                original = _rollout_in_sessions(home, value)
+                original = _rollout_in_sessions(home, row.path)
                 if original is None:
                     raise DesktopTaskError("rollout_unverified", "The catalog rollout is not an active session.")
-                identity = _self_archive_rollout_snapshot(home, original, thread, deadline)
-                _verify_self_archive_scope(root, home, state, original)
-                _assert_self_archive_snapshot(home, original, identity)
+                identity = _self_archive_rollout_snapshot(home, original, row.catalog, deadline)
+                catalog = _verify_self_archive_scope(root, home, state, original)
+                _assert_self_archive_snapshot(home, original, identity, catalog)
                 if _direct_writer_state(home, thread) != "active":
                     raise DesktopTaskError("target_busy", "The Desktop writer changed during status.")
                 path = "self_archive"
@@ -8163,19 +9635,36 @@ def _status_summary(state: dict[str, Any], codex_home_arg: Optional[str], *, liv
     rollout_size = None
     open_turn_count = None
     latest_turn = None
-    if rpath is not None:
-        with contextlib.suppress(OSError):
-            rollout_size = rpath.stat().st_size
-        with contextlib.suppress(OSError, ValueError):
-            rollout = _resolve_rollout_path(codex_home, tid, raw_rollout) if tid else rpath
-            with _open_rollout_snapshot(rollout) as (fd, size):
-                history = _scan_open_rollout_turns(fd, size)
+    observation = _rollout_observation("unavailable") if live and state["bound"] else None
+    if live and state["bound"] and tid:
+        if rpath is not None:
+            with contextlib.suppress(OSError):
+                rollout_size = rpath.stat().st_size
+        try:
+            catalog = _RolloutCatalog(codex_home, tid)
+            rollout = _resolve_rollout_path(codex_home, tid, raw_rollout, catalog=catalog)
+            with _open_plaintext_rollout(
+                rollout, codex_home, tid, catalog=catalog, require_header=rollout != rpath, require_current_path=True,
+            ) as (fd, size, storage):
+                history = _check_rollout_turns(fd, size, storage)
             open_turn_count = history.count
             latest_turn = history.latest()
+            if observation is not None:
+                observation = _rollout_observation(storage.state)
+        except _RolloutFormatError as exc:
+            if observation is not None:
+                observation = _rollout_observation(exc.state)
+        except (OSError, ValueError):
+            pass
     eligible, path, reason = None, None, None
     if live and root is not None:
         try:
             path = _status_direct_archive(root, state, codex_home_arg)
+        except _RolloutFormatError as exc:
+            reason = exc.reason
+            if observation is not None:
+                observation = _rollout_observation(exc.state)
+                open_turn_count = latest_turn = None
         except (sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
             reason = getattr(exc, "reason", getattr(exc, "code", "unsafe_or_unavailable"))
         eligible = path is not None
@@ -8189,6 +9678,7 @@ def _status_summary(state: dict[str, Any], codex_home_arg: Optional[str], *, liv
         "repo_path": state.get("repo_path"),
         "codex_home": str(codex_home),
         "rollout_path": raw_rollout,
+        "rollout_observation": observation,
         "rollout_exists": rollout_size is not None if live else None,
         "rollout_size_bytes": rollout_size,
         "active_turn_id": latest_turn.turn_id if latest_turn else None,
@@ -8212,16 +9702,58 @@ def cmd_status(args: argparse.Namespace) -> int:
     if args.all:
         return _status_all(args)
     state = _read_state_unlocked(args.bridges_dir, args.project)
+    _preview_status_reconciliation(args.bridges_dir, args.project, state)
     out = _status_summary(state, args.codex_home, live=True, root=args.bridges_dir)
+    print(json.dumps(_status_egress(out), ensure_ascii=False, indent=2))
+    return 0
+
+
+def _preview_status_reconciliation(root: Path, project: str, state: dict[str, Any]) -> None:
+    last = state.get("last_round")
+    if isinstance(last, dict):
+        state["last_round"] = {**last, **dict.fromkeys(_ERROR_SUMMARY_KEYS)}
+    preview = deepcopy(state)
     try:
-        reconcile_project_state_unlocked(args.bridges_dir, args.project, state, write=False, keep_preview=True)
+        reconcile_project_state_unlocked(root, project, preview, write=False, keep_preview=True)
     except (OSError, RuntimeError, ValueError):
         pass
     else:
-        for key in ("in_flight_rounds", "last_round", "round_seq", "dispatch_seq", "batch_loops"):
-            out[key] = state.get(key, out[key])
-    print(json.dumps(out, ensure_ascii=False, indent=2))
-    return 0
+        state.update(preview)
+
+
+def _status_egress(summary: dict[str, Any]) -> dict[str, Any]:
+    def scrub_event(event: Any) -> Any:
+        payload = event.get("payload") if isinstance(event, dict) else None
+        if isinstance(payload, dict) and "error" in payload:
+            return {**event, "payload": {**payload, "error": None}}
+        return event
+
+    def scrub_pending(items: Any) -> Any:
+        if not isinstance(items, list):
+            return items
+        return [{**entry, "event": scrub_event(entry["event"])} if isinstance(entry, dict) and "event" in entry else entry
+                for entry in items]
+
+    rounds = {}
+    for round_id, entry in summary["in_flight_rounds"].items():
+        record = dict(entry)
+        record.pop("pre_observation_idle", None)
+        checkpoint = record.get("checkpoint")
+        if isinstance(checkpoint, dict):
+            checkpoint = dict(checkpoint)
+            checkpoint.pop("terminal_observation_v1", None)
+            if "terminal_event" in checkpoint:
+                checkpoint["terminal_event"] = scrub_event(checkpoint["terminal_event"])
+            if "pending_null_aborts" in checkpoint:
+                checkpoint["pending_null_aborts"] = scrub_pending(checkpoint["pending_null_aborts"])
+            record["checkpoint"] = checkpoint
+        if "pre_pending_null_aborts" in record:
+            record["pre_pending_null_aborts"] = scrub_pending(record["pre_pending_null_aborts"])
+        rounds[round_id] = record
+    last = summary.get("last_round")
+    if isinstance(last, dict):
+        last = {key: value for key, value in last.items() if key not in (*_ERROR_TEXT_KEYS, "token_usage")}
+    return {**summary, "in_flight_rounds": rounds, "last_round": last}
 
 
 def _project_paths(root: Path, project: Optional[str]) -> list[Path]:
@@ -8298,6 +9830,8 @@ def _check_last_round(
         raise ValueError(f"last_round has no matching terminal dispatch and result at {rdir}")
     if "status" in last and last["status"] != result.get("status"):
         raise ValueError(f"last_round status does not match its terminal result at {rdir}")
+    if _conflicting_result_target(dispatch, result):
+        raise ValueError(f"last_round target does not match its terminal result at {rdir}")
     pointer = last.get("result_path")
     if pointer is not None and (not isinstance(pointer, str) or not Path(pointer).is_absolute()
                                 or Path(pointer).resolve() != (rdir / "result.json").resolve()):
@@ -8374,12 +9908,13 @@ def _status_all(args: argparse.Namespace) -> int:
             with _file_lock(pdir / ".state.lock", shared=True, nonblocking=True):
                 state = _read_state_unlocked(root, pdir.name)
                 _validate_round_snapshot(pdir, state, settled=False)
+                _preview_status_reconciliation(root, pdir.name, state)
                 summary = _status_summary(state, args.codex_home, live=False)
-                rows.append({**summary, "status": "ok"})
+                rows.append({**_status_egress(summary), "status": "ok"})
         except BlockingIOError:
-            rows.append({"project": pdir.name, "status": "busy", "reason": "project lock is held"})
+            rows.append({"project": pdir.name, "status": "busy", "reason": "project lock is held", "rollout_observation": None})
         except (OSError, ValueError, RuntimeError) as exc:
-            rows.append({"project": pdir.name, "status": "inconsistent", "reason": str(exc)})
+            rows.append({"project": pdir.name, "status": "inconsistent", "reason": str(exc), "rollout_observation": None})
     _print_rows(rows, "projects", args.json)
     return int(any(row["status"] != "ok" for row in rows))
 
@@ -8876,28 +10411,56 @@ def cmd_prepare_round(args: argparse.Namespace) -> int:
     return 0
 
 
-def _resolve_rollout_path(codex_home: Path, thread_id: str, recorded_path: str, allow_missing: bool = False) -> Path:
-    rpath = Path(recorded_path)
-    if rpath.exists():
-        return rpath
+def _resolve_rollout_path(
+    codex_home: Path, thread_id: str, recorded_path: Optional[str], *,
+    allow_missing: bool = False, require_header: bool = True,
+    catalog: Optional[_RolloutCatalog] = None,
+) -> Path:
+    rpath = None
+    if recorded_path:
+        recorded = Path(recorded_path)
+        rpath = _plaintext_rollout_path(recorded)
+        try:
+            info = _rollout_lstat(rpath)
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"Rollout must be a readable regular file for thread {thread_id}: {rpath}")
+            if rpath != recorded:
+                with _open_rollout_snapshot(rpath, codex_home, thread_id, require_header=True, catalog=catalog):
+                    return rpath
+            return rpath
+        if _compressed_twin(rpath) is not None:
+            raise _RolloutFormatError("compressed_only")
+    if catalog is None:
+        catalog = _RolloutCatalog(codex_home, thread_id)
+    history = catalog.read()
+    paginated = _catalog_uses_pagination(history)
+    if history and history.path and (paginated or _plaintext_rollout_path(history.path) != history.path):
+        for archived in (False, True):
+            path = _rollout_in_sessions(codex_home, str(history.path), archived=archived)
+            if path is not None:
+                try:
+                    with _open_rollout_snapshot(path, codex_home, thread_id, require_header=True, catalog=catalog):
+                        return path
+                except FileNotFoundError:
+                    if _compressed_twin(path) is not None:
+                        raise _RolloutFormatError("compressed_only") from None
     found = find_rollout_by_glob(codex_home, thread_id)
-    if found and os.path.exists(found):
-        return Path(found)
+    if found:
+        path = Path(found)
+        with _open_rollout_snapshot(path, codex_home, thread_id, require_header=require_header, catalog=catalog):
+            return path
+    if find_rollout_by_glob(codex_home, thread_id, compressed=True) is not None:
+        raise _RolloutFormatError("compressed_only")
+    if paginated:
+        raise _RolloutFormatError("paginated_only")
+    if rpath is None:
+        raise _RolloutFormatError("unavailable")
     if allow_missing:
         return rpath
     raise FileNotFoundError(f"Rollout file missing for thread {thread_id}: {rpath}")
-
-
-def _dispatch_rollout_path(codex_home: Path, thread_id: str, recorded_path: str) -> Path:
-    path = Path(recorded_path)
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        path = _resolve_rollout_path(codex_home, thread_id, recorded_path)
-        info = path.lstat()
-    if not stat.S_ISREG(info.st_mode):
-        raise ValueError(f"Rollout must be a readable regular file for thread {thread_id}: {path}")
-    return path
 
 
 def _make_checkpoint_callback(
@@ -8906,6 +10469,8 @@ def _make_checkpoint_callback(
     round_id: str,
     rdir: Path,
     run_token: str,
+    *,
+    dispatch_seq: Optional[int] = None,
 ) -> Callable[[dict[str, Any]], None]:
     def _on_checkpoint(cp: dict[str, Any]) -> None:
         tid = cp.get("target_turn_id")
@@ -8917,17 +10482,23 @@ def _make_checkpoint_callback(
             _check_round_identity(dmeta, project, round_id, dpath)
             cur = state["in_flight_rounds"].get(round_id)
             _assert_round_scope(active, state, dmeta, cur)
-            if dmeta and dmeta.get("run_token") == run_token and dmeta.get("phase") != "finalized":
-                dmeta["target_turn_id"] = tid
-                dmeta["checkpoint"] = cp
-                if dmeta.get("phase") in ("intent", "unknown"):
-                    dmeta["phase"] = "queued"
-                _write_json_atomic(dpath, dmeta)
-            if cur and cur.get("run_token") == run_token:
-                cur["target_turn_id"] = tid
-                cur["checkpoint"] = cp
-                if cur.get("phase") in ("intent", "unknown"):
-                    cur["phase"] = "queued"
+            current = _merge_dispatch_records(cur, dmeta)
+            if (not current or current.get("run_token") != run_token or current.get("dispatch_seq") != dispatch_seq
+                    or current.get("phase") in ("finalized", "rejected") or not _nonempty_text(tid)
+                    or current.get("target_turn_id") not in (None, tid)):
+                return
+            if "terminal_observation_v1" in cp and _validated_terminal_observation(
+                current, cp, current.get("thread_id"),
+            ) is None:
+                cp = {key: value for key, value in cp.items() if key != "terminal_observation_v1"}
+            current["checkpoint"] = _choose_checkpoint(current.get("checkpoint"), cp, current.get("target_turn_id"), tid)
+            current["target_turn_id"] = tid
+            if current.get("phase") in ("intent", "unknown"):
+                current["phase"] = "queued"
+            if dmeta != current:
+                _write_json_atomic(dpath, current)
+            if cur != current:
+                state["in_flight_rounds"][round_id] = current
                 _write_state_unlocked(bridges_dir, project, state)
 
     return _on_checkpoint
@@ -8940,22 +10511,39 @@ class _RolloutBoundary:
     active: set[str]
     pending_null_aborts: list[tuple[dict[str, Any], set[str]]]
     history: Optional[_OpenRolloutHistory]
+    observation_idle: bool
+
+
+def _check_rollout_turns(fd: int, offset: int, storage: _PlaintextStorage, *, strict: bool = False) -> _OpenRolloutHistory:
+    try:
+        return _scan_open_rollout_turns(fd, offset, strict=strict or storage.compressed_twin)
+    except (OSError, ValueError) as exc:
+        if storage.compressed_twin:
+            raise _RolloutFormatError("mixed_history") from exc
+        raise
 
 
 def _capture_rollout_boundary(
     path: Path, raw_offset: Optional[int] = None, *, inspect_open_turns: bool = False,
+    home: Optional[Path] = None, thread: Optional[str] = None, require_header: bool = False,
 ) -> _RolloutBoundary:
     """Capture the cursor and the state preceding it from the same log generation."""
-    with _open_rollout_snapshot(path, no_symlinks=inspect_open_turns) as (fd, size):
+    with _open_plaintext_rollout(path, home, thread, require_header=require_header,
+                                 require_current_path=True) as (fd, size, storage):
         offset = _line_boundary_on_fd(fd, size if raw_offset is None else raw_offset)
         fingerprint = compute_fd_fingerprint(fd, offset)
-        history = _scan_open_rollout_turns(fd, offset, strict=True) if inspect_open_turns else None
-        active, pending = scan_history_state_before_offset(path, offset, fd=fd, require_complete=inspect_open_turns)
+        history = _check_rollout_turns(fd, offset, storage, strict=inspect_open_turns) if (
+            inspect_open_turns or storage.compressed_twin
+        ) else None
+        prefix = history if history is not None else _OpenRolloutHistory()
+        active, pending = scan_history_state_before_offset(
+            path, offset, fd=fd, require_complete=inspect_open_turns, open_history=prefix if history is None else None,
+        )
         if inspect_open_turns and (
             os.fstat(fd).st_size < size or fingerprint["offset"] != offset or not verify_fd_fingerprint(fd, fingerprint)
         ):
             raise OSError("Rollout changed while verifying the dispatch boundary.")
-        return _RolloutBoundary(offset, fingerprint, active, pending, history)
+    return _RolloutBoundary(offset, fingerprint, active, pending, history, prefix.idle)
 
 
 def _require_dispatch_rollout_identity(path: Path, fingerprint: dict[str, Any]) -> None:
@@ -8969,10 +10557,11 @@ def _require_dispatch_rollout_identity(path: Path, fingerprint: dict[str, Any]) 
 
 
 def _open_active_turn_watch(
-    rollout_path: Path, codex_home: Path, thread_id: str,
+    rollout_path: Path, codex_home: Path, thread_id: str, *, require_header: bool = False,
 ) -> tuple[RolloutFollower, TurnWatchState]:
-    with _open_rollout_snapshot(rollout_path) as (fd, size):
-        history = _scan_open_rollout_turns(fd, size)
+    with _open_plaintext_rollout(rollout_path, codex_home, thread_id, require_header=require_header,
+                                 require_current_path=True) as (fd, size, storage):
+        history = _check_rollout_turns(fd, size, storage)
         if not history.count:
             raise RuntimeError("No active open turn found in the rollout. Use plain watch to wait for a future turn.")
         turn = history.latest()
@@ -8983,11 +10572,12 @@ def _open_active_turn_watch(
         watch_state = TurnWatchState(
             target_turn_id=turn.turn_id, attached_turn=turn, attached_history=prior,
             active_turns={key for key in prior.active if isinstance(key, str)},
+            observation_prefix_idle=prior.idle,
         )
         follower = RolloutFollower(rollout_path, turn.start_offset, codex_home, thread_id, expected_fingerprint=start_fp)
         follower.replay_opening = turn
         try:
-            follower.open(snapshot_fd=fd)
+            follower.open(snapshot_fd=fd, storage=storage)
         except BaseException:
             follower.close()
             raise
@@ -9082,6 +10672,7 @@ class DispatchPlan:
     prepared_repo: Optional[str]
     codex_home: Path
     rollout_path: Path
+    require_rollout_header: bool
     task_path: Path
     report_path: Path
     has_task: bool
@@ -9208,7 +10799,7 @@ def _plan_dispatch(
                 "(must be confirmed `idle`). Drop `--allow-resume` when Codex Desktop is running."
             )
 
-    rollout_path = _dispatch_rollout_path(codex_home, thread_id, state["rollout_path"])
+    rollout_path = _resolve_rollout_path(codex_home, thread_id, state["rollout_path"])
     nonce = uuid.uuid4().hex[:8]
     run_token = f"{quote(args.project, safe='')}:{quote(round_id, safe='')}:{nonce}"
     body = args.raw_message or MODE_PROMPTS[mode].format(task_path=task_path, report_path=report_path)
@@ -9218,7 +10809,8 @@ def _plan_dispatch(
     message = f"{format_run_marker(run_token)}\n{body}"
     return DispatchPlan(round_id=round_id, round_dir=rdir, round_seq=allocation["round_seq"], mode=mode, batch_id=batch_id,
                         thread_id=thread_id, repo_path=repo_path, prepared_repo=prepared_repo, codex_home=codex_home,
-                        rollout_path=rollout_path, task_path=task_path, report_path=report_path, has_task=has_task,
+                        rollout_path=rollout_path, require_rollout_header=str(rollout_path) != state.get("rollout_path"),
+                        task_path=task_path, report_path=report_path, has_task=has_task,
                         profile=profile, rework_batch_key=rework_batch_key, run_token=run_token, message=message)
 
 
@@ -9297,7 +10889,10 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         )
         plan = _plan_dispatch(args, pdir, planned_state, selected, metadata, profile)
         if args.dry_run:
-            boundary = _capture_rollout_boundary(plan.rollout_path, inspect_open_turns=True)
+            boundary = _capture_rollout_boundary(
+                plan.rollout_path, inspect_open_turns=True, home=plan.codex_home, thread=plan.thread_id,
+                require_header=plan.require_rollout_header,
+            )
             _guard_dispatch_active_turn(args, plan, boundary.history)
             _require_dispatch_rollout_identity(plan.rollout_path, boundary.fingerprint)
             if needs_reconciliation:
@@ -9330,15 +10925,17 @@ def _reserve_dispatch(
     pre_head = capture_git_head(repo_path)
     report_before_meta = ({"exists": False, "size": 0, "non_empty": False, "sha256": None}
                           if relay is not None else stat_file_digest(report_path))
-    boundary = _capture_rollout_boundary(rollout_path, inspect_open_turns=relay is None)
+    boundary = _capture_rollout_boundary(
+        rollout_path, inspect_open_turns=relay is None, home=codex_home, thread=thread_id,
+        require_header=relay is not None or plan.require_rollout_header,
+    )
     if relay is None:
         _guard_dispatch_active_turn(args, plan, boundary.history)
     elif boundary.active or boundary.pending_null_aborts:
         raise DesktopTaskError("launcher_busy", "The Desktop launcher rollout has an active or unresolved turn.")
 
     codex_bin = find_codex_binary()
-    if relay is None:
-        _require_dispatch_rollout_identity(rollout_path, boundary.fingerprint)
+    _require_dispatch_rollout_identity(rollout_path, boundary.fingerprint)
     if needs_reconciliation:
         reconcile_project_state_unlocked(bridges_dir, args.project, state)
     state["rollout_path"] = str(rollout_path)
@@ -9376,6 +10973,7 @@ def _reserve_dispatch(
         "start_fingerprint": boundary.fingerprint,
         "pre_active_turns": sorted(boundary.active),
         "pre_pending_null_aborts": serialize_pending_null_aborts(boundary.pending_null_aborts),
+        "pre_observation_idle": boundary.observation_idle,
         "run_token": run_token,
         "target_turn_id": None,
         "checkpoint": None,
@@ -9429,8 +11027,6 @@ def _run_dispatch(
 
     with contextlib.ExitStack() as cleanup:
         cleanup.callback(follower.close)
-        if relay is not None:
-            follower.open()
         previous_sigterm = signal.signal(signal.SIGTERM, _exit_on_signal)
         cleanup.callback(signal.signal, signal.SIGTERM, previous_sigterm)
         cmd = [codex_bin, "queue", "--thread", thread_id, "--message", trigger_msg]
@@ -9443,25 +11039,37 @@ def _run_dispatch(
         qres: Optional[subprocess.CompletedProcess[str]] = None
         queue_exc: Optional[Exception] = None
         rollout_refusal: Optional[RuntimeError] = None
+        try:
+            if relay is not None:
+                catalog = _verify_relay_queue_scope(bridges_dir, codex_home, relay, rollout_path)
+            else:
+                catalog = _RolloutCatalog(codex_home, thread_id)
+            _resolve_rollout_path(codex_home, thread_id, str(rollout_path), catalog=catalog)
+            with _open_plaintext_rollout(
+                rollout_path, codex_home, thread_id, require_header=relay is not None or plan.require_rollout_header,
+                catalog=catalog, require_current_path=True,
+            ) as (fd, size, storage):
+                if not verify_fd_fingerprint(fd, start_fp) and storage.compressed_twin:
+                    raise _RolloutFormatError("mixed_history")
+                follower.open(snapshot_fd=fd, storage=storage)
+                offset = _line_boundary_on_fd(fd, size)
+                if offset > start_offset:
+                    history = _check_rollout_turns(fd, offset, storage, strict=True)
+                    if relay is None:
+                        _guard_dispatch_active_turn(args, plan, history)
+                    elif history.count or history.pending:
+                        raise DesktopTaskError("launcher_busy", "The Desktop launcher rollout has an active or unresolved turn.")
+                _require_dispatch_rollout_identity(rollout_path, start_fp)
+        except _RolloutFormatError as exc:
+            rollout_refusal = exc
+        except DesktopTaskError as exc:
+            rollout_refusal = DesktopTaskError(
+                exc.reason, f"{exc} The dispatch reservation was rejected before queueing.", **exc.fields,
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            rollout_refusal = RuntimeError(f"Dispatch rollout could not be verified before queueing: {exc}")
         remaining = deadline - time.monotonic() if deadline is not None else 30.0
         expired_before_queue = remaining <= 0
-        if relay is None:
-            try:
-                with _open_rollout_snapshot(rollout_path, no_symlinks=True) as (fd, _):
-                    follower.open(snapshot_fd=fd)
-                    size = os.fstat(fd).st_size
-                    if size > start_offset:
-                        offset = _line_boundary_on_fd(fd, size)
-                        if offset > start_offset:
-                            history = _scan_open_rollout_turns(fd, offset, strict=True)
-                            _guard_dispatch_active_turn(args, plan, history)
-                _require_dispatch_rollout_identity(rollout_path, start_fp)
-            except DesktopTaskError as exc:
-                rollout_refusal = DesktopTaskError(
-                    exc.reason, f"{exc} The dispatch reservation was rejected before queueing.", **exc.fields,
-                )
-            except (OSError, RuntimeError, ValueError) as exc:
-                rollout_refusal = RuntimeError(f"Dispatch rollout could not be verified before queueing: {exc}")
         if rollout_refusal is not None:
             queue_exc = rollout_refusal
         elif expired_before_queue:
@@ -9482,17 +11090,34 @@ def _run_dispatch(
         queue_failed = queue_exc is not None or (qres is not None and qres.returncode != 0)
         probe = TurnWatchState(run_token=run_token)
         qstate = "unavailable"
+        replay_unavailable = False
         if queue_failed and not queued_msg_id and rollout_refusal is None:
             qstate, queued_msg_id = _observe_round_queue(
                 bridges_dir, args.project, round_id, rdir, codex_home, thread_id, run_token
             )
             if not queued_msg_id:
-                segments = find_all_rollout_segments_chronological(codex_home, thread_id, rollout_path)
-                for segment in segments:
-                    offset = start_offset if verify_file_fingerprint(segment, start_fp) else 0
-                    replay_segment_into_state(segment, probe, start_offset=offset)
-                    if probe.saw_target_marker:
-                        break
+                if follower.fd is not None:
+                    try:
+                        replay_segment_into_state(rollout_path, probe, home=codex_home, thread=thread_id,
+                                                  start_fingerprint=start_fp, already_open=follower.fd,
+                                                  strict_records=follower.strict_records)
+                    except _RolloutFormatError:
+                        replay_unavailable = True
+                if not probe.saw_target_marker:
+                    probe = TurnWatchState(run_token=run_token)
+                    for segment in find_all_rollout_segments_chronological(codex_home, thread_id, rollout_path):
+                        try:
+                            replay_segment_into_state(segment, probe, home=codex_home, thread=thread_id,
+                                                      start_fingerprint=start_fp)
+                        except _RolloutFormatError:
+                            replay_unavailable = True
+                        if probe.saw_target_marker:
+                            break
+                if not probe.saw_target_marker:
+                    try:
+                        _resolve_rollout_path(codex_home, thread_id, str(rollout_path), allow_missing=True)
+                    except (_RolloutFormatError, OSError, ValueError):
+                        replay_unavailable = True
 
         with state_lock(bridges_dir, args.project):
             current_state = _read_state_unlocked(bridges_dir, args.project)
@@ -9521,7 +11146,9 @@ def _run_dispatch(
                     # its reservation only for a pre-exec failure or an explicit refusal.
                     launch_failed = expired_before_queue or isinstance(queue_exc, (FileNotFoundError, PermissionError))
                     refused = qres is not None and _queue_command_rejected(qres, thread_id)
-                    proven_rejection = rollout_refusal is not None or (qstate == "absent" and (launch_failed or refused))
+                    proven_rejection = rollout_refusal is not None or (
+                        qstate == "absent" and (launch_failed or refused and not replay_unavailable)
+                    )
                     effective_phase = "rejected" if proven_rejection else "unknown"
 
                 current["phase"] = effective_phase
@@ -9566,8 +11193,9 @@ def _run_dispatch(
             active_turns=set(pre_active_turns) if follower.boundary_verified else set(),
             pending_null_aborts=pre_pending_aborts if follower.boundary_verified else [],
             requires_explicit_abort=not follower.boundary_verified,
+            observation_prefix_idle=dispatch_meta.get("pre_observation_idle") is True,
         )
-        on_cp = _make_checkpoint_callback(bridges_dir, args.project, round_id, rdir, run_token)
+        on_cp = _make_checkpoint_callback(bridges_dir, args.project, round_id, rdir, run_token, dispatch_seq=dispatch_seq)
         badge = cleanup.enter_context(_sidebar_badge_wait(args, deadline))
         status = follower.wait_for_terminal(
             on_wait=badge.begin if badge else None,
@@ -9578,6 +11206,7 @@ def _run_dispatch(
             correlation_grace_sec=args.correlation_grace,
             dispatch_phase=effective_phase,
             on_checkpoint=on_cp,
+            dispatch_seq=dispatch_seq,
             queue_probe=lambda: _observe_round_queue(
                 bridges_dir, args.project, round_id, rdir, codex_home, thread_id, run_token, queued_msg_id
             ),
@@ -9621,6 +11250,8 @@ def _run_dispatch(
             run_token=run_token,
             dispatch_seq=dispatch_seq,
             result=result,
+            terminal_checkpoint=follower.terminal_checkpoint,
+            watch_state=watch_state,
             queue_status_note=lambda queue_id: _with_checkpoint_warning(
                 note_for_queue_id(queued_msg_id=queue_id), watch_state.checkpoint_warning,
             ),
@@ -9648,29 +11279,20 @@ def _interpret_status_note(
     start_timeout_sec: float = 0,
     correlation_grace_sec: float = 0,
     error_code: Optional[str] = None,
-    error_message: Optional[str] = None,
+    error_http_status: Optional[int] = None,
+    error_limit_kind: Optional[str] = None,
 ) -> Optional[str]:
     if status == "task_complete":
         return None
-    if status == "task_error":
-        code = f" ({error_code})" if error_code else ""
-        summary = " ".join(error_message.split()) if error_message else ""
-        if len(summary) > 200:
-            summary = summary[:197].rstrip() + "..."
-        if summary:
-            summary = " " + summary
-        if error_code == "cyber_policy":
-            return (
-                f"Codex turn stopped due to a provider policy block{code}."
-                f" Verify the workspace state before continuing.{summary}"
-            )
-        note = f"Codex turn stopped with an error{code}."
-        limit_code = (error_code or "").casefold()
-        if limit_code.endswith(("limitexceeded", "_limit_exceeded")) or limit_code in (
-            "rate_limit", "usage_limit", "spend_limit",
-        ):
-            note += " Pause automatic retries until quota or limits recover."
-        return note + summary
+    if status in ("task_error", "turn_aborted"):
+        note = ("Codex turn stopped with an error" if status == "task_error"
+                else "Codex turn was aborted/interrupted before completion")
+        code = _redact_error_text(error_code, 128, one_line=True) if error_code else None
+        if code:
+            note += f" ({code})"
+        if _valid_http_status(error_http_status):
+            note += f" [HTTP {error_http_status}]"
+        return note + "." + _turn_error_guidance(status, error_limit_kind, error_code, error_http_status)
     rid_flag = f" --round-id {round_id}" if round_id else ""
     if status == "queue_not_consumed":
         return (
@@ -9683,8 +11305,6 @@ def _interpret_status_note(
             f"Timed out after {timeout_sec}s waiting for Codex turn to finish. "
             f"In-flight state preserved; run `bridge.py watch --project {project} --resume-inflight{rid_flag}` to resume watching."
         )
-    if status == "turn_aborted":
-        return "Codex turn was aborted/interrupted before completion."
     if status == "queue_consumed_uncorrelated":
         return (
             f"Target message {queued_msg_id} is no longer in queue_1.sqlite (or marker lacked turn_id), "
@@ -9696,6 +11316,37 @@ def _interpret_status_note(
             "neither in queue_1.sqlite nor in rollout. Verify Codex Desktop before deciding whether to dispatch a new round."
         )
     return f"Unexpected status: {status}"
+
+
+def _turn_error_guidance(
+    status: str, kind: Optional[str], code: Optional[str], http_status: Optional[int],
+) -> str:
+    key = _error_code_key(code)
+    if kind == "spend_limit":
+        scope = {"api_key_spend_limit_exceeded": "API key", "project_spend_limit_exceeded": "project",
+                 "organization_spend_limit_exceeded": "organization"}.get(key, "API key, project or organization")
+        return f" Pause automatic retries and ask the {scope} budget owner to check the spend cap."
+    if kind == "rate_limit":
+        return " Pause automatic retries. Check the service's wait window and the original turn state."
+    if kind == "usage_limit":
+        return " Pause automatic retries. Check quota recovery or an authorized quota change and verify settlement."
+    if kind == "session_budget":
+        return " Pause the automatic loop and check the session budget and usage."
+    if kind == "context_window":
+        return " Check the context size and the permitted scope before choosing how to recover."
+    if kind == "policy":
+        if key == "policy_capacity_unavailable":
+            return " Pause automatic retries and check the capacity of the authorized route."
+        return " Pause automatic retries. Verify the workspace state and check the provider policy block."
+    if http_status == 429:
+        return " Check the service's limit and the original turn state before considering another dispatch."
+    if kind == "transport":
+        return " Check connectivity, the original receipt, and the queue before deciding whether to retry."
+    if key in ("flex_unavailable", "server_overloaded", "internal_server_error") or (http_status is not None and http_status >= 500):
+        return " Check service capacity and the original turn state."
+    if key in ("unauthorized", "model_not_found", "bad_request", "invalid_prompt", "sandbox_error") or http_status in (401, 403):
+        return " Check the service configuration and authorization before resuming."
+    return " Confirm the cause and the original turn state in Desktop." if status == "task_error" or code else ""
 
 
 def _reverify_cached_result_if_requested(
@@ -9718,14 +11369,15 @@ def _reverify_cached_result_if_requested(
         # A verifier waiting for the lock must sample the report again when it gets in.
         current = _read_runtime_json(rdir / "result.json")
         if (not current or current.get("status") != "task_complete"
-                or current.get("run_token") != cached.get("run_token")):
+                or current.get("run_token") != cached.get("run_token") or _conflicting_run_ownership(current, cached)
+                or current.get("turn_id") != cached.get("turn_id") or current.get("thread_id") != cached.get("thread_id")):
             raise RuntimeError(f"The finalized receipt for {round_id!r} changed before reverification.")
         dispatch = _read_runtime_json(rdir / "dispatch.json") or inflight
         _check_round_identity(current, project, round_id, rdir / "result.json")
         _check_round_identity(dispatch, project, round_id, rdir / "dispatch.json")
         _assert_round_scope(rdir, state, dispatch, current)
-        if current.get("run_token") and dispatch.get("run_token") not in (None, current["run_token"]):
-            raise RuntimeError(f"Dispatch and completion receipts for {round_id!r} have different owners.")
+        if _conflicting_run_ownership(dispatch, current) or _conflicting_result_target(dispatch, current):
+            raise RuntimeError(f"Dispatch and completion receipts for {round_id!r} have different owners or targets.")
         mode = current.get("mode") or dispatch.get("mode") or cached.get("mode")
         path = current.get("report_path") or dispatch.get("report_path")
         report_path = Path(path) if path else None
@@ -9917,17 +11569,19 @@ def cmd_watch(args: argparse.Namespace, *, deadline: Optional[float] = None) -> 
             rdir = _active_round_path(project_dir(bridges_dir, args.project), round_id, state)
             _assert_round_scope(rdir, state, inflight, {"codex_home": str(codex_home)})
 
-        # If queued_msg_id missing, check queue_1.sqlite by strict first-line header token AND persist if found!
-        if not queued_msg_id and run_token:
-            _, disc_id = _observe_round_queue(
-                bridges_dir, args.project, round_id, rdir, codex_home, thread_id, run_token
-            )
-            if disc_id:
-                queued_msg_id = disc_id
-                dispatch_phase = "queued"
-
         follower = RolloutFollower(recorded_rollout, 0, codex_home, thread_id)
-        watch_state = follower.open_for_resume(inflight)
+        try:
+            watch_state = follower.open_for_resume(inflight)
+            if not queued_msg_id and run_token:
+                _, disc_id = _observe_round_queue(
+                    bridges_dir, args.project, round_id, rdir, codex_home, thread_id, run_token,
+                )
+                if disc_id:
+                    queued_msg_id = disc_id
+                    dispatch_phase = "queued"
+        except BaseException:
+            follower.close()
+            raise
     else:
         state = load_state(bridges_dir, args.project, reconcile=True)
         _require_binding(state)
@@ -9939,8 +11593,10 @@ def cmd_watch(args: argparse.Namespace, *, deadline: Optional[float] = None) -> 
         thread_id = state["thread_id"]
         repo_path = state.get("repo_path")
         rollout_path = _resolve_rollout_path(codex_home, thread_id, state["rollout_path"])
+        require_header = str(rollout_path) != state.get("rollout_path")
         if not attach_active:
-            boundary = _capture_rollout_boundary(rollout_path, args.from_offset)
+            boundary = _capture_rollout_boundary(rollout_path, args.from_offset, home=codex_home, thread=thread_id,
+                                                 require_header=require_header)
             start_offset, start_fp = boundary.offset, boundary.fingerprint
             pa, pna = boundary.active, boundary.pending_null_aborts
         run_token = None
@@ -9956,19 +11612,25 @@ def cmd_watch(args: argparse.Namespace, *, deadline: Optional[float] = None) -> 
         task_path = None
         rdir = None
         if attach_active:
-            follower, watch_state = _open_active_turn_watch(rollout_path, codex_home, thread_id)
+            follower, watch_state = _open_active_turn_watch(rollout_path, codex_home, thread_id, require_header=require_header)
         else:
-            follower = RolloutFollower(rollout_path, start_offset, codex_home, thread_id, expected_fingerprint=start_fp)
-            follower.open()
+            follower = RolloutFollower(rollout_path, start_offset, codex_home, thread_id, expected_fingerprint=start_fp,
+                                       require_header=require_header)
+            try:
+                follower.open()
+            except BaseException:
+                follower.close()
+                raise
             watch_state = TurnWatchState(requires_explicit_abort=not follower.boundary_verified)
             if follower.boundary_verified:
                 watch_state.active_turns = pa
                 watch_state.pending_null_aborts = pna
+                watch_state.observation_prefix_idle = boundary.observation_idle
     with contextlib.ExitStack() as cleanup:
         cleanup.callback(follower.close)
         badge = cleanup.enter_context(_sidebar_badge_wait(args, deadline))
         on_cp = (
-            _make_checkpoint_callback(bridges_dir, args.project, round_id, rdir, run_token)
+            _make_checkpoint_callback(bridges_dir, args.project, round_id, rdir, run_token, dispatch_seq=dispatch_seq)
             if (inflight and round_id and rdir and run_token)
             else None
         )
@@ -9981,6 +11643,7 @@ def cmd_watch(args: argparse.Namespace, *, deadline: Optional[float] = None) -> 
             correlation_grace_sec=args.correlation_grace,
             dispatch_phase=dispatch_phase,
             on_checkpoint=on_cp,
+            dispatch_seq=dispatch_seq,
             queue_probe=(
                 lambda: _observe_round_queue(
                     bridges_dir, args.project, round_id, rdir, codex_home, thread_id, run_token, queued_msg_id
@@ -10027,6 +11690,8 @@ def cmd_watch(args: argparse.Namespace, *, deadline: Optional[float] = None) -> 
             run_token=run_token,
             dispatch_seq=dispatch_seq,
             result=result,
+            terminal_checkpoint=follower.terminal_checkpoint,
+            watch_state=watch_state,
             queue_status_note=lambda queue_id: _with_checkpoint_warning(
                 note_for_queue_id(queued_msg_id=queue_id), watch_state.checkpoint_warning,
             ),
@@ -10239,9 +11904,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(detail, file=sys.stderr)
         return 130
     except Exception as exc:
-        if (args.command == "dispatch" and args.json and isinstance(exc, DesktopTaskError)
-                and exc.reason == "active_turn_in_progress"):
-            print(json.dumps({"status": "rejected", "reason": exc.reason, **exc.fields, "detail": str(exc)},
+        if getattr(args, "json", False) and (
+            args.command in ("dispatch", "watch") and isinstance(exc, _RolloutFormatError)
+            or args.command == "dispatch" and isinstance(exc, DesktopTaskError) and exc.reason == "active_turn_in_progress"
+        ):
+            watch_fields = {**_decode_turn_error(None), "token_usage": None} if args.command == "watch" else {}
+            print(json.dumps({"status": "rejected" if args.command == "dispatch" else "error",
+                              "reason": exc.reason, **exc.fields, "detail": str(exc), **watch_fields},
                              ensure_ascii=False, indent=2))
         else:
             print(f"ERROR: {exc}", file=sys.stderr)

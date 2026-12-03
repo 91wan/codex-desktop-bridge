@@ -18,7 +18,7 @@ archive --project PROJECT --direct [--timeout SECONDS] [--json]
 
 Use the local Desktop Codex home. Direct creation and the idle-writer archive path use a CLI whose `app-server --help` exposes `--stdio`. Direct creation also requires a verified Desktop bundle. Use `doctor --json` to check `ready_for.direct_new_task`. On the app-server routes, the bridge checks that the server has opened the same default state database the bridge reads before sending a change. The direct deadline defaults to 30 seconds. Select one creation route. `--direct` excludes the launcher, guided-open, wait, and attachment options.
 
-`doctor --json` reports `plugin_version`, the runtime bridge version, and `default_model`, the top-level configured model string or `null` when unavailable. `ready_for.direct_self_archive` reports host, runtime, queue and catalog schema readiness.
+The short-lived direct server uses `-c features.plugins=false app-server --stdio`. The override applies to this process. Approval policy and sandbox settings inherit the effective Codex configuration. Queue, launcher relay and CLI help calls keep their usual arguments. A startup failure or stdout EOF before the first business request can return `app_server_startup_failed`. For an uncertain native request, use the receipt's recovery instructions.
 
 Single-project `status --json` reports `direct_archive_eligible` and either `direct_archive_path` (`already_archived`, `app_server` or `self_archive`) or `direct_archive_block_reason`. These read-only checks describe the observed state. The archive command revalidates under its operation locks and checks native CLI capabilities as needed. With `status --all`, all three fields are `null`.
 
@@ -59,6 +59,30 @@ Without `--direct` or `--via`, `new-task` returns a `codex://` link, a confirmat
 Automatic binding checks the new chat's UUID, Desktop provenance, exact working directory, and matching first-message nonce in Codex state and the rollout log. With a Project selector, a recorded Project ID must match. A null ID allows binding when the selected root belongs to exactly one Project. For Projects that share a root and whose chats lack a recorded Project ID, verify the intended chat manually. An existing binding can be reused with the same thread, workspace and Codex home after its rounds settle.
 
 After a timeout (exit 3), find the chat's UUID and repeat the original target and root options with `--attach-thread UUID --request-id REQUEST_ID --created-after REQUESTED_AT_MS`. If proof is insufficient, confirm the chat and directory in Desktop and use `bind --project PROJECT --thread UUID --repo PATH`.
+
+## Verify rollout storage
+
+`doctor --json` reports `plugin_version`, the root config's `default_model`, and the CLI selected for this invocation. `selected_cli_source` is `desktop_bundle`, `env`, `path`, or `null`. `selected_cli_version` is the parsed version including its prerelease suffix, or `null`. `ready_for.direct_self_archive` reports host, runtime, queue and catalog schema readiness.
+
+The `rollout` checks report scoped evidence from the selected CLI's isolated feature list and root configuration, a bounded sample of rollout paths, and the headers of local paginated history artifacts. Their IDs are `rollout_storage_features`, `compressed_rollout_artifacts`, and `paginated_thread_history`. These diagnostics leave `ready_for` and the doctor exit code unchanged.
+
+Single-project `status --json` reports `rollout_observation` for the bound thread. The object includes `backend`, `state`, `reason`, `detail`, and `hint`. It is `null` for an unbound project and for `status --all`. `rollout_exists` and `rollout_size_bytes` describe the recorded path. Active turn fields require readable plaintext.
+
+| State | Meaning |
+| --- | --- |
+| `plain` | The bound plaintext rollout is observable. |
+| `plain_with_compressed_twin` | The same-name plaintext has a matching legacy session header and proves the required range. When the compressed twin is nonempty, the plaintext must be strictly newer. |
+| `paginated_with_plaintext` | The thread uses paginated history and has a verified plaintext rollout with a matching session header. The same freshness and range checks apply when a compressed twin exists. |
+| `compressed_only` | The observed history is compressed. |
+| `mixed_history` | The plaintext twin lacks the required freshness, identity or range proof. |
+| `paginated_only` | The catalog confirms paginated history for the thread and no plaintext or compressed rollout was found. |
+| `unavailable` | The bound rollout is missing, unsafe or cannot be verified. |
+
+The readable states use `backend: "plaintext_jsonl"`. Dispatch checks the format before reservation and before queueing, including dry run, asynchronous queueing and resume. The queue-behind-active option only relaxes the active-turn rule. Launcher relay checks its rollout and the bound archive target before claim and queue. Direct operations verify the exact UUID's history before using it as creation or archival evidence.
+
+For paginated plaintext, the bridge can match the first-line run marker on an `item_completed` event with a `UserMessage`. The event's turn ID supplies keyed evidence when its paired user response record has no turn ID. A copied cursor that needs evidence of a known turn requires a matching keyed marker or an explicit terminal event for that turn. The follower prefers an explicit terminal and verifies the evidence record in order before using an anonymous abort or saving a checkpoint.
+
+On a format refusal, dispatch JSON returns `status: "rejected"` and watch JSON returns `status: "error"`, with `reason`, `detail`, and `hint` and exit 1. A format error during observation leaves the original in-flight attempt available for recovery. Settled results and compatible terminal checkpoints can resolve from their original evidence. See [rollout recovery](recovery.md#recover-rollout-observation).
 
 ## Allocate and dispatch
 
@@ -113,13 +137,25 @@ Dispatch and resumed watches write `result.json`. Standalone watches, including 
 
 Resuming a legacy checkpoint replays available turn history from the dispatch boundary. A watch with an unverified history requires an explicit turn ID to attribute an abort to the round.
 
-For a finalized `task_complete` round, `watch --reverify-report` refreshes report verification and its digest while preserving the receipt's timing fields.
+For a finalized `task_complete` round, `watch --reverify-report` refreshes report verification and its digest. The first committed terminal receipt fixes the turn identity, timing, error attribution, and observed token usage for that dispatch. Delivery upgrades and repeated resumes preserve those values, including `null` or a field absent from an older receipt.
 
 ## Turn-level errors
 
-A matched `task_complete` or `turn_complete` rollout event carrying a non-empty error settles the round as `status: "task_error"` with exit `8`. The bridge also classifies the saved terminal event when resuming an older checkpoint.
+A matched `task_complete` or `turn_complete` rollout event carrying a non-empty error settles the round as `task_error` with exit `8`. A matched `turn_aborted` settles with exit `4` and retains its abort reason. The bridge uses the abort's embedded error when present. A standalone error supplies attribution only before the matched abort in a verified same-generation window, with exact thread and turn IDs and an explicit `will_retry: false` or `willRetry: false`. Later retry, output, sampling, or an ambiguous turn invalidates that attribution. A standalone error leaves the turn unsettled.
 
-New receipts and standalone watch JSON include `error_code` and `error_message`. The fields are `null` when unavailable and for other statuses. For `task_error`, both `delivery_status` and `initial_delivery_status` are `not_applicable`. The receipt records `report_exists`, `report_updated`, and `report_digest` from the observed report. See [turn-level recovery](recovery.md#recover-a-turn-level-error) before retrying.
+New receipts and standalone watch JSON always include `error_code`, `error_message`, `error_http_status`, `error_limit_kind`, and `error_additional_details`. Missing values are `null`. Code preserves the provider spelling. HTTP status requires an unambiguous JSON integer from 100 through 599. Classification is one of `spend_limit`, `rate_limit`, `usage_limit`, `session_budget`, `context_window`, `policy`, or `transport`. A bare HTTP 429 leaves classification unset. Additional details accept text in either wire casing. The bridge removes controls, redacts recognizable credentials, home paths, and email addresses, then caps the detail at 1,024 UTF-8 bytes. Human output summarizes the classification and a bounded single-line message.
+
+`status --json` projects code, HTTP status, and classification from the matching last-round receipt. Both status modes withhold provider error contents in internal terminal and pending-abort checkpoints while preserving cursor and identity data. The local receipts retain the native message. For `task_error`, both delivery fields are `not_applicable`. The result still records whether the report exists and changed, along with its digest. See [turn-level recovery](recovery.md#recover-a-turn-level-error).
+
+## Observed token usage
+
+`token_usage` is `null` when the bridge lacks a proven observation. Otherwise it has `coverage: "observed"`, a `source`, `totals`, and `by_model`. Each total contains `input_tokens`, `cached_input_tokens`, `output_tokens`, `reasoning_output_tokens`, and `total_tokens`. Cached and reasoning counts are subsets of input and output and can be `null` when unavailable. Total adds input and output. Model buckets sort by model name, with `model: null` for unattributed usage at the end.
+
+The primary source, `token_usage_record`, sums per-response deltas for the exact thread and turn and deduplicates by response ID. Cumulative counters, compaction snapshots, and other turns contribute zero. When the turn has no native usage records, `token_count` can provide a verified cumulative delta if the window has a same-generation baseline before the turn opening and one unambiguous active turn. The unnamed model bucket holds that fallback. Usage describes the observed rollout and has no billing guarantee.
+
+The follower hashes complete raw lines through the matched terminal and verifies the range with one bounded streaming pass on the same open file descriptor. Limits are 64 MiB per range, 1 MiB per physical line, 128 KiB per read, and 750 ms of supplemental scanning within the watch deadline. An unproven opening or terminal, a skipped prefix, a rollover across file generations, or a changed range leaves supplemental attribution and usage unavailable. `status` reads receipt fields without recomputing usage.
+
+`terminal_observation_v1` can accompany a terminal checkpoint in the same atomic write. Its bounded schema ties usage and any preceding abort error to the dispatch owner, file generation, exact byte boundaries, range hash, and terminal object hash. When the checkpoint proves the terminal but its observation is absent or invalid, resume can still settle using the terminal event and its embedded error.
 
 ## Review and rework
 

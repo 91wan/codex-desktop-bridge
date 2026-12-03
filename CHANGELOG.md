@@ -1,5 +1,19 @@
 # Changelog
 
+## v2.3.0
+
+- Diagnose compressed and paginated rollout storage. `paginated_with_plaintext` remains observable when the bound plaintext and `UserMessage` correlation are verified. Refuse dispatch, standalone watch, and archive when the required history cannot be proved, including conflicting catalog and bound paths for paginated threads.
+- Start the short-lived direct create and idle archive app-server with `-c features.plugins=false`.
+- Attribute terminal errors by native code, explicit limit kind, and HTTP status. `status --json` projects bounded identifiers and redacts internal checkpoint error text. Settled v2.2.x summaries can still be previewed without the new diagnostic fields.
+- Report observed per-turn and per-model token usage from a bounded streaming window on one rollout file descriptor, with deduplicated native deltas and a verified legacy fallback.
+- Ship optional fail-closed `PreToolUse` templates for read-only, protected branch, and upload privacy policies in copy, development link, and wheel distributions. The example requires separate manual activation.
+- Expose `selected_cli_source` and `selected_cli_version` in `doctor --json`, with `null` when the corresponding evidence is unavailable.
+
+JSON value compatibility for newly produced results
+
+- A decoded camelCase `codexErrorInfo` without `message` can now supply `error_code` and leaves `error_message` as `null`.
+- A verified `turn_aborted` can now populate formerly empty error fields. It still exits `4`. Existing finalized receipts retain their stored values.
+
 ## v2.2.6
 
 - Refuse dispatch and preview when the bound rollout has an active or unresolved open turn. Return guidance for attaching to it.
