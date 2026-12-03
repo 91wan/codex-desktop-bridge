@@ -2,6 +2,7 @@
 
 import importlib
 import importlib.util
+import os
 import sys
 from pathlib import Path
 
@@ -28,4 +29,7 @@ def _load_bridge():
     return importlib.import_module(f"{PACKAGE_NAME}.bridge")
 
 
+# Test entry points and subprocesses must never inherit live Antigravity badging.
+# Dedicated HTTP fixtures opt back in with their own loopback address and credentials.
+os.environ["CODEX_BRIDGE_SIDEBAR_BADGE"] = "0"
 bridge = _load_bridge()

@@ -1,6 +1,10 @@
 # Recovery
 
-For work sent manually from Codex Desktop, use `watch --project PROJECT`. After a disconnect, sleep, or restart, inspect `status --all`, then select the recorded round with `watch --project PROJECT --resume-inflight --round-id ROUND_ID`. This checks the original dispatch and preserves its correlation.
+For future work sent manually from Codex Desktop, use `watch --project PROJECT`. If the turn already started, `status --project PROJECT --json` shows `active_turn_id`, `active_turn_started_at`, and `active_turn_count`. Run `watch --project PROJECT --attach-active --json` to follow the latest open turn from its start.
+
+After an interruption to a bridge dispatch, inspect `status --all`, then select the recorded round with `watch --project PROJECT --resume-inflight --round-id ROUND_ID`. This checks the original dispatch and preserves its correlation.
+
+From Antigravity, live waits show 🟢 in the sidebar. Success or explicit cancellation clears the badge. Failures and timeouts show 🔴. Use `--no-sidebar-badge` or `CODEX_BRIDGE_SIDEBAR_BADGE=0` to disable it.
 
 | Exit code | Result | Next action |
 | --- | --- | --- |
@@ -15,7 +19,7 @@ For work sent manually from Codex Desktop, use `watch --project PROJECT`. After 
 
 ## Recover a turn-level error
 
-For `cyber_policy`, a provider policy block stopped the turn. Verify the workspace state before continuing. For spend, usage, or rate limits, pause automatic retries until quota or limits recover. Resuming by round ID returns the settled error receipt. Any report present on disk can help assess the workspace state.
+For `cyber_policy`, a provider policy block stopped the turn. Use any partial report to assess the workspace state and address the policy issue. Resuming by round ID returns the settled error receipt. If the user manually starts a permitted continuation with *Keep going* in Desktop, use `watch --project PROJECT --attach-active --json` while that turn is open. For spend, usage, or rate limits, pause automatic retries until quota or limits recover.
 
 ## Recover a direct Desktop operation
 

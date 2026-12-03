@@ -1,0 +1,583 @@
+"""Real kqueue and loopback ConversationService tests with private rollouts."""
+
+import contextlib
+import hashlib
+import http.server
+import io
+import json
+import os
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from _loader import PACKAGE_DIR, bridge
+from test_bridge import _seed_queue_db, _seed_state_db
+
+
+START = "2026-01-01T00:00:00Z"
+END = "2026-01-01T00:10:00Z"
+POLICY_ERROR = {"codex_error_info": "cyber_policy", "message": "Fixture provider stopped the turn."}
+RUNNING, ERROR = bridge.SIDEBAR_BADGE_RUNNING, bridge.SIDEBAR_BADGE_ERROR
+CONVERSATION_ID = "fixture-conversation"
+
+
+def event(kind, turn_id, timestamp=None, **fields):
+    return {
+        "type": "event_msg",
+        "timestamp": timestamp,
+        "payload": {"type": kind, "turn_id": turn_id, **fields},
+    }
+
+
+class ConversationServer(http.server.ThreadingHTTPServer):
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), ConversationHandler)
+        self.title = "Fixture title"
+        self.requests = []
+        self.updates = []
+        self.wrapped = False
+        self.reply_status = 200
+        self.redirect_url = None
+        self.changed = threading.Condition()
+
+    @property
+    def address(self):
+        return f"127.0.0.1:{self.server_port}"
+
+    def wait_until(self, predicate):
+        with self.changed:
+            return self.changed.wait_for(predicate, timeout=4)
+
+
+class ConversationHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        with self.server.changed:
+            self.server.requests.append((self.path, self.headers, None))
+        self.send_error(405)
+
+    def do_POST(self):
+        service = self.server
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        with service.changed:
+            service.requests.append((self.path, self.headers, body))
+            if self.path.endswith("/UpdateConversation") and service.reply_status == 200:
+                service.title = body["annotations"]["title"]
+                service.updates.append(service.title)
+            answer = {
+                "annotations": {} if service.title is None else {"title": service.title},
+                "state": {"summary": "Automatic fixture summary"},
+            }
+            if service.wrapped:
+                answer = {"conversation": answer}
+            status, location = service.reply_status, service.redirect_url
+            service.changed.notify_all()
+        wire = json.dumps(answer).encode("utf-8")
+        self.send_response(status)
+        if location:
+            self.send_header("Location", location)
+        self.send_header("Content-Length", str(len(wire)))
+        self.end_headers()
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            self.wfile.write(wire)
+
+    def log_message(self, _format, *args):
+        pass
+
+
+class LiveWatchFixture(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.base = Path(scratch.name).resolve()
+        self.home = self.base / "codex"
+        self.repo = self.base / "workspace"
+        self.runtime = self.base / "runtime"
+        self.rollout = self.home / "sessions" / "rollout-fixture-thread.jsonl"
+        self.rollout.parent.mkdir(parents=True)
+        self.repo.mkdir()
+        self.append({"type": "session_meta", "payload": {"id": "fixture-thread", "title": "多字节"}})
+        _seed_state_db(self.home, [("fixture-thread", "Fixture", str(self.rollout), str(self.repo))])
+        _seed_queue_db(self.home, [])
+        self.state_file = self.runtime / "projects" / "fixture" / "state.json"
+        self.round_dir = self.state_file.parent / "rounds" / "round-001"
+        self.cli = [
+            sys.executable, "-B", str(PACKAGE_DIR / "bridge.py"),
+            "--codex-home", str(self.home), "--bridges-dir", str(self.runtime),
+        ]
+        self.env = {
+            **os.environ,
+            "CODEX_BRIDGE_SIDEBAR_BADGE": "0",
+            "CODEX_BIN": str(self.base / "fixture-codex"),
+            "FIXTURE_ROLLOUT": str(self.rollout),
+        }
+        binding = self.result(self.launch(
+            "bind", "--project", "fixture", "--thread", "fixture-thread", CODEX_BIN="/usr/bin/true",
+        ))
+        self.assertEqual(binding["state"]["thread_id"], "fixture-thread")
+
+    def append(self, *items):
+        with self.rollout.open("ab") as stream:
+            for item in items:
+                stream.write((json.dumps(item, ensure_ascii=False) + "\n").encode("utf-8"))
+
+    def launch(self, *args, **environment):
+        child = subprocess.Popen(
+            [*self.cli, *args, "--json"], env={**self.env, **environment}, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+        )
+
+        def cleanup():
+            if child.poll() is None:
+                child.kill()
+            child.communicate(timeout=5)
+
+        self.addCleanup(cleanup)
+        return child
+
+    def result(self, child, rc=0, *, json_output=True):
+        stdout, stderr = child.communicate(timeout=9)
+        self.assertEqual(child.returncode, rc, (stdout, stderr))
+        if json_output:
+            self.assertEqual(stderr, "")
+            return json.loads(stdout)
+        return stdout, stderr
+
+    def watch(self, *args, timeout="5", **env):
+        return self.launch("watch", "--project", "fixture", "--timeout", timeout, *args, **env)
+
+    def dispatch(self, *args):
+        return self.launch("dispatch", "--project", "fixture", "--mode", "custom",
+                           "--task-text", "Synthetic task", *args)
+
+    def status(self, *args):
+        return self.result(self.launch("status", *(args or ("--project", "fixture"))))
+
+    def assert_open(self, result, active_id, started_at, count):
+        self.assertEqual(
+            (result["active_turn_id"], result["active_turn_started_at"], result["active_turn_count"]),
+            (active_id, started_at, count),
+        )
+
+    def fixture_queue(self):
+        program = self.base / "queue.py"
+        program.write_text(
+            r"""import json, os, sys, uuid
+thread = sys.argv[sys.argv.index("--thread") + 1]
+token = sys.argv[sys.argv.index("--message") + 1].splitlines()[0]
+with open(os.environ["FIXTURE_ROLLOUT"], "a", encoding="utf-8") as f:
+    for record in (
+        {"type": "event_msg", "timestamp": "2026-01-01T00:00:00Z",
+         "payload": {"type": "task_started", "turn_id": "queued"}},
+        {"type": "response_item", "payload": {
+            "type": "message", "role": "user", "content": token,
+            "internal_chat_message_metadata_passthrough": {"turn_id": "queued"},
+        }},
+    ):
+        f.write(json.dumps(record) + "\n")
+print(f"Queued message {uuid.uuid4()} for thread {thread}.")
+""",
+            encoding="utf-8",
+        )
+        script = Path(self.env["CODEX_BIN"])
+        script.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, "-B", str(program)]) + ' "$@"\n')
+        script.chmod(0o700)
+
+    def start_server(self):
+        server = ConversationServer()
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        worker.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(worker.join, 4)
+        self.addCleanup(server.shutdown)
+        return server
+
+
+class ActiveTurnTests(LiveWatchFixture):
+    def test_status_is_read_only_with_aliases_unkeyed_partial_and_unavailable(self):
+        original = self.state_file.read_bytes()
+        self.assert_open(self.status(), None, None, 0)
+        self.append(event("task_started", "first", START), event("turn_started", "latest", started_at=1767225600))
+        with self.rollout.open("ab") as stream:
+            stream.write(b'{"payload":{"type":"task_complete"')
+        self.assert_open(self.status(), "latest", "2026-01-01T00:00:00+00:00", 2)
+        self.assert_open(self.status("--all")["projects"][0], None, None, None)
+        self.assertEqual(self.state_file.read_bytes(), original)
+        with self.rollout.open("ab") as stream:
+            stream.write(b"malformed\n")
+        self.append(event("turn_aborted", None), event("task_complete", "first", END, error=POLICY_ERROR))
+        self.assert_open(self.status(), None, None, 0)
+        self.append(event("task_started", None, START))
+        self.assert_open(self.status(), None, START, 1)
+        self.append(event("turn_complete", None, END))
+        self.assert_open(self.status(), None, None, 0)
+        self.rollout.unlink()
+        self.assert_open(self.status(), None, None, None)
+        os.mkfifo(self.rollout)
+        self.assert_open(self.status(), None, None, None)
+        self.result(self.watch("--attach-active"), 1, json_output=False)
+        self.assertFalse((self.runtime / ".sidebar_badges").exists())
+
+    def test_no_open_turn_and_conflicting_flags(self):
+        _, stderr = self.result(self.watch("--attach-active"), 1, json_output=False)
+        self.assertIn("No active open turn", stderr)
+        self.assertIn("plain watch", stderr)
+        for flags in (("--from-offset", "0"), ("--resume-inflight",), ("--round-id", "round-001"), ("--reverify-report",)):
+            with self.subTest(flags=flags):
+                _, stderr = self.result(self.watch("--attach-active", *flags), 1, json_output=False)
+                self.assertIn(f"--attach-active cannot be combined with {flags[0]}", stderr)
+
+    def test_attach_unkeyed_turn_ignores_keyed_completion_and_uses_opening_timestamp(self):
+        self.append(event("task_started", None, START), event("task_complete", "foreign", END))
+        follower, state = bridge._open_active_turn_watch(self.rollout, self.home, "fixture-thread")
+        with contextlib.closing(follower):
+            self.append(event("task_complete", None, END))
+            self.assertEqual(follower.wait_for_terminal(state, 1, 0), "task_complete")
+        result = bridge.build_result_summary(
+            project="fixture", thread_id="fixture-thread", rollout_path=self.rollout,
+            mode="watch", round_id=None, dispatch_seq=None, status="task_complete", watch_state=state,
+            task_path=None, report_path=None, report_before_meta=None, git_snapshot={}, watch_elapsed_sec=0,
+        )
+        self.assertEqual((result["turn_id"], result["turn_started_at"], result["elapsed_sec"]), (None, START, 600))
+
+    def test_multiple_anonymous_terminals_settle_their_candidate_group(self):
+        self.append(event("task_started", None, START), event("turn_started", None, START))
+        self.append(event("task_complete", None, END))
+        self.assert_open(self.status(), None, None, 1)
+        _, stderr = self.result(self.watch("--attach-active"), 1, json_output=False)
+        self.assertIn("latest open turn is ambiguous", stderr)
+        self.append(event("turn_complete", None, END))
+        self.assert_open(self.status(), None, None, 0)
+        _, stderr = self.result(self.watch("--attach-active"), 1, json_output=False)
+        self.assertIn("No active open turn", stderr)
+
+    def test_rewritten_anonymous_opening_cannot_match_a_replacement(self):
+        self.append(event("task_started", None, START))
+        inode = self.rollout.stat().st_ino
+        open_follower = bridge.RolloutFollower.open
+
+        def replace_opening(follower, **options):
+            with self.rollout.open("r+b") as stream:
+                stream.truncate(len(stream.readline()))
+            self.append(event("task_started", None, "2026-01-02T00:00:00Z"),
+                        event("task_complete", None, "2026-01-02T00:01:00Z"))
+            self.assertEqual(self.rollout.stat().st_ino, inode)
+            return open_follower(follower, **options)
+
+        with mock.patch.object(bridge.RolloutFollower, "open", replace_opening):
+            follower, state = bridge._open_active_turn_watch(self.rollout, self.home, "fixture-thread")
+        with contextlib.closing(follower), self.assertRaisesRegex(RuntimeError, "selected turn opening changed"):
+            follower.wait_for_terminal(state, 1, 0)
+        self.assertIsNone(state.terminal_event)
+
+    def test_attachment_keeps_scanned_descriptor_through_rotation(self):
+        self.append(event("task_started", "prior", START))
+        boundary = self.rollout.stat().st_size
+        self.append(event("turn_started", "selected", START))
+        rotated = self.rollout.with_suffix(".jsonl.1")
+        open_follower = bridge.RolloutFollower.open
+
+        def rotate(follower, **options):
+            self.append(event("task_complete", "prior", END), event("task_complete", "selected", END))
+            self.rollout.rename(rotated)
+            self.append(event("task_complete", "replacement", END))
+            return open_follower(follower, **options)
+
+        with mock.patch.object(bridge.RolloutFollower, "open", rotate):
+            follower, state = bridge._open_active_turn_watch(self.rollout, self.home, "fixture-thread")
+        with contextlib.closing(follower):
+            self.assertEqual(follower.parsed_offset, boundary)
+            self.assertEqual(state.active_turns, {"prior"})
+            self.assertEqual(follower.wait_for_terminal(state, 1, 0), "task_complete")
+            self.assertEqual(state.terminal_event["payload"]["turn_id"], "selected")
+
+
+class SidebarBadgeTests(LiveWatchFixture):
+    def setUp(self):
+        super().setUp()
+        self.server = self.start_server()
+        self.env.update(
+            CODEX_BRIDGE_SIDEBAR_BADGE="1",
+            ANTIGRAVITY_LS_ADDRESS=self.server.address,
+            ANTIGRAVITY_CSRF_TOKEN="fixture-csrf",
+            ANTIGRAVITY_CONVERSATION_ID=CONVERSATION_ID,
+        )
+        key = hashlib.sha256(CONVERSATION_ID.encode()).hexdigest()
+        self.lease_path = self.runtime / ".sidebar_badges" / f"{key}.json"
+
+    def wait_for_title(self, expected):
+        self.assertTrue(self.server.wait_until(lambda: self.server.title == expected), self.server.requests)
+
+    def wait_for_get(self, count=1):
+        self.assertTrue(self.server.wait_until(lambda: len(self.server.requests) >= count), self.server.requests)
+
+    def test_dispatch_and_watch_running_then_clean_with_protocol_headers(self):
+        self.fixture_queue()
+        self.server.title = ERROR + RUNNING + ERROR + "  Fixture title  "
+        self.server.wrapped = True
+        # A bogus proxy must not receive the loopback request or the CSRF header.
+        proxy = self.start_server()
+        self.env.update(
+            ANTIGRAVITY_LS_ADDRESS=f"localhost:{self.server.server_port}",
+            http_proxy=f"http://{proxy.address}", no_proxy="",
+        )
+        base_title = "  Fixture title  "
+        dispatched = self.dispatch("--timeout", "5")
+        self.wait_for_title(RUNNING + base_title)
+        self.append(event("task_complete", "queued", END))
+        self.assertEqual(self.result(dispatched)["turn_id"], "queued")
+        self.assertEqual(self.server.title, base_title)
+
+        watched = self.watch()
+        self.wait_for_title(RUNNING + base_title)
+        self.append(event("task_complete", "later", END))
+        self.assertEqual(self.result(watched)["turn_id"], "later")
+        self.assertEqual(self.server.updates, [RUNNING + base_title, base_title] * 2)
+        self.assertEqual(proxy.requests, [])
+        for method, headers, body in self.server.requests:
+            self.assertIn(method, ("/product.v1.ConversationService/GetConversation",
+                                   "/product.v1.ConversationService/UpdateConversation"))
+            self.assertEqual(headers["Content-Type"], "application/json")
+            self.assertEqual(headers["Connect-Protocol-Version"], "1")
+            self.assertEqual(headers["x-antigravity-csrf-token"], "fixture-csrf")
+            self.assertEqual(body["conversationId"], CONVERSATION_ID)
+            self.assertEqual(set(body), {"conversationId", "annotations"} if method.endswith("/UpdateConversation")
+                             else {"conversationId"})
+
+    def test_attach_after_policy_error_tracks_only_latest_and_keeps_full_receipt(self):
+        self.append(
+            event("task_started", "stopped", START),
+            event("task_complete", "stopped", END, error=POLICY_ERROR),
+            event("task_started", "older", START),
+            event("turn_started", "resumed", started_at=1767225600),
+        )
+        self.assert_open(self.status(), "resumed", "2026-01-01T00:00:00+00:00", 2)
+        report = self.base / "report.md"
+        child = self.watch("--attach-active", "--report-file", str(report))
+        self.wait_for_title(RUNNING + "Fixture title")
+        with self.server.changed:
+            self.server.title = "新的手动标题  "
+        report.write_text("Synthetic report\n", encoding="utf-8")
+        self.append(
+            event("task_complete", "older", END, error=POLICY_ERROR),
+            event("turn_aborted", "foreign", END),
+            event("turn_complete", "resumed", END, duration_ms=600000),
+        )
+        result = self.result(child)
+        self.assertEqual(self.server.title, "新的手动标题  ")
+        self.assertEqual(result["turn_id"], "resumed")
+        self.assertEqual(result["turn_started_at"], "2026-01-01T00:00:00+00:00")
+        self.assertEqual(result["turn_completed_at"], END)
+        self.assertEqual(result["elapsed_sec"], 600)
+        self.assertEqual(result["duration_ms"], 600000)
+        self.assertLess(result["watch_elapsed_sec"], result["elapsed_sec"])
+        self.assertEqual(result["report_digest"]["sha256"], hashlib.sha256(report.read_bytes()).hexdigest())
+        self.assertIsNone(result["error_code"])
+
+    def test_attach_matches_anonymous_abort_after_other_turn_closes(self):
+        self.append(event("task_started", None, START), event("task_started", "ours", START))
+        child = self.watch("--attach-active")
+        self.wait_for_title(RUNNING + "Fixture title")
+        self.append(event("task_complete", None, END), event("turn_aborted", None, END))
+        result = self.result(child, 4)
+        self.assertEqual((result["status"], result["turn_id"]), ("turn_aborted", "ours"))
+        self.assert_open(self.status(), None, None, 0)
+
+    def test_attach_keeps_unique_abort_when_other_terminal_assignments_are_ambiguous(self):
+        self.append(
+            event("task_started", None, START), event("task_started", None, START),
+            event("task_complete", None, END),
+            event("task_started", None, START), event("task_started", "ours", START),
+        )
+        self.assert_open(self.status(), "ours", START, 3)
+        child = self.watch("--attach-active")
+        self.wait_for_title(RUNNING + "Fixture title")
+        self.append(
+            event("turn_aborted", None, END, reason="Fixture target abort"),
+            event("task_complete", None, END), event("task_complete", None, END),
+        )
+        result = self.result(child, 4)
+        self.assertEqual((result["turn_id"], result["abort_reason"]), ("ours", "Fixture target abort"))
+        self.assert_open(self.status(), None, None, 0)
+
+    def test_task_error_abort_and_timeout_mark_attention(self):
+        outcomes = (
+            (event("task_complete", "ours", END, error=POLICY_ERROR), 8, "task_error"),
+            (event("turn_aborted", "ours", END), 4, "turn_aborted"),
+            (None, 3, "timeout"),
+        )
+        for terminal, code, status in outcomes:
+            with self.subTest(status=status):
+                self.append(event("task_started", "ours", START))
+                child = self.watch("--attach-active", timeout="5" if terminal else "0.7")
+                self.wait_for_title(RUNNING + "Fixture title")
+                if terminal:
+                    self.append(terminal)
+                result = self.result(child, code)
+                self.assertEqual(result["status"], status)
+                self.assertEqual(result["turn_id"], "ours")
+                self.assertEqual(result["turn_started_at"], START)
+                self.assertEqual(result["error_code"], "cyber_policy" if code == 8 else None)
+                self.assertEqual(result["error_message"], POLICY_ERROR["message"] if code == 8 else None)
+                self.assertEqual(self.server.title, ERROR + "Fixture title")
+
+    def test_cancel_signals_clear_badge_before_process_exits(self):
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=sig):
+                child = self.watch()
+                self.wait_for_title(RUNNING + "Fixture title")
+                child.send_signal(sig)
+                self.assertEqual(self.result(child, 128 + sig, json_output=False), ("", ""))
+                self.assertEqual(self.server.title, "Fixture title")
+                self.assertEqual(json.loads(self.lease_path.read_text()), {})
+
+    def test_sigterm_during_cleanup_clears_instead_of_leaving_green_or_red(self):
+        cleanup_get = threading.Event()
+        allow_reply = threading.Event()
+        original = ConversationHandler.do_POST
+
+        def delay_cleanup(handler):
+            if handler.path.endswith("/GetConversation") and len(self.server.requests) == 2:
+                cleanup_get.set()
+                allow_reply.wait(4)
+            return original(handler)
+
+        with mock.patch.object(ConversationHandler, "do_POST", delay_cleanup):
+            try:
+                child = self.watch()
+                self.wait_for_title(RUNNING + "Fixture title")
+                self.append(event("turn_aborted", "ours", END))
+                self.assertTrue(cleanup_get.wait(3))
+                child.send_signal(signal.SIGTERM)
+                time.sleep(0.32)
+                allow_reply.set()
+                stdout, stderr = self.result(child, 143, json_output=False)
+            finally:
+                allow_reply.set()
+        self.assertEqual(stderr, "")
+        self.assertEqual(json.loads(stdout)["status"], "turn_aborted")
+        self.assertEqual(self.server.updates, [RUNNING + "Fixture title", "Fixture title"])
+        self.assertEqual(json.loads(self.lease_path.read_text()), {})
+
+    def test_slow_sidebar_does_not_hold_up_timeout_receipt(self):
+        request_seen = threading.Event()
+        allow_reply = threading.Event()
+        original = ConversationHandler.do_POST
+
+        def delay(handler):
+            request_seen.set()
+            allow_reply.wait(4)
+            return original(handler)
+
+        with mock.patch.object(ConversationHandler, "do_POST", delay):
+            try:
+                child = self.watch(timeout="0.35")
+                self.assertTrue(request_seen.wait(3))
+                stdout, stderr = child.communicate(timeout=1.25)
+                self.assertEqual(child.returncode, 3, (stdout, stderr))
+                self.assertEqual(stderr, "")
+                receipt = json.loads(stdout)
+                self.assertEqual(receipt["status"], "timeout")
+                self.assertLess(receipt["watch_elapsed_sec"], 1.25)
+            finally:
+                allow_reply.set()
+        self.assertEqual(self.server.updates, [])
+
+    def test_two_watchers_and_a_dead_pid(self):
+        self.lease_path.parent.mkdir()
+        exited = subprocess.Popen(["/usr/bin/true"])
+        self.assertEqual(exited.wait(timeout=2), 0)
+        self.lease_path.write_text(json.dumps({"dead-token": exited.pid}))
+        self.append(event("task_started", "first", START))
+        first = self.watch("--attach-active")
+        self.wait_for_title(RUNNING + "Fixture title")
+        self.append(event("turn_started", "second", START))
+        second = self.watch("--attach-active")
+        self.wait_for_get(3)  # The second watcher registered before performing its initial Get.
+        self.assertEqual(set(json.loads(self.lease_path.read_text()).values()), {first.pid, second.pid})
+        self.append(event("task_complete", "first", END, error=POLICY_ERROR))
+        self.assertEqual(self.result(first, 8)["turn_id"], "first")
+        self.assertEqual(self.server.title, RUNNING + "Fixture title")
+        self.assertEqual(list(json.loads(self.lease_path.read_text()).values()), [second.pid])
+        self.append(event("task_complete", "second", END))
+        self.assertEqual(self.result(second)["turn_id"], "second")
+        self.assertEqual(self.server.updates, [RUNNING + "Fixture title", "Fixture title"])
+
+    def test_untitled_skips_updates(self):
+        requests_before = 0
+        for original in (None, "  "):
+            with self.subTest(title=original):
+                self.server.title = original
+                child = self.watch()
+                self.wait_for_get(requests_before + 1)
+                self.append(event("task_complete", "manual", END))
+                self.result(child)
+                self.assertEqual(self.server.updates, [])
+                self.assertEqual(self.server.title, original)
+                requests_before = len(self.server.requests)
+
+    def test_skips_dispatch_preview_no_wait_and_cached_receipt(self):
+        self.fixture_queue()
+        self.result(self.dispatch("--dry-run"))
+        self.result(self.dispatch("--no-wait"))
+        self.append(event("task_complete", "queued", END))
+        self.result(self.watch("--resume-inflight", "--no-sidebar-badge"))
+        for options in ((), ("--reverify-report",)):
+            self.result(self.watch("--resume-inflight", "--round-id", "round-001", *options))
+        self.assertEqual(self.server.requests, [])
+        self.assertFalse(self.lease_path.parent.exists())
+
+    def test_disables_and_unusable_lease_directory_preserve_watch_timeout(self):
+        for value in ("0", "FALSE", "No", "off"):
+            self.assertEqual(self.result(self.watch(timeout="0.08", CODEX_BRIDGE_SIDEBAR_BADGE=value), 3)["status"],
+                             "timeout")
+        self.assertEqual(self.result(self.watch("--no-sidebar-badge", timeout="0.08"), 3)["status"], "timeout")
+        self.lease_path.parent.write_text("Fixture occupied path")
+        self.assertEqual(self.result(self.watch(timeout="0.08"), 3)["status"], "timeout")
+        self.assertEqual(self.server.requests, [])
+
+    def test_rejects_non_loopback_and_invalid_addresses_before_building_an_opener(self):
+        args = bridge.build_parser().parse_args(["watch", "--project", "fixture"])
+        for address in ("192.0.2.1:443", "localhost.example:80", "127.0.0.1:80@localhost:81", "localhost:65536",
+                        "127.1:80", "[::1]:0", "http://localhost:80", "localhost:80/"):
+            with self.subTest(address=address):
+                env = {**self.env, "ANTIGRAVITY_LS_ADDRESS": address}
+                with mock.patch.dict(os.environ, env), mock.patch.object(bridge.request, "build_opener") as opener:
+                    with bridge._sidebar_badge_wait(args, None) as badge:
+                        self.assertIsNone(badge)
+                    opener.assert_not_called()
+
+    def test_refuses_redirect_and_http_errors_do_not_fail_dispatch(self):
+        redirect_target = self.start_server()
+        self.server.reply_status = 302
+        self.server.redirect_url = f"http://{redirect_target.address}/redirect"
+        child = self.watch()
+        self.wait_for_get()
+        self.append(event("task_complete", "manual", END))
+        self.result(child)
+        self.assertEqual(redirect_target.requests, [])
+
+        self.fixture_queue()
+        self.server.reply_status = 500
+        self.server.redirect_url = None
+        requests_before = len(self.server.requests)
+        child = self.dispatch("--timeout", "5")
+        self.wait_for_get(requests_before + 1)
+        self.append(event("task_complete", "queued", END))
+        self.assertEqual(self.result(child)["status"], "task_complete")
+        self.assertEqual(self.server.updates, [])
+
+    def test_unreachable_badge_endpoint_does_not_fail_watch(self):
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            address = f"127.0.0.1:{reserved.getsockname()[1]}"
+            child = self.watch(timeout="0.2", ANTIGRAVITY_LS_ADDRESS=address)
+            self.assertEqual(self.result(child, 3)["status"], "timeout")
+        self.assertEqual(self.server.requests, [])

@@ -65,6 +65,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import uuid
@@ -74,6 +75,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator, Literal, Optional, Protocol
+from urllib import request
 from urllib.parse import quote, urlencode
 
 try:
@@ -81,7 +83,12 @@ try:
 except ImportError:  # Python 3.10
     tomllib = None
 
-BRIDGE_VERSION = "2.2.3"
+BRIDGE_VERSION = "2.2.4"
+SIDEBAR_BADGE_RUNNING = "🟢 "
+SIDEBAR_BADGE_ERROR = "🔴 "
+_SIDEBAR_REQUEST_TIMEOUT = 1.5
+_SIDEBAR_FINISH_GRACE = 0.25
+_SIDEBAR_RESPONSE_LIMIT = 1024 * 1024
 _SELF_ARCHIVE_LINEAGE_COLUMNS = {"parent_thread_id", "child_thread_id", "status"}
 
 # Default paths
@@ -1788,6 +1795,177 @@ class ChunkLineSplitter:
             yield line
 
 
+# ---- Antigravity Sidebar Status ----
+
+
+class _NoSidebarRedirects(request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class _SidebarBadge:
+    def __init__(self, root: Path, address: str, csrf: str, conversation_id: str) -> None:
+        self.url = f"http://{address}/product.v1.ConversationService/"
+        self.csrf = csrf
+        self.conversation_id = conversation_id
+        self.directory = root / ".sidebar_badges"
+        key = hashlib.sha256(conversation_id.encode("utf-8")).hexdigest()
+        self.lock_path = self.directory / f"{key}.lock"
+        self.lease_path = self.directory / f"{key}.json"
+        self.lease_token = uuid.uuid4().hex
+        self.exit_code = 1
+        self.finished = threading.Event()
+        self.worker = threading.Thread(target=self._manage_lease, daemon=True)
+        self.opener = request.build_opener(request.ProxyHandler({}), _NoSidebarRedirects())
+
+    def begin(self) -> None:
+        with contextlib.suppress(Exception):
+            self.worker.start()
+
+    def finish(self) -> None:
+        self.finished.set()
+        if self.worker.ident is not None:
+            # Responsive loopback peers can clear the badge before return. Never wait
+            # out a stalled HTTP request or lease lock on the command's exit path.
+            self.worker.join(_SIDEBAR_FINISH_GRACE)
+            # Give a user cancellation already in progress one request timeout to
+            # restore the clean title, including a signal delivered during the first join.
+            if self.worker.is_alive() and self.exit_code in (130, 143):
+                self.worker.join(_SIDEBAR_REQUEST_TIMEOUT)
+
+    def _post(self, method: str, **payload: Any) -> Any:
+        body = json.dumps({"conversationId": self.conversation_id, **payload}).encode("utf-8")
+        req = request.Request(self.url + method, data=body, headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": self.csrf,
+        })
+        with self.opener.open(req, timeout=_SIDEBAR_REQUEST_TIMEOUT) as response:
+            if method == "GetConversation":
+                data = response.read(_SIDEBAR_RESPONSE_LIMIT + 1)
+                if len(data) <= _SIDEBAR_RESPONSE_LIMIT:
+                    return json.loads(data)
+
+    def _set_prefix(self, *, running: bool, entering: bool = False) -> None:
+        conversation = self._post("GetConversation")
+        if not isinstance(conversation, dict):
+            return
+        annotations = conversation.get("annotations")
+        if not isinstance(annotations, dict):
+            wrapped = conversation.get("conversation")
+            annotations = wrapped.get("annotations") if isinstance(wrapped, dict) else None
+        title = annotations.get("title") if isinstance(annotations, dict) else None
+        if not isinstance(title, str):
+            return
+        if entering and self.finished.is_set():
+            return
+        base = title
+        while base.startswith((SIDEBAR_BADGE_RUNNING, SIDEBAR_BADGE_ERROR)):
+            base = base.removeprefix(SIDEBAR_BADGE_RUNNING).removeprefix(SIDEBAR_BADGE_ERROR)
+        if not base.strip():
+            return
+        prefix = SIDEBAR_BADGE_RUNNING if running else (
+            SIDEBAR_BADGE_ERROR if 1 <= self.exit_code <= 8 else ""
+        )
+        if prefix + base != title:
+            self._post("UpdateConversation", annotations={"title": prefix + base})
+            if prefix == SIDEBAR_BADGE_ERROR and self.exit_code in (130, 143):
+                self._set_prefix(running=False)
+
+    def _live_leases(self) -> dict[str, int]:
+        live = {}
+        for token, pid in (_read_runtime_json(self.lease_path) or {}).items():
+            if type(pid) is not int or pid <= 0:
+                continue
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            except PermissionError:
+                pass
+            live[token] = pid
+        return live
+
+    def _manage_lease(self) -> None:
+        registered = False
+        try:
+            self.directory.mkdir(mode=0o700, exist_ok=True)
+            _check_path_type(self.directory, directory=True)
+            with _file_lock(self.lock_path, create=True):
+                if self.finished.is_set():
+                    return
+                leases = self._live_leases()
+                leases[self.lease_token] = os.getpid()
+                registered = True  # An atomic write can fail after publishing the lease.
+                _write_json_atomic(self.lease_path, leases)
+                self._set_prefix(running=True, entering=True)
+        except Exception:
+            pass
+        finally:
+            if registered:
+                self.finished.wait()
+                with contextlib.suppress(Exception), _file_lock(self.lock_path, create=True):
+                    leases = self._live_leases()
+                    if leases.pop(self.lease_token, None) is None:
+                        return
+                    _write_json_atomic(self.lease_path, leases)
+                    self._set_prefix(running=bool(leases))
+
+
+def _exit_on_signal(signum: int, _frame: Any) -> None:
+    raise SystemExit(128 + signum)
+
+
+@contextlib.contextmanager
+def _sidebar_badge_wait(args: argparse.Namespace, deadline: Optional[float]) -> Iterator[Optional[_SidebarBadge]]:
+    badge = None
+    if deadline is None and not getattr(args, "no_sidebar_badge", False):
+        setting = os.environ.get("CODEX_BRIDGE_SIDEBAR_BADGE", "").strip().casefold()
+        address = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "")
+        csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "")
+        cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+        endpoint = re.fullmatch(r"(127[.]0[.]0[.]1|localhost|\[::1\]):([0-9]{1,5})", address, re.IGNORECASE | re.ASCII)
+        if setting not in {"0", "false", "no", "off"} and csrf and cid and endpoint:
+            host, port = endpoint.groups()
+            if 0 < int(port) < 65536:
+                # Pin localhost to loopback even if the system's name resolution is overridden.
+                host = "127.0.0.1" if host.lower() == "localhost" else host
+                with contextlib.suppress(Exception):
+                    badge = _SidebarBadge(args.bridges_dir, f"{host}:{port}", csrf, cid)
+    if badge is None:
+        yield None
+        return
+
+    finishing = False
+    deferred_exit = None
+
+    def on_cancel(signum: int, frame: Any) -> None:
+        nonlocal deferred_exit
+        if not finishing:
+            _exit_on_signal(signum, frame)
+        deferred_exit = badge.exit_code = 128 + signum
+
+    with contextlib.ExitStack() as cleanup:
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                previous = signal.signal(sig, on_cancel)
+                cleanup.callback(signal.signal, sig, previous)
+        try:
+            yield badge
+        except KeyboardInterrupt:
+            badge.exit_code = 130
+            raise
+        except SystemExit as exc:
+            badge.exit_code = exc.code if isinstance(exc.code, int) else 1
+            raise
+        finally:
+            finishing = True
+            with contextlib.suppress(Exception):
+                badge.finish()
+            if deferred_exit is not None:
+                raise SystemExit(deferred_exit)
+
+
 # ---- Rollout Event Parsing, Pre-Offset State Recovery & kqueue Watcher ----
 
 
@@ -1863,63 +2041,200 @@ def _rollout_timestamp(iso_timestamp: Any, epoch: Any) -> Optional[str]:
         return None
 
 
+def _rollout_turn_events(fd: int, limit: int) -> Iterator[tuple[int, dict[str, Any], str, bytes]]:
+    """Stream complete lifecycle events in a fixed prefix of an open rollout."""
+    splitter = ChunkLineSplitter()
+    read_offset = line_offset = 0
+    while read_offset < limit:
+        chunk = os.pread(fd, min(131072, limit - read_offset), read_offset)
+        if not chunk:
+            raise OSError("Rollout was truncated during the scan.")
+        read_offset += len(chunk)
+        for line, length in splitter.feed_with_lengths(chunk):
+            offset, line_offset = line_offset, line_offset + length
+            if not any(event in line for event in (
+                b"task_started", b"turn_started", b"task_complete", b"turn_complete", b"turn_aborted",
+            )):
+                continue
+            try:
+                obj = json.loads(line.decode("utf-8", errors="replace"))
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(obj, dict) or obj.get("type") != "event_msg":
+                continue
+            payload = obj.get("payload")
+            event = _rollout_event_type(payload.get("type")) if isinstance(payload, dict) else None
+            if event == "task_started" or event in _ROLLOUT_TERMINAL_EVENTS:
+                yield offset, obj, event, line
+
+
+@contextlib.contextmanager
+def _open_rollout_snapshot(path: Path) -> Iterator[tuple[int, int]]:
+    # O_NONBLOCK prevents a FIFO or device substituted at the path from hanging discovery.
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Rollout must be a readable regular file: {path}")
+        yield fd, info.st_size
+    finally:
+        os.close(fd)
+
+
+@dataclass(frozen=True)
+class _OpenRolloutTurn:
+    turn_id: Optional[str]
+    start_offset: int
+    started_at: Optional[str]
+    opening_sha256: str
+
+
+class _OpenRolloutHistory:
+    def __init__(self) -> None:
+        # Identified turns use their ID. Anonymous openings get consecutive integer keys.
+        self.active: dict[str | int, _OpenRolloutTurn] = {}
+        self.pending: list[tuple[dict[str, Any], set[str | int]]] = []
+        self.next_anonymous = 0
+
+    @property
+    def count(self) -> int:
+        return len(self.active) - len(self.pending)
+
+    def latest(self) -> Optional[_OpenRolloutTurn]:
+        if not self.active:
+            return None
+        key = next(reversed(self.active))
+        if any(key in candidates for _, candidates in self.pending):
+            return None
+        return self.active[key]
+
+    def start(self, obj: dict[str, Any], offset: int = 0, line: bytes = b"") -> Optional[str | int]:
+        payload = obj["payload"]
+        turn_id = payload.get("turn_id")
+        if turn_id is None or turn_id == "":
+            turn_id = None
+            key = self.next_anonymous
+            self.next_anonymous += 1
+        elif isinstance(turn_id, str):
+            key = turn_id
+        else:
+            return None
+        if key not in self.active:
+            self.active[key] = _OpenRolloutTurn(
+                turn_id, offset, _rollout_timestamp(obj.get("timestamp"), payload.get("started_at")),
+                hashlib.sha256(line).hexdigest() if line else "",
+            )
+        return key
+
+    def close(self, obj: dict[str, Any], event: str) -> dict[str | int, Optional[dict[str, Any]]]:
+        turn_id = obj["payload"].get("turn_id")
+        if turn_id is None or turn_id == "":
+            candidates = (
+                set(self.active) if event == "turn_aborted"
+                else {key for key in self.active if isinstance(key, int)}
+            )
+        elif isinstance(turn_id, str) and turn_id in self.active:
+            candidates = {turn_id}
+        else:
+            return {}
+        if len(candidates) == 1:
+            key = next(iter(candidates))
+            del self.active[key]
+            return {key: obj, **self._resolve_pending()}
+        if candidates:
+            self.pending.append((obj, candidates))
+            return self._resolve_pending()
+        return {}
+
+    def _terminal_path(
+        self, event_index: int, matched: dict[str | int, int], freed_key: Optional[str | int] = None,
+    ) -> tuple[list[tuple[int, str | int]], bool]:
+        """Find an alternating path to an unmatched turn or back to the freed turn."""
+        frontier = [event_index]
+        previous: dict[int, tuple[int, str | int]] = {}
+        can_reassign = False
+        for index in frontier:
+            for key in self.pending[index][1]:
+                if key == freed_key:
+                    # The original pairing is excluded. A different event can end
+                    # the path at this key, assigning it a different terminal.
+                    can_reassign |= index != event_index
+                    continue
+                owner = matched.get(key)
+                if owner is None:
+                    path = [(index, key)]
+                    while index != event_index:
+                        index, key = previous[index]
+                        path.append((index, key))
+                    return path, can_reassign
+                if owner != event_index and owner not in previous:
+                    previous[owner] = (index, key)
+                    frontier.append(owner)
+        return [], can_reassign
+
+    def _resolve_pending(self) -> dict[str | int, Optional[dict[str, Any]]]:
+        for _, candidates in self.pending:
+            candidates.intersection_update(self.active)
+
+        matched: dict[str | int, int] = {}
+        for index in range(len(self.pending)):
+            path, _ = self._terminal_path(index, matched)
+            for event_index, key in path:
+                matched[key] = event_index
+
+        # For each tentative pair, ask whether reassigning its terminal can
+        # leave that turn open or assign it a different terminal. The decisions
+        # depend on all valid pairings, irrespective of the initial matching.
+        closed: dict[str | int, Optional[dict[str, Any]]] = {}
+        unresolved_events = set(matched.values())
+        for key, index in matched.items():
+            path, can_reassign = self._terminal_path(index, matched, freed_key=key)
+            if not path:
+                closed[key] = None if can_reassign else self.pending[index][0]
+                unresolved_events.discard(index)
+        for key in closed:
+            del self.active[key]
+        self.pending = [entry for index, entry in enumerate(self.pending) if index in unresolved_events]
+        return closed
+
+
+def _scan_open_rollout_turns(fd: int, limit: int) -> _OpenRolloutHistory:
+    history = _OpenRolloutHistory()
+    for offset, obj, event, line in _rollout_turn_events(fd, limit):
+        if event == "task_started":
+            history.start(obj, offset, line)
+        else:
+            history.close(obj, event)
+    return history
+
+
 def scan_history_state_before_offset(
     rollout_path: Path, limit_offset: int, *, fd: Optional[int] = None,
 ) -> tuple[set[str], list[tuple[dict[str, Any], set[str]]]]:
-    """
-    O(N) streaming scan of complete lines in rollout bytes [0, limit_offset) to reconstruct
-    BOTH `active_turns` AND unresolved `pending_null_aborts` right up to `limit_offset`.
-    """
+    """Reconstruct keyed turns and unresolved anonymous aborts strictly before the cursor."""
     active: set[str] = set()
     pending_null_aborts: list[tuple[dict[str, Any], set[str]]] = []
     if limit_offset <= 0:
         return active, pending_null_aborts
-    splitter = ChunkLineSplitter()
     try:
-        with (open(rollout_path, "rb") if fd is None else os.fdopen(os.dup(fd), "rb")) as f:
-            f.seek(0)
-            bytes_left = limit_offset
-            while bytes_left > 0:
-                chunk = f.read(min(131072, bytes_left))
-                if not chunk:
-                    break
-                bytes_left -= len(chunk)
-                for raw_line in splitter.feed(chunk):
-                    if (
-                        b"task_started" not in raw_line
-                        and b"turn_started" not in raw_line
-                        and b"task_complete" not in raw_line
-                        and b"turn_complete" not in raw_line
-                        and b"turn_aborted" not in raw_line
-                    ):
-                        continue
-                    try:
-                        obj = json.loads(raw_line.decode("utf-8", errors="replace"))
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(obj, dict) or obj.get("type") != "event_msg":
-                        continue
-                    pl = obj.get("payload")
-                    if not isinstance(pl, dict):
-                        continue
-                    pt = _rollout_event_type(pl.get("type"))
-                    tid = pl.get("turn_id")
-                    if pt == "task_started" and isinstance(tid, str):
-                        active.add(tid)
-                    elif pt == "task_complete" and isinstance(tid, str):
-                        active.discard(tid)
-                        _prune_history_abort_snapshots(pending_null_aborts, tid, active)
-                    elif pt == "turn_aborted":
-                        if isinstance(tid, str):
-                            active.discard(tid)
-                            _prune_history_abort_snapshots(pending_null_aborts, tid, active)
-                        elif len(active) == 1:
-                            active.clear()
-                            pending_null_aborts.clear()
-                        elif len(active) > 1:
-                            pending_null_aborts.append((obj, set(active)))
+        with contextlib.ExitStack() as cleanup:
+            if fd is None:
+                fd, _ = cleanup.enter_context(_open_rollout_snapshot(rollout_path))
+            for _, obj, event, _ in _rollout_turn_events(fd, limit_offset):
+                tid = obj["payload"].get("turn_id")
+                if event == "task_started" and isinstance(tid, str):
+                    active.add(tid)
+                elif event in _ROLLOUT_TERMINAL_EVENTS and isinstance(tid, str):
+                    active.discard(tid)
+                    _prune_history_abort_snapshots(pending_null_aborts, tid, active)
+                elif event == "turn_aborted":
+                    if len(active) == 1:
+                        active.clear()
+                        pending_null_aborts.clear()
+                    elif len(active) > 1:
+                        pending_null_aborts.append((obj, set(active)))
     except OSError:
-        return active, pending_null_aborts
+        pass
     return active, pending_null_aborts
 
 
@@ -1989,6 +2304,9 @@ class TurnWatchState:
     terminal_event: Optional[dict[str, Any]] = None
     terminal_status: Optional[str] = None  # A member of TERMINAL_STATUSES.
     standalone_abort_turn_id: Optional[str] = None
+    attached_turn: Optional[_OpenRolloutTurn] = None
+    attached_history: Optional[_OpenRolloutHistory] = None
+    attached_key: Optional[str | int] = None
     checkpoint_warning: Optional[str] = None
     queued_message_id: Optional[str] = None
 
@@ -2038,6 +2356,8 @@ class TurnWatchState:
 
     def lose_cursor(self) -> None:
         """Keep explicit evidence when an in-place rewrite removes the verified timeline."""
+        if self.attached_turn is not None:
+            raise RuntimeError("The attached rollout history changed. Retry watch --attach-active.")
         remembered = self.target_turn_id or self.remembered_turn_id
         self.remembered_turn_id = remembered
         self.target_turn_id = self.tentative_turn_id = None
@@ -2154,6 +2474,38 @@ def _resolve_pending_null_aborts(st: TurnWatchState, resolved_tid: str) -> bool:
     return False
 
 
+def _process_attached_turn_event(obj: dict[str, Any], event: str, st: TurnWatchState) -> bool:
+    history = st.attached_history
+    assert history is not None and st.attached_turn is not None
+    if event == "task_started":
+        key = history.start(obj)
+        if isinstance(key, str):
+            st.active_turns.add(key)
+        if st.attached_key is None:
+            # The follower has verified this opening record against discovery.
+            st.attached_key = key
+            first = st.attached_turn
+            if first.turn_id is not None and first.started_at is not None:
+                st.turn_start_times[first.turn_id] = first.started_at
+        return False
+    if st.requires_explicit_abort and obj["payload"].get("turn_id") in (None, ""):
+        return False
+    closures = history.close(obj, event)
+    st.active_turns.difference_update(closures)
+    if st.attached_key not in closures:
+        return False
+    terminal = closures[st.attached_key]
+    if terminal is None:
+        raise RuntimeError("The attached turn closed without a uniquely attributable terminal event.")
+    payload = terminal["payload"]
+    st.terminal_event = terminal
+    st.terminal_status = (
+        "turn_aborted" if _rollout_event_type(payload.get("type")) == "turn_aborted"
+        else _task_completion_status(payload)
+    )
+    return True
+
+
 def process_rollout_object(obj: Any, st: TurnWatchState) -> bool:
     """
     Process a single parsed JSONL object from Codex rollout.
@@ -2177,6 +2529,8 @@ def process_rollout_object(obj: Any, st: TurnWatchState) -> bool:
     ptype = payload.get("type")
     if top_type == "event_msg":
         ptype = _rollout_event_type(ptype)
+        if st.attached_history is not None and (ptype == "task_started" or ptype in _ROLLOUT_TERMINAL_EVENTS):
+            return _process_attached_turn_event(obj, ptype, st)
 
     if top_type == "event_msg" and ptype == "task_started":
         turn_id = payload.get("turn_id")
@@ -2458,10 +2812,17 @@ class RolloutFollower:
         self.repeated_live_prefix: Optional[dict[str, Any]] = None
         self.directory_mtime_ns: Optional[int] = None
         self.watcher: Optional[FileWatcher] = None
+        self.replay_opening: Optional[_OpenRolloutTurn] = None
 
-    def open(self) -> None:
+    def open(self, *, snapshot_fd: Optional[int] = None) -> None:
         self.watcher = KqueueWatcher()
         self.directory_mtime_ns = self._live_directory_mtime()
+        if snapshot_fd is not None:
+            if not verify_fd_fingerprint(snapshot_fd, self.expected_fingerprint):
+                raise RuntimeError("The rollout changed during attachment. Retry watch --attach-active.")
+            self._attach_open_fd(os.dup(snapshot_fd), self.live_path)
+            self.boundary_verified = True
+            return
         if self.expected_fingerprint:
             matched = self._open_matching_cursor(
                 [self.live_path], self.offset, self.expected_fingerprint, allow_copy=False,
@@ -2784,13 +3145,21 @@ class RolloutFollower:
                 remaining -= len(data)
                 advanced = True
                 for raw_line, consumed_bytes in self.splitter.feed_with_lengths(data):
+                    if self.replay_opening is not None:
+                        opening = self.replay_opening
+                        if (
+                            self.parsed_offset != opening.start_offset
+                            or hashlib.sha256(raw_line).hexdigest() != opening.opening_sha256
+                        ):
+                            raise RuntimeError("The selected turn opening changed. Retry watch --attach-active.")
+                        self.replay_opening = None
                     self.parsed_offset += consumed_bytes
                     raw_line = raw_line.strip()
                     if not raw_line:
                         continue
                     try:
                         obj = json.loads(raw_line.decode("utf-8", errors="replace"))
-                    except json.JSONDecodeError:
+                    except (ValueError, RecursionError):
                         continue
                     if self.explicit_terminal_only is None or _is_explicit_terminal(obj, self.explicit_terminal_only):
                         yield obj
@@ -2959,6 +3328,7 @@ class RolloutFollower:
         dispatch_phase: str = "queued",
         on_checkpoint: Optional[Callable[[dict[str, Any]], None]] = None,
         queue_probe: Optional[Callable[[], tuple[str, Optional[str]]]] = None,
+        on_wait: Optional[Callable[[], None]] = None,
     ) -> str:
         """
         Block via macOS kqueue until terminal event, watchdog failure, or timeout.
@@ -3134,6 +3504,9 @@ class RolloutFollower:
             if self.pending_reopen:
                 wait_slice = min(wait_slice, 0.5)
 
+            if on_wait is not None:
+                on_wait()
+                on_wait = None
             try:
                 events = self.watcher.wait(wait_slice)
             except InterruptedError:
@@ -3218,11 +3591,12 @@ def build_result_summary(
         note = _interpret_status_note(
             status=status, project=project, error_code=error_code, error_message=error_message,
         )
-    turn_id = term_payload.get("turn_id") or watch_state.target_turn_id
+    attached = watch_state.attached_turn
+    turn_id = term_payload.get("turn_id") or watch_state.target_turn_id or (attached.turn_id if attached else None)
     timing_turn_id = turn_id or watch_state.standalone_abort_turn_id
     turn_started_at = watch_state.turn_start_times.get(timing_turn_id) if isinstance(timing_turn_id, str) else None
     if turn_started_at is None:
-        turn_started_at = _rollout_timestamp(None, term_payload.get("started_at"))
+        turn_started_at = (attached.started_at if attached else None) or _rollout_timestamp(None, term_payload.get("started_at"))
     turn_completed_at = _rollout_timestamp(terminal_event.get("timestamp"), term_payload.get("completed_at"))
 
     report_exists, report_updated, report_text, report_after_meta = evaluate_report_freshness(
@@ -7567,11 +7941,17 @@ def _status_summary(state: dict[str, Any], codex_home_arg: Optional[str], *, liv
         except (OSError, RuntimeError, ValueError):
             lock_st = "probe_failed"
     rollout_size = None
+    open_turn_count = None
+    latest_turn = None
     if rpath is not None:
-        try:
+        with contextlib.suppress(OSError):
             rollout_size = rpath.stat().st_size
-        except OSError:
-            pass
+        with contextlib.suppress(OSError, ValueError):
+            rollout = _resolve_rollout_path(codex_home, tid, raw_rollout) if tid else rpath
+            with _open_rollout_snapshot(rollout) as (fd, size):
+                history = _scan_open_rollout_turns(fd, size)
+            open_turn_count = history.count
+            latest_turn = history.latest()
     eligible, path, reason = None, None, None
     if live and root is not None:
         try:
@@ -7591,6 +7971,9 @@ def _status_summary(state: dict[str, Any], codex_home_arg: Optional[str], *, liv
         "rollout_path": raw_rollout,
         "rollout_exists": rollout_size is not None if live else None,
         "rollout_size_bytes": rollout_size,
+        "active_turn_id": latest_turn.turn_id if latest_turn else None,
+        "active_turn_started_at": latest_turn.started_at if latest_turn else None,
+        "active_turn_count": open_turn_count,
         "desktop_lock_state": lock_st,
         "desktop_lock_active": lock_st == "active" if live or lock_st in ("idle", "active") else None,
         "queue_db_available": q_ok if live else None,
@@ -8348,6 +8731,32 @@ def _capture_rollout_boundary(
         return offset, fingerprint, active, pending
 
 
+def _open_active_turn_watch(
+    rollout_path: Path, codex_home: Path, thread_id: str,
+) -> tuple[RolloutFollower, TurnWatchState]:
+    with _open_rollout_snapshot(rollout_path) as (fd, size):
+        history = _scan_open_rollout_turns(fd, size)
+        if not history.count:
+            raise RuntimeError("No active open turn found in the rollout. Use plain watch to wait for a future turn.")
+        turn = history.latest()
+        if turn is None:
+            raise RuntimeError("The latest open turn is ambiguous. Use plain watch or retry after the rollout clarifies.")
+        start_fp = compute_fd_fingerprint(fd, turn.start_offset)
+        prior = _scan_open_rollout_turns(fd, turn.start_offset)
+        watch_state = TurnWatchState(
+            target_turn_id=turn.turn_id, attached_turn=turn, attached_history=prior,
+            active_turns={key for key in prior.active if isinstance(key, str)},
+        )
+        follower = RolloutFollower(rollout_path, turn.start_offset, codex_home, thread_id, expected_fingerprint=start_fp)
+        follower.replay_opening = turn
+        try:
+            follower.open(snapshot_fd=fd)
+        except BaseException:
+            follower.close()
+            raise
+    return follower, watch_state
+
+
 def _queue_command_rejected(result: subprocess.CompletedProcess[str], thread_id: str) -> bool:
     """Recognize deterministic refusals from a failed Codex queue subprocess."""
     if result.returncode <= 0 or (result.stdout or "").strip():
@@ -8737,17 +9146,14 @@ def _run_dispatch(
         thread_id,
         expected_fingerprint=start_fp,
     )
-    follower.open()
     queued_msg_id: Optional[str] = None
     effective_phase = "intent"
 
-    def _handle_sigterm(signum: int, _frame: Any) -> None:
-        follower.close()
-        sys.exit(128 + signum)
-
-    previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
-
-    try:
+    with contextlib.ExitStack() as cleanup:
+        cleanup.callback(follower.close)
+        follower.open()
+        previous_sigterm = signal.signal(signal.SIGTERM, _exit_on_signal)
+        cleanup.callback(signal.signal, signal.SIGTERM, previous_sigterm)
         cmd = [codex_bin, "queue", "--thread", thread_id, "--message", trigger_msg]
         if args.allow_resume:
             cmd.append("--resume")
@@ -8860,7 +9266,9 @@ def _run_dispatch(
             requires_explicit_abort=not follower.boundary_verified,
         )
         on_cp = _make_checkpoint_callback(bridges_dir, args.project, round_id, rdir, run_token)
+        badge = cleanup.enter_context(_sidebar_badge_wait(args, deadline))
         status = follower.wait_for_terminal(
+            on_wait=badge.begin if badge else None,
             watch_state=watch_state,
             timeout_sec=_relay_wait_budget(deadline, args.timeout),
             start_timeout_sec=args.start_timeout,
@@ -8922,10 +9330,10 @@ def _run_dispatch(
             print(json.dumps(final_result, ensure_ascii=False, indent=2))
         else:
             print_result_for_agent(final_result, result_path)
-        return _exit_code_for_result(final_result)
-    finally:
-        follower.close()
-        signal.signal(signal.SIGTERM, previous_sigterm)
+        code = _exit_code_for_result(final_result)
+        if badge is not None:
+            badge.exit_code = code
+        return code
 
 
 def _interpret_status_note(
@@ -9139,6 +9547,14 @@ def _observe_round_queue(
 def cmd_watch(args: argparse.Namespace, *, deadline: Optional[float] = None) -> int:
     started_monotonic = time.monotonic()
     bridges_dir = args.bridges_dir
+    attach_active = getattr(args, "attach_active", False)
+    if attach_active:
+        for option, enabled in (
+            ("--resume-inflight", args.resume_inflight), ("--round-id", args.round_id is not None),
+            ("--reverify-report", args.reverify_report), ("--from-offset", args.from_offset is not None),
+        ):
+            if enabled:
+                raise ValueError(f"watch --attach-active cannot be combined with {option}.")
     if args.round_id is not None and not args.resume_inflight:
         raise ValueError("watch --round-id requires --resume-inflight.")
 
@@ -9221,7 +9637,8 @@ def cmd_watch(args: argparse.Namespace, *, deadline: Optional[float] = None) -> 
         thread_id = state["thread_id"]
         repo_path = state.get("repo_path")
         rollout_path = _resolve_rollout_path(codex_home, thread_id, state["rollout_path"])
-        start_offset, start_fp, pa, pna = _capture_rollout_boundary(rollout_path, args.from_offset)
+        if not attach_active:
+            start_offset, start_fp, pa, pna = _capture_rollout_boundary(rollout_path, args.from_offset)
         run_token = None
         queued_msg_id = None
         dispatch_phase = "watch"
@@ -9234,19 +9651,18 @@ def cmd_watch(args: argparse.Namespace, *, deadline: Optional[float] = None) -> 
         report_before_meta = stat_file_digest(report_path) if report_path else None
         task_path = None
         rdir = None
-        follower = RolloutFollower(
-            rollout_path,
-            start_offset,
-            codex_home,
-            thread_id,
-            expected_fingerprint=start_fp,
-        )
-        follower.open()
-        watch_state = TurnWatchState(run_token=None, requires_explicit_abort=not follower.boundary_verified)
-        if follower.boundary_verified:
-            watch_state.active_turns = pa
-            watch_state.pending_null_aborts = pna
-    try:
+        if attach_active:
+            follower, watch_state = _open_active_turn_watch(rollout_path, codex_home, thread_id)
+        else:
+            follower = RolloutFollower(rollout_path, start_offset, codex_home, thread_id, expected_fingerprint=start_fp)
+            follower.open()
+            watch_state = TurnWatchState(requires_explicit_abort=not follower.boundary_verified)
+            if follower.boundary_verified:
+                watch_state.active_turns = pa
+                watch_state.pending_null_aborts = pna
+    with contextlib.ExitStack() as cleanup:
+        cleanup.callback(follower.close)
+        badge = cleanup.enter_context(_sidebar_badge_wait(args, deadline))
         on_cp = (
             _make_checkpoint_callback(bridges_dir, args.project, round_id, rdir, run_token)
             if (inflight and round_id and rdir and run_token)
@@ -9256,6 +9672,7 @@ def cmd_watch(args: argparse.Namespace, *, deadline: Optional[float] = None) -> 
             watch_state=watch_state,
             timeout_sec=_relay_wait_budget(deadline, args.timeout),
             start_timeout_sec=args.start_timeout if inflight else 0,
+            on_wait=badge.begin if badge else None,
             queued_msg_id=queued_msg_id,
             correlation_grace_sec=args.correlation_grace,
             dispatch_phase=dispatch_phase,
@@ -9317,9 +9734,10 @@ def cmd_watch(args: argparse.Namespace, *, deadline: Optional[float] = None) -> 
             print(json.dumps(final_result, ensure_ascii=False, indent=2))
         else:
             print_result_for_agent(final_result, result_path)
-        return _exit_code_for_result(final_result)
-    finally:
-        follower.close()
+        code = _exit_code_for_result(final_result)
+        if badge is not None:
+            badge.exit_code = code
+        return code
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -9469,6 +9887,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Pass --resume to codex queue (permitted ONLY when writer lock is confirmed `idle`; refused on `active`/`probe_failed`)",
     )
     p_disp.add_argument("--no-wait", action="store_true", help="Queue message and return immediately without watching")
+    p_disp.add_argument("--no-sidebar-badge", action="store_true", help="Disable Antigravity sidebar title updates")
     p_disp.add_argument("--timeout", type=float, default=14400.0, help="Max wait seconds (default: 4h)")
     p_disp.add_argument("--start-timeout", type=float, default=120.0, help="Idle queue-not-consumed watchdog seconds")
     p_disp.add_argument("--correlation-grace", type=float, default=30.0, help="Grace seconds after queue drain before reporting uncorrelated")
@@ -9478,6 +9897,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch = sub.add_parser("watch", help="Passively watch for next Codex completion or resume an in-flight round")
     p_watch.add_argument("--project", required=True)
     p_watch.add_argument("--resume-inflight", action="store_true", help="Resume watching from persisted in-flight record")
+    p_watch.add_argument("--attach-active", action="store_true", help="Watch the latest open turn from its start")
+    p_watch.add_argument("--no-sidebar-badge", action="store_true", help="Disable Antigravity sidebar title updates")
     p_watch.add_argument("--round-id", help="Specific in-flight round id to resume (defaults to highest dispatch_seq)")
     p_watch.add_argument(
         "--reverify-report",

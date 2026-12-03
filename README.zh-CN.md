@@ -121,12 +121,18 @@ Antigravity 会检查就绪状态，创建并绑定 Desktop 聊天、派发 Mark
     bridge dispatch --project example-project --round-id ROUND_ID
     ```
 
-4. 用 `watch` 监听已在 Desktop 中发出的工作。派发后若中断，按轮次 ID 继续监听原记录。
+4. 用 `watch` 监听从 Desktop 发出的工作。手动点击 *Keep going* 后，如果新轮次已经在运行，先查实时状态，再续接最新的未结束轮次。桥接派发中断后，按原轮次 ID 恢复监听。
 
     ```bash
     bridge watch --project example-project
+    bridge status --project example-project --json
+    bridge watch --project example-project --attach-active --json
     bridge watch --project example-project --resume-inflight --round-id ROUND_ID
     ```
+
+    实时状态返回 `active_turn_id`、`active_turn_started_at` 和 `active_turn_count`。遇到 `cyber_policy` 错误时，先核对工作区并解决策略问题。获准在 Desktop 继续且新轮次已运行后，使用 `--attach-active`。
+
+    从 Antigravity 运行 `dispatch` 或 `watch` 并进入等待后，侧栏标题显示 🟢。成功或主动取消时清除徽标，出错或超时显示 🔴。可用 `--no-sidebar-badge` 或 `CODEX_BRIDGE_SIDEBAR_BADGE=0` 关闭标题更新。
 
 5. 用户要求归档轮次已收尾且队列为空的 Desktop 聊天时，优先用直连归档。Writer 空闲时走 app server 快速路径。Writer 活跃时，桥接先核实 rollout 中没有未结束的轮次，再向目标聊天排入一条自归档请求。轮次正在运行或 rollout 无法核实时会拒绝自归档。使用独立 launcher 时，目标 writer 必须空闲。归档成功后解除绑定并保留轮次历史。
 

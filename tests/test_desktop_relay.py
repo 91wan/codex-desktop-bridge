@@ -857,6 +857,47 @@ class DesktopRelayTests(unittest.TestCase):
         self.assertNotIn("desktop_relay", self.read_state())
         self.assertEqual(len(self.queue_calls), 1)
 
+    def test_via_live_waits_do_not_create_sidebar_badges(self):
+        pending = b""
+        waits = []
+        original_wait = bridge.KqueueWatcher.wait
+
+        def queue(argv):
+            nonlocal pending
+            offset = self.launcher_rollout.stat().st_size
+            result = self.finish_relay(argv, archive_value=1)
+            with self.launcher_rollout.open("r+b") as rollout:
+                rollout.seek(offset)
+                pending = rollout.read()
+                rollout.truncate(offset)
+            return result
+
+        def release_events(watcher, timeout):
+            nonlocal pending
+            if pending:
+                waits.append(timeout)
+                with self.launcher_rollout.open("ab") as rollout:
+                    rollout.write(pending)
+                pending = b""
+            return original_wait(watcher, timeout)
+
+        env = {
+            "CODEX_BRIDGE_SIDEBAR_BADGE": "1",
+            "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1",
+            "ANTIGRAVITY_CSRF_TOKEN": "fixture-csrf",
+            "ANTIGRAVITY_CONVERSATION_ID": "fixture-conversation",
+        }
+        with (mock.patch.dict(os.environ, env),
+              mock.patch.object(bridge.request, "build_opener") as opener,
+              mock.patch.object(bridge.KqueueWatcher, "wait", release_events)):
+            self.assert_result(self.new("--timeout", "2", queue=queue), 0, "bound")
+            victim = self.read_state()["thread_id"]
+            self.writer_states[victim] = "idle"
+            self.assert_result(self.archive("--timeout", "2", queue=queue), 0, "archived")
+        self.assertEqual(len(waits), 2)
+        opener.assert_not_called()
+        self.assertFalse((self.runtime / ".sidebar_badges").exists())
+
     def test_launcher_terminal_alias_preserves_relay_proof_and_digest(self):
         def queue(argv):
             return self.finish_relay(argv, launcher_terminal="turn_complete")

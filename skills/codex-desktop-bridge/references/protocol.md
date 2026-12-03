@@ -83,9 +83,22 @@ For a new round, the CLI uses `--profile NAME`, then the binding’s `default_pr
 
 Dispatch attaches the watcher before submitting the correlated queue trigger. Use Antigravity’s background task mechanism and wait for its completion notification. The bridge’s default timeout is four hours. Choose background and CLI timeouts that cover the expected queue wait plus execution time.
 
+## Live watch and sidebar title
+
+```text
+status --project PROJECT --json
+watch --project PROJECT --attach-active [--report-file PATH] [--timeout SECONDS] [--no-sidebar-badge] [--json]
+```
+
+Live status reads the rollout and returns the latest open turn's `active_turn_id` and `active_turn_started_at`, with `null` for unavailable values. `active_turn_count` is zero when the rollout is idle and `null` when it is missing or unreadable. All three fields are `null` with `status --all`.
+
+`--attach-active` replays the latest open turn from its opening event and follows its terminal event. When overlapping anonymous events make the latest open turn ambiguous, attachment asks for clearer rollout evidence. Use it after an allowed manual *Keep going*, including after a resolved `cyber_policy` error. Plain `watch` can wait for future work when no turn is open. `--attach-active` is incompatible with `--resume-inflight`, `--round-id`, `--reverify-report`, and `--from-offset`.
+
+With the Antigravity conversation environment present, live `dispatch` and `watch` update its title through the loopback ConversationService. 🟢 marks a wait. The last watcher clears the prefix on success or explicit cancellation and sets 🔴 on failure or timeout. Untitled conversations are left to Antigravity's automatic naming. Title updates are best effort. Add `--no-sidebar-badge` to the command or set `CODEX_BRIDGE_SIDEBAR_BADGE=0` to disable them.
+
 ## Round result timing
 
-Dispatch and resumed watches write `result.json`. A standalone `watch --from-offset` returns the same timing fields in JSON output.
+Dispatch and resumed watches write `result.json`. Standalone watches, including `--from-offset` and `--attach-active`, return the same timing fields in JSON output.
 
 | Field | Meaning |
 | --- | --- |
