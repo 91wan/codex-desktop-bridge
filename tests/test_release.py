@@ -126,7 +126,7 @@ class ReleaseLayoutTests(unittest.TestCase):
             manifest["description"],
             "Orchestrate and review tasks in live Codex Desktop chats from Antigravity via codex queue and macOS kqueue.",
         )
-        self.assertEqual(manifest["version"], "2.2.4")
+        self.assertEqual(manifest["version"], "2.2.5")
         self.assertEqual(manifest["author"], {"name": "91wan", "url": "https://github.com/91wan"})
         self.assertEqual(manifest["homepage"], PROJECT_URL)
         self.assertEqual(manifest["repository"], PROJECT_URL)

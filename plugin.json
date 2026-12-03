@@ -2,7 +2,7 @@
   "name": "codex-desktop-bridge",
   "displayName": "Codex Desktop Bridge",
   "description": "Orchestrate and review tasks in live Codex Desktop chats from Antigravity via codex queue and macOS kqueue.",
-  "version": "2.2.4",
+  "version": "2.2.5",
   "author": { "name": "91wan", "url": "https://github.com/91wan" },
   "homepage": "https://github.com/91wan/codex-desktop-bridge",
   "repository": "https://github.com/91wan/codex-desktop-bridge",

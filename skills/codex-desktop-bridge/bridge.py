@@ -83,7 +83,7 @@ try:
 except ImportError:  # Python 3.10
     tomllib = None
 
-BRIDGE_VERSION = "2.2.4"
+BRIDGE_VERSION = "2.2.5"
 SIDEBAR_BADGE_RUNNING = "🟢 "
 SIDEBAR_BADGE_ERROR = "🔴 "
 _SIDEBAR_REQUEST_TIMEOUT = 1.5
@@ -106,6 +106,7 @@ DESKTOP_ORIGINATORS = frozenset({"Codex Desktop", "codex-desktop-bridge"})
 DIRECT_CLIENT_VERSION = "2.2.0"
 APP_SERVER_LINE_LIMIT = 1024 * 1024
 APP_SERVER_OUTPUT_LIMIT = 4 * APP_SERVER_LINE_LIMIT
+DIRECT_SETTINGS_ROLLOUT_LIMIT = 4 * 1024 * 1024
 TEMPLATES_DIR = PACKAGE_DIR / "templates"
 
 QUEUED_ID_RE = re.compile(r"Queued message\s+([0-9a-fA-F-]+)\s+for thread\s+(\S+)")
@@ -6729,6 +6730,12 @@ def _prove_app_server_state_db(
     _assert_direct_state_db(home, expected)
 
 
+class _AppServerRPCError(DesktopTaskError):
+    def __init__(self, method: str, code: int):
+        super().__init__("app_server_rejected", f"The app server rejected {method} (code {code}).")
+        self.code = code
+
+
 class _DesktopAppServer:
     """One bounded JSONL connection to the selected local Codex CLI."""
 
@@ -6819,7 +6826,7 @@ class _DesktopAppServer:
             error = message.get("error")
             if (message.keys() == {"id", "error"} and isinstance(error, dict)
                     and type(error.get("code")) is int and isinstance(error.get("message"), str)):
-                raise DesktopTaskError("app_server_rejected", f"The app server rejected {method} (code {error['code']}).")
+                raise _AppServerRPCError(method, error["code"])
             raise DesktopTaskError("app_server_protocol", "The app server response could not be interpreted safely.")
 
     def initialize(self, home: Path) -> None:
@@ -6887,6 +6894,7 @@ def _direct_app_server(binary: Path, home: Path, deadline: float, receipt: dict[
 
 _DIRECT_THREAD_COLUMNS = {"id", "archived", "source", "originator", "cwd", "rollout_path",
                           "attached_thread_parent_id", "name", "title"}
+_DIRECT_SETTING_FIELDS = ("model", "reasoning_effort")
 
 
 def _direct_catalog(connection: sqlite3.Connection, target: DesktopTarget) -> tuple[set[str], set[str]]:
@@ -6941,6 +6949,77 @@ def _direct_session_file(home: Path, path: Path, thread: str) -> None:
         raise problem from exc
 
 
+def _direct_catalog_settings(home: Path, thread: str, expected_state: tuple[int, int]) -> dict[str, Any]:
+    _assert_direct_state_db(home, expected_state)
+    rows = []
+    with open_ro_sqlite_snapshot(home / "state_5.sqlite") as connection:
+        columns = _table_columns(connection, "threads")
+        selected = [name for name in _DIRECT_SETTING_FIELDS if name in columns]
+        if selected:
+            rows = connection.execute(
+                f"SELECT {', '.join(selected)} FROM threads WHERE id COLLATE BINARY = ?", (thread,),
+            ).fetchmany(2)
+    _assert_direct_state_db(home, expected_state)
+    return dict(zip(selected, rows[0])) if len(rows) == 1 else {}
+
+
+@dataclass(frozen=True)
+class _DirectSettingsBoundary:
+    identity: tuple[int, int, int, int, int]
+    digest: bytes
+
+
+def _direct_settings_boundary(home: Path, path: Path, deadline: float) -> _DirectSettingsBoundary:
+    _direct_remaining(deadline)
+    with _open_direct_rollout(home, path) as stream:
+        identity = _file_identity(os.fstat(stream.fileno()))
+        size = identity[2]
+        if size > DIRECT_SETTINGS_ROLLOUT_LIMIT:
+            raise ValueError("The new chat rollout exceeds the settings readback limit.")
+        prefix = stream.read(size)
+        _direct_remaining(deadline)
+        if (len(prefix) != size or identity != _file_identity(os.fstat(stream.fileno()))
+                or identity != _direct_rollout_identity(home, path)):
+            raise ValueError("The rollout changed before activation.")
+    return _DirectSettingsBoundary(identity, hashlib.sha256(prefix).digest())
+
+
+def _direct_rollout_settings(
+    home: Path, path: Path, thread: str, before: Optional[_DirectSettingsBoundary], deadline: float,
+) -> tuple[dict[str, Any], bool]:
+    latest: Optional[dict[str, Any]] = {}
+    latest_start = -1
+    _direct_remaining(deadline)
+    with _open_direct_rollout(home, path) as stream:
+        identity = _file_identity(os.fstat(stream.fileno()))
+        size = identity[2]
+        if size > DIRECT_SETTINGS_ROLLOUT_LIMIT:
+            raise ValueError("The new chat rollout exceeds the settings readback limit.")
+        if before is not None:
+            if identity[:2] != before.identity[:2] or size < before.identity[2]:
+                raise ValueError("The rollout was replaced or truncated during activation.")
+            if hashlib.sha256(stream.read(before.identity[2])).digest() != before.digest:
+                raise ValueError("The rollout prefix changed during activation.")
+            _direct_remaining(deadline)
+            stream.seek(0)
+        _direct_session_meta(stream, thread)
+        offset = stream.tell()
+        while offset < size:
+            _direct_remaining(deadline)
+            kind, payload = _direct_rollout_record(stream.readline(min(APP_SERVER_LINE_LIMIT + 1, size - offset)))
+            if kind == "event_msg" and payload.get("type") == "thread_settings_applied":
+                applied = payload.get("thread_settings")
+                latest = applied if isinstance(applied, dict) else None
+                latest_start = offset
+            offset = stream.tell()
+        if (offset != size or identity != _file_identity(os.fstat(stream.fileno()))
+                or identity != _direct_rollout_identity(home, path)):
+            raise ValueError("The rollout changed during settings readback.")
+    if latest is None:
+        raise ValueError("The latest rollout settings record has an invalid payload.")
+    return latest, before is not None and latest_start >= before.identity[2]
+
+
 def _direct_default_title(home: Path, target: DesktopTarget, rollout: Path, thread: dict[str, Any]) -> Optional[str]:
     problem = DesktopTaskError("rollout_unverified", "The app server did not establish a safe, unnamed rollout to materialize.")
     try:
@@ -6965,18 +7044,20 @@ def _direct_default_title(home: Path, target: DesktopTarget, rollout: Path, thre
 
 
 def _direct_created_row(
-    home: Path, target: DesktopTarget, thread: str, rollout: Path, name: Optional[str] = None,
+    home: Path, target: DesktopTarget, thread: str, rollout: Path, name: Optional[str] = None, *, read_settings: bool = False,
 ) -> dict[str, Any]:
     with open_ro_sqlite_snapshot(home / "state_5.sqlite") as connection:
         columns, owners = _direct_catalog(connection, target)
         membership = "project_id" if "project_id" in columns else "NULL"
+        settings_columns = [key for key in _DIRECT_SETTING_FIELDS if read_settings and key in columns]
+        projection = ", ".join([membership, *settings_columns])
         rows = connection.execute(
-            f"SELECT archived, source, originator, cwd, rollout_path, attached_thread_parent_id, name, title, {membership} "
+            f"SELECT archived, source, originator, cwd, rollout_path, attached_thread_parent_id, name, title, {projection} "
             "FROM threads WHERE id COLLATE BINARY = ?", (thread,),
         ).fetchall()
     if len(rows) != 1:
         raise DesktopTaskError("thread_unverified", "The app-server UUID does not identify one thread in the Desktop catalog.")
-    archived, source, originator, cwd, recorded, parent, stored_name, title, project = rows[0]
+    archived, source, originator, cwd, recorded, parent, stored_name, title, project, *settings_values = rows[0]
     if (type(archived) is not int or archived != 0 or source != "vscode"
             or originator not in DESKTOP_ORIGINATORS or parent is not None or _canonical_desktop_path(cwd) != target.root):
         raise DesktopTaskError("thread_unverified", "The catalog does not confirm a local, unarchived Desktop chat at the selected root.")
@@ -6988,7 +7069,7 @@ def _direct_created_row(
         raise DesktopTaskError("title_unverified", "The Desktop catalog does not confirm the requested chat title.")
     _direct_session_file(home, rollout, thread)
     return {"id": thread, "rollout_path": str(rollout), "name": stored_name if isinstance(stored_name, str) else None,
-            "title": title if isinstance(title, str) else None}
+            "title": title if isinstance(title, str) else None, **dict(zip(settings_columns, settings_values))}
 
 
 def _direct_writer_state(home: Path, thread: str) -> str:
@@ -7179,6 +7260,74 @@ def _activate_direct_chat(bundle: Path, home: Path, thread: str, url: str, deadl
         time.sleep(min(0.05, remaining))
 
 
+def _warn_direct(receipt: dict[str, Any], warning: str) -> None:
+    if warning not in receipt["warnings"]:
+        receipt["warnings"].append(warning)
+
+
+def _is_direct_setting_text(value: Any) -> bool:
+    return isinstance(value, str) and re.search(r"[\ud800-\udfff]", value) is None
+
+
+def _observed_direct_settings(source: dict[str, Any], receipt: dict[str, Any]) -> dict[str, Optional[str]]:
+    observed = {}
+    for key in _DIRECT_SETTING_FIELDS:
+        if key not in source:
+            continue
+        value = source[key]
+        if value is None or (_is_direct_setting_text(value) and (key != "model" or value)):
+            observed[key] = value
+        else:
+            _warn_direct(receipt, "desktop_settings_unverified")
+    return observed
+
+
+def _readback_direct_settings(
+    home: Path, expected_state: tuple[int, int], requested: dict[str, Any],
+    before: Optional[_DirectSettingsBoundary], deadline: float, receipt: dict[str, Any],
+) -> None:
+    thread = receipt["thread_id"]
+    catalog = {}
+    applied = {}
+    applied_at_activation = False
+    try:
+        _direct_remaining(deadline)
+        catalog = _direct_catalog_settings(home, thread, expected_state)
+    except (OSError, RuntimeError, sqlite3.Error, ValueError):
+        _warn_direct(receipt, "desktop_settings_unverified")
+    try:
+        applied, applied_at_activation = _direct_rollout_settings(home, Path(receipt["rollout_path"]), thread, before, deadline)
+    except (OSError, RuntimeError, ValueError):
+        _warn_direct(receipt, "desktop_settings_unverified")
+
+    catalog = _observed_direct_settings(catalog, receipt)
+    applied = _observed_direct_settings(applied, receipt)
+    if applied.get("model") is None:
+        applied.pop("model", None)
+    # A settings event written by Desktop takes precedence. The bridge's own
+    # resume event can fill fields absent from the catalog's post-activation view.
+    observed = catalog | applied if applied_at_activation else applied | catalog
+
+    expected_effort = receipt["reasoning_effort"]
+    if "reasoning_effort" in observed:
+        effort = observed["reasoning_effort"]
+        receipt["reasoning_effort"] = effort
+        if expected_effort is not None and effort != expected_effort:
+            receipt["requested_reasoning_effort"] = expected_effort
+            _warn_direct(receipt, "desktop_reasoning_effort_mismatch")
+    elif expected_effort is not None:
+        _warn_direct(receipt, "desktop_settings_unverified")
+
+    model = observed.get("model")
+    if model is not None:
+        if model != receipt["model"]:
+            receipt["requested_model"] = receipt["model"]
+            receipt["model"] = model
+            _warn_direct(receipt, "desktop_model_mismatch")
+    elif "model" in requested:
+        _warn_direct(receipt, "desktop_model_unconfirmed")
+
+
 def _archive_mismatched_chat(
     root: Path, project: str, home: Path, binary: Path, target: DesktopTarget, info: dict[str, Any],
     expected_state: tuple[int, int], deadline: float, receipt: dict[str, Any],
@@ -7197,10 +7346,46 @@ def _archive_mismatched_chat(
         raise DesktopTaskError("archive_unconfirmed", "Desktop did not confirm cleanup of the mismatched chat.")
 
 
+def _direct_settings_mismatch(settings: dict[str, Any], model: Any, effort: Any) -> Optional[DesktopTaskError]:
+    for key, observed in (("model", model), ("thinking", effort)):
+        if key in settings and settings[key] != observed:
+            return DesktopTaskError("settings_mismatch", f"The new chat did not confirm the requested --{key} setting.")
+    return None
+
+
+def _validate_direct_settings(model: Any, effort: Any) -> None:
+    if not _is_direct_setting_text(model) or not model or effort is not None and not _is_direct_setting_text(effort):
+        raise DesktopTaskError("app_server_protocol", "The app server did not return the effective model settings.")
+
+
+def _persist_direct_settings(
+    server: _DesktopAppServer, home: Path, thread: str, model: str, effort: Optional[str],
+    expected_state: tuple[int, int], deadline: float, receipt: dict[str, Any],
+) -> tuple[str, Optional[str]]:
+    # Resume on the same server with overrides to persist settings without a model turn.
+    params: dict[str, Any] = {"threadId": thread, "model": model}
+    if effort is not None:
+        params["config"] = {"model_reasoning_effort": effort}
+    try:
+        _prove_app_server_state_db(server.child, home, expected_state, deadline, receipt)
+        server.request("thread/unsubscribe", {"threadId": thread})
+        _prove_app_server_state_db(server.child, home, expected_state, deadline, receipt)
+        resumed = server.request("thread/resume", params)
+    except _AppServerRPCError as exc:
+        if exc.code != -32601:
+            raise
+        _warn_direct(receipt, "direct_settings_persistence_unsupported")
+        return model, effort
+
+    model, effort = resumed.get("model"), resumed.get("reasoningEffort")
+    _validate_direct_settings(model, effort)
+    return model, effort
+
+
 def _create_direct_chat(
     root: Path, project: str, home: Path, target: DesktopTarget, settings: dict[str, Any],
     deadline: float, receipt: dict[str, Any],
-) -> None:
+) -> tuple[int, int]:
     existing = _binding_slot(root, project, home, target, None)
     expected_state = _direct_state_db_identity(home)
     with open_ro_sqlite_snapshot(home / "state_5.sqlite") as connection:
@@ -7237,18 +7422,21 @@ def _create_direct_chat(
                     or "cwd" in result and _canonical_desktop_path(result["cwd"]) != target.root):
                 raise DesktopTaskError("thread_unverified", "The app server did not confirm the selected Desktop workspace.")
             model, effort = result.get("model"), result.get("reasoningEffort")
-            mismatch = next((key for key, observed in (("model", model), ("thinking", effort))
-                             if key in settings and settings[key] != observed), None)
-            if mismatch is not None:
-                problem = DesktopTaskError("settings_mismatch", f"The new chat did not confirm the requested --{mismatch} setting.")
-            else:
-                if not isinstance(model, str) or not model or effort is not None and not isinstance(effort, str):
-                    raise DesktopTaskError("app_server_protocol", "The app server did not return the effective model settings.")
+            problem = _direct_settings_mismatch(settings, model, effort)
+            if problem is None:
+                _validate_direct_settings(model, effort)
                 if name is None:
                     name = _direct_default_title(home, target, rollout, thread)
                 if name is not None:
                     _prove_app_server_state_db(server.child, home, expected_state, deadline, receipt)
                     server.request("thread/name/set", {"threadId": thread_id, "name": name})
+                if effort is not None or "model" in settings:
+                    catalog = _direct_created_row(home, target, thread_id, rollout, name, read_settings=True)
+                    if catalog.get("model") != model or (effort is not None and catalog.get("reasoning_effort") != effort):
+                        model, effort = _persist_direct_settings(
+                            server, home, thread_id, model, effort, expected_state, deadline, receipt,
+                        )
+                        problem = _direct_settings_mismatch(settings, model, effort)
     except DesktopTaskError as exc:
         if problem is None or exc.reason != "app_server_shutdown":
             raise
@@ -7273,6 +7461,7 @@ def _create_direct_chat(
                    reasoning_effort=effort, activation="pending", desktop_lock_active=False)
     if name is not None:
         receipt["effective_title"] = info["name"]
+    return expected_state
 
 
 def _close_self_archive_turn(open_turns: set[Optional[str]], event: str, turn: Any) -> Optional[str]:
@@ -7743,10 +7932,16 @@ def _cmd_desktop_direct(args: argparse.Namespace, action: str) -> int:
                     with _namespace_lock(root, nonblocking=True):
                         project_lock.enter_context(state_lock(root, args.project, create=True, nonblocking=True))
                         _direct_remaining(deadline)
-                        _create_direct_chat(root, args.project, home, target, settings, deadline, receipt)
+                        expected_state = _create_direct_chat(root, args.project, home, target, settings, deadline, receipt)
                     # Retain the binding lock while Desktop activates this chat.
+                    try:
+                        before = _direct_settings_boundary(home, Path(receipt["rollout_path"]), deadline)
+                    except (OSError, DesktopTaskError, ValueError):
+                        before = None
+                        _warn_direct(receipt, "desktop_settings_unverified")
                     _activate_direct_chat(bundle, home, receipt["thread_id"], receipt["thread_url"], deadline)
                     receipt.update(status="bound", activation="active", desktop_lock_active=True)
+                    _readback_direct_settings(home, expected_state, settings, before, deadline, receipt)
             else:
                 _archive_direct_chat(root, args.project, home, deadline, receipt)
         except BlockingIOError as exc:
@@ -7776,6 +7971,8 @@ def _cmd_desktop_direct(args: argparse.Namespace, action: str) -> int:
             print(receipt["process_cleanup_detail"])
         if receipt.get("cleanup_reason") == "app_server_shutdown":
             print("Settings cleanup remains unconfirmed (app_server_shutdown).")
+        for warning in receipt.get("warnings", ()):
+            print(f"Warning: {warning}")
         for instruction in receipt.get("recovery", {}).values():
             print(instruction)
     if interrupted_before_send:

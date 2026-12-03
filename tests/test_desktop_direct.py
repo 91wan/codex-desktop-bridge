@@ -95,6 +95,12 @@ thread_id = options["id"]
 def reply(value):
     print(json.dumps(value), flush=True)
 
+def store_settings(connection, model, effort):
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(threads)")}
+    for name, value in (("model", model), ("reasoning_effort", effort)):
+        if name in columns:
+            connection.execute(f"UPDATE threads SET {name} = ? WHERE id = ?", (value, thread_id))
+
 def store_chat(rollout, cwd, *, save_rollout=True):
     recorded = rollout
     if save_rollout:
@@ -119,6 +125,8 @@ def store_chat(rollout, cwd, *, save_rollout=True):
              options.get("originator", "codex-desktop-bridge"), options.get("source", "vscode"), options.get("cwd", cwd),
              options.get("archived", 0), options.get("project_id"), options.get("parent_id")),
         )
+        if options.get("persist_at_start"):
+            store_settings(connection, start_model, start_effort)
         if options.get("spawn_from_new_chat"):
             connection.execute("UPDATE thread_spawn_edges SET parent_thread_id=? WHERE child_thread_id=?",
                                (thread_id, options["spawn_from_new_chat"]))
@@ -144,6 +152,9 @@ for line in sys.stdin:
     elif method == "thread/start":
         rollout = home / "sessions" / "2025" / "01" / "01" / f"rollout-2025-01-01T00-00-00-{thread_id}.jsonl"
         start_cwd = params["cwd"]
+        start_model = options.get("model", params.get("model", "example-model"))
+        start_effort = options.get("effort", params.get("config", {}).get("model_reasoning_effort"))
+        subscribed = True
         if not options.get("existing_response"):
             if not options.get("lazy_rollout"):
                 store_chat(rollout, start_cwd)
@@ -177,14 +188,13 @@ for line in sys.stdin:
         reply({"method": "thread/started", "params": {"thread": {"id": thread_id}}})
         effective_cwd = options.get("rpc_cwd", start_cwd)
         result = {"thread": {"id": options.get("rpc_id", thread_id), "path": options.get("rpc_path", str(rollout))},
-                  "model": options.get("model", params.get("model", "example-model")),
-                  "cwd": options.get("rpc_result_cwd", effective_cwd)}
+                  "model": start_model, "cwd": options.get("rpc_result_cwd", effective_cwd)}
         if not options.get("omit_thread_cwd"):
             result["thread"]["cwd"] = effective_cwd
         if not options.get("omit_name"):
             result["thread"]["name"] = options.get("native_name")
         if not options.get("omit_effort"):
-            result["reasoningEffort"] = options.get("effort", params.get("config", {}).get("model_reasoning_effort"))
+            result["reasoningEffort"] = start_effort
         if options.get("open_extra_after_start"):
             extra = Path(options["open_extra_after_start"])
             db_handles.append(sqlite3.connect(extra.as_uri() + "?mode=ro", uri=True))
@@ -198,6 +208,35 @@ for line in sys.stdin:
         if options.get("name_lost_ack"):
             sys.exit(10)
         reply({"id": request["id"], "result": {}})
+    elif method in ("thread/unsubscribe", "thread/resume"):
+        assert params["threadId"] == thread_id
+        failure = options.get("settings_rpc_failure", {}).get(method)
+        if isinstance(failure, int):
+            reply({"id": request["id"], "error": {"code": failure, "message": "fixture error"}})
+            continue
+        result = {}
+        if method == "thread/unsubscribe":
+            assert subscribed
+            subscribed = False
+        else:
+            assert not subscribed
+            model = options.get("resume_model", params["model"])
+            effort = options.get("resume_effort", params.get("config", {}).get("model_reasoning_effort"))
+            with sqlite3.connect(db) as connection:
+                store_settings(connection, model, effort)
+            with rollout.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps({"type": "event_msg", "payload": {"type": "thread_settings_applied",
+                    "thread_settings": {"model": model, "reasoning_effort": effort}}}) + "\n")
+            subscribed = True
+            result = {"model": model, "reasoningEffort": effort}
+        if failure == "eof":
+            sys.exit(13)
+        if failure == "stall":
+            time.sleep(10)
+        if failure == "bad_json":
+            print("not JSON", flush=True)
+            continue
+        reply({"id": request["id"], "result": result})
     elif method == "thread/archive":
         with sqlite3.connect(db) as connection:
             victim = params["threadId"]
@@ -478,6 +517,13 @@ class DesktopDirectTests(unittest.TestCase):
 
     def test_create_exact_jsonl_readback_then_open(self):
         self.options.update(stderr_flood=True)
+
+        def confirm_persisted_before_open():
+            self.assertEqual(self.get_field("model"), "fixture-model")
+            self.assertEqual(self.get_field("reasoning_effort"), "high")
+            self.assertEqual(self.get_field("name"), "A chat 测试")
+
+        self.open_hook = confirm_persisted_before_open
         result = self.receipt(self.new("--model", "fixture-model", "--thinking", "high", "--title", "A chat 测试"), 0, "bound")
         thread = self.options["id"]
         url = f"codex://threads/{thread}"
@@ -488,6 +534,9 @@ class DesktopDirectTests(unittest.TestCase):
             {"method": "thread/start", "id": 2, "params": {"cwd": str(self.workspace), "ephemeral": False,
                 "model": "fixture-model", "config": {"model_reasoning_effort": "high"}}},
             {"method": "thread/name/set", "id": 3, "params": {"threadId": thread, "name": "A chat 测试"}},
+            {"method": "thread/unsubscribe", "id": 4, "params": {"threadId": thread}},
+            {"method": "thread/resume", "id": 5, "params": {"threadId": thread, "model": "fixture-model",
+                "config": {"model_reasoning_effort": "high"}}},
         ])
         self.assertEqual(self.calls, [["/usr/bin/open", "-g", "-a", str(self.bundle), url]])
         self.assertEqual({field: result[field] for field in ("creation_mode", "thread_id", "thread_url", "state_file", "model",
@@ -498,10 +547,285 @@ class DesktopDirectTests(unittest.TestCase):
         self.assertEqual(result["target"]["root"], str(self.workspace))
         self.assertEqual(self.state()["codex_bin"], str(self.selected_cli))
         self.assertEqual(self.state()["thread_name"], "A chat 测试")
-        self.assertIsNone(self.get_field("model"))
+        self.assertEqual(result["warnings"], [])
         self.assertFalse(self.db.with_name(self.db.name + "-shm").exists())
         self.assertEqual(sum("server_exit" in event for event in self.events()), 1)
         self.assertEqual([event["executable"] for event in self.events() if "pid" in event], [str(self.selected_cli)])
+
+    def test_direct_persists_inherited_effort_without_thinking_flag(self):
+        self.options["effort"] = "max"
+        result = self.receipt(self.new(), 0, "bound")
+        self.assertNotIn("config", self.requests()[2]["params"])
+        self.assertEqual(self.methods()[-2:], ["thread/unsubscribe", "thread/resume"])
+        self.assertEqual(self.requests()[-1]["params"], {
+            "threadId": self.options["id"], "model": "example-model", "config": {"model_reasoning_effort": "max"},
+        })
+        self.assertEqual(self.get_field("reasoning_effort"), "max")
+        self.assertEqual(result["reasoning_effort"], "max")
+        self.assertEqual(result["warnings"], [])
+
+    def test_direct_persists_explicit_model_without_injecting_effort(self):
+        result = self.receipt(self.new("--model", "fixture-model"), 0, "bound")
+        self.assertEqual(self.methods()[-2:], ["thread/unsubscribe", "thread/resume"])
+        self.assertEqual(self.requests()[-1]["params"], {"threadId": self.options["id"], "model": "fixture-model"})
+        self.assertEqual(self.get_field("model"), "fixture-model")
+        self.assertIsNone(self.get_field("reasoning_effort"))
+        self.assertEqual(result["model"], "fixture-model")
+        self.assertIsNone(result["reasoning_effort"])
+        self.assertEqual(result["warnings"], [])
+
+    def test_direct_skips_settings_rpc_when_start_already_persists_exact_values(self):
+        self.options["persist_at_start"] = True
+        result = self.receipt(self.new("--model", "fixture-model", "--thinking", "high"), 0, "bound")
+        self.assertEqual(self.methods(), ["initialize", "initialized", "thread/start"])
+        self.assertEqual(result["model"], "fixture-model")
+        self.assertEqual(result["reasoning_effort"], "high")
+        self.assertEqual(result["warnings"], [])
+
+    def test_direct_settings_rpc_archives_explicit_resume_mismatches(self):
+        for key, value, flag in (("resume_model", "different-model", "--model"), ("resume_effort", "low", "--thinking")):
+            with self.subTest(key=key):
+                self.make_fixture()
+                self.options[key] = value
+                result = self.receipt(self.new("--model", "fixture-model", "--thinking", "high"), 1, "rejected", "settings_mismatch")
+                self.assertIn(flag, result["detail"])
+                self.assertEqual(result["cleanup"], "archived")
+                self.assertFalse(result["bound"])
+                self.assertEqual(self.get_field("archived"), 1)
+                self.assertEqual(self.methods()[-3:], ["initialize", "initialized", "thread/archive"])
+                self.assertEqual(self.requests()[-1]["params"], {"threadId": self.options["id"]})
+                self.assertFalse(self.slot.exists())
+                self.assertFalse(self.calls)
+
+    def test_direct_unsupported_settings_rpc_uses_catalog_readback_with_warnings(self):
+        settings_methods = ["thread/unsubscribe", "thread/resume"]
+        for count, method in enumerate(settings_methods, 1):
+            with self.subTest(method=method):
+                self.make_fixture()
+                self.options["settings_rpc_failure"] = {method: -32601}
+                result = self.receipt(self.new("--model", "fixture-model", "--thinking", "high"), 0, "bound")
+                self.assertTrue(self.state()["bound"])
+                self.assertTrue(result["desktop_lock_active"])
+                self.assertEqual(len(self.calls), 1)
+                self.assertEqual(self.methods(), ["initialize", "initialized", "thread/start", *settings_methods[:count]])
+                self.assertIsNone(result["reasoning_effort"])
+                self.assertEqual(result["requested_reasoning_effort"], "high")
+                self.assertEqual(result["model"], "fixture-model")
+                self.assertNotIn("requested_model", result)
+                self.assertEqual(result["warnings"], ["direct_settings_persistence_unsupported",
+                    "desktop_reasoning_effort_mismatch", "desktop_model_unconfirmed"])
+
+    def test_direct_reports_settings_downgraded_in_post_activation_catalog(self):
+        self.open_hook = lambda: self.change("UPDATE threads SET model=?, reasoning_effort=NULL WHERE id=?",
+                                             ("desktop-model", self.options["id"]))
+        result = self.receipt(self.new("--model", "fixture-model", "--thinking", "high"), 0, "bound")
+        self.assertEqual(self.methods()[-2:], ["thread/unsubscribe", "thread/resume"])
+        self.assertEqual(result["model"], "desktop-model")
+        self.assertEqual(result["requested_model"], "fixture-model")
+        self.assertIsNone(result["reasoning_effort"])
+        self.assertEqual(result["requested_reasoning_effort"], "high")
+        self.assertEqual(result["warnings"], ["desktop_reasoning_effort_mismatch", "desktop_model_mismatch"])
+        self.assertTrue(self.state()["bound"])
+
+    def test_direct_prefers_latest_rollout_settings_over_start_and_catalog(self):
+        def desktop_resume():
+            rollout = Path(self.state()["rollout_path"])
+            event = self.archive_event("thread_settings_applied", thread_settings={
+                "model": "desktop-model", "reasoning_effort": None,
+            })
+            self.append_archive_events(rollout, event, self.archive_event("unrelated"))
+
+        self.open_hook = desktop_resume
+        result = self.receipt(self.new("--model", "fixture-model", "--thinking", "high"), 0, "bound")
+        self.assertEqual(self.get_field("model"), "fixture-model")
+        self.assertEqual(self.get_field("reasoning_effort"), "high")
+        self.assertEqual(result["model"], "desktop-model")
+        self.assertEqual(result["requested_model"], "fixture-model")
+        self.assertIsNone(result["reasoning_effort"])
+        self.assertEqual(result["requested_reasoning_effort"], "high")
+        self.assertEqual(result["warnings"], ["desktop_reasoning_effort_mismatch", "desktop_model_mismatch"])
+
+    def test_direct_rejects_rewritten_prefix_as_post_activation_evidence(self):
+        def desktop_resume():
+            self.change("UPDATE threads SET model=?, reasoning_effort=NULL WHERE id=?",
+                        ("desktop-model", self.options["id"]))
+            rollout = Path(self.state()["rollout_path"])
+            inode = rollout.stat().st_ino
+            rollout.write_bytes(b" " + rollout.read_bytes())
+            self.assertEqual(rollout.stat().st_ino, inode)
+
+        self.open_hook = desktop_resume
+        result = self.receipt(self.new("--model", "fixture-model", "--thinking", "high"), 0, "bound")
+        self.assertEqual(result["model"], "desktop-model")
+        self.assertIsNone(result["reasoning_effort"])
+        self.assertEqual(result["warnings"], [
+            "desktop_settings_unverified", "desktop_reasoning_effort_mismatch", "desktop_model_mismatch",
+        ])
+
+    def test_direct_settings_record_started_before_activation_stays_pre_activation(self):
+        capture = bridge._direct_settings_boundary
+
+        def capture_incomplete(home, path, deadline):
+            prefix = path.read_bytes()
+            self.assertTrue(prefix.endswith(b"\n"))
+            path.write_bytes(prefix[:-1])
+            return capture(home, path, deadline)
+
+        def desktop_resume():
+            self.change("UPDATE threads SET model=?, reasoning_effort=NULL WHERE id=?",
+                        ("desktop-model", self.options["id"]))
+            with Path(self.state()["rollout_path"]).open("ab") as stream:
+                stream.write(b"\n")
+
+        self.open_hook = desktop_resume
+        with mock.patch.object(bridge, "_direct_settings_boundary", side_effect=capture_incomplete):
+            result = self.receipt(self.new("--model", "fixture-model", "--thinking", "high"), 0, "bound")
+        self.assertEqual(result["model"], "desktop-model")
+        self.assertIsNone(result["reasoning_effort"])
+        self.assertEqual(result["warnings"], ["desktop_reasoning_effort_mismatch", "desktop_model_mismatch"])
+
+    def test_direct_partial_rollout_settings_use_catalog_for_missing_effort(self):
+        def desktop_resume():
+            rollout = Path(self.state()["rollout_path"])
+            event = self.archive_event("thread_settings_applied", thread_settings={"model": "desktop-model"})
+            self.append_archive_events(rollout, event)
+
+        self.open_hook = desktop_resume
+        result = self.receipt(self.new("--model", "fixture-model", "--thinking", "high"), 0, "bound")
+        self.assertEqual(result["model"], "desktop-model")
+        self.assertEqual(result["reasoning_effort"], "high")
+        self.assertNotIn("requested_reasoning_effort", result)
+        self.assertEqual(result["warnings"], ["desktop_model_mismatch"])
+
+    def test_direct_ignores_invalid_unicode_in_rollout_settings_and_delivers_receipt(self):
+        def desktop_resume():
+            rollout = Path(self.state()["rollout_path"])
+            event = self.archive_event("thread_settings_applied", thread_settings={
+                "model": "\ud800", "reasoning_effort": "\udfff",
+            })
+            self.append_archive_events(rollout, event)
+
+        self.open_hook = desktop_resume
+        command = self.new("--model", "fixture-model", "--thinking", "high")
+        result = self.receipt(command, 0, "bound")
+        self.assertTrue(command.output.encode("utf-8"))
+        self.assertEqual(result["model"], "fixture-model")
+        self.assertEqual(result["reasoning_effort"], "high")
+        self.assertEqual(result["warnings"], ["desktop_settings_unverified"])
+
+    def test_direct_settings_readback_adapts_to_optional_catalog_columns(self):
+        for missing in (("model",), ("reasoning_effort",), ("model", "reasoning_effort")):
+            with self.subTest(missing=missing):
+                self.make_fixture()
+                self.options["persist_at_start"] = True
+                for name in missing:
+                    self.change(f"ALTER TABLE threads DROP COLUMN {name}")
+                result = self.receipt(self.new("--model", "fixture-model", "--thinking", "high"), 0, "bound")
+                self.assertEqual(self.methods()[-2:], ["thread/unsubscribe", "thread/resume"])
+                self.assertEqual(result["model"], "fixture-model")
+                self.assertEqual(result["reasoning_effort"], "high")
+                self.assertEqual(result["warnings"], [])
+
+    def test_direct_readback_uses_catalog_and_warns_when_rollout_cannot_be_trusted(self):
+        for replacement in ("symlink", "regular replacement", "oversized line", "oversized file", "incomplete record"):
+            with self.subTest(replacement=replacement):
+                self.make_fixture()
+
+                def replace_rollout():
+                    self.change("UPDATE threads SET reasoning_effort=NULL WHERE id=?", (self.options["id"],))
+                    rollout = Path(self.state()["rollout_path"])
+                    if replacement == "symlink":
+                        sibling = rollout.with_suffix(".sibling")
+                        rollout.rename(sibling)
+                        rollout.symlink_to(sibling)
+                    elif replacement == "regular replacement":
+                        sibling = rollout.with_suffix(".sibling")
+                        sibling.write_bytes(rollout.read_bytes())
+                        os.replace(sibling, rollout)
+                    else:
+                        with rollout.open("ab") as stream:
+                            if replacement == "oversized file":
+                                stream.truncate(bridge.DIRECT_SETTINGS_ROLLOUT_LIMIT + 1)
+                            elif replacement == "oversized line":
+                                stream.write(b" " * bridge.APP_SERVER_LINE_LIMIT + b"\n")
+                            else:
+                                stream.write(b'{"type": "event_msg"')
+
+                self.open_hook = replace_rollout
+                result = self.receipt(self.new("--thinking", "high"), 0, "bound")
+                self.assertIsNone(result["reasoning_effort"])
+                self.assertEqual(result["requested_reasoning_effort"], "high")
+                self.assertEqual(result["warnings"], ["desktop_settings_unverified", "desktop_reasoning_effort_mismatch"])
+                self.assertTrue(self.state()["bound"])
+
+    def test_direct_settings_warnings_are_visible_in_plain_output(self):
+        self.options["settings_rpc_failure"] = {"thread/unsubscribe": -32601}
+        result = self.invoke("new-task", "--project", "target", "--codex-project-id", "selected", "--direct", "--thinking", "high")
+        self.assertEqual(result.rc, 0)
+        self.assertIn("Warning: direct_settings_persistence_unsupported\n", result.output)
+        self.assertIn("Warning: desktop_reasoning_effort_mismatch\n", result.output)
+
+    def test_direct_settings_rpc_failure_keeps_recovery_without_binding_or_open(self):
+        failures = (("eof", "app_server_eof"), ("bad_json", "app_server_protocol"), (-32603, "app_server_rejected"))
+        for method in ("thread/unsubscribe", "thread/resume"):
+            for failure, reason in failures:
+                with self.subTest(method=method, failure=failure):
+                    self.make_fixture()
+                    self.options["settings_rpc_failure"] = {method: failure}
+                    result = self.receipt(self.new("--thinking", "high"), 6, "recovery_required", reason)
+                    self.assertIn("Do not rerun new-task --direct", result["recovery"]["instruction"])
+                    self.assertEqual(self.methods()[-1], method)
+                    self.assertEqual(result["warnings"], [])
+                    self.assertFalse(self.slot.exists())
+                    self.assertFalse(self.calls)
+                    self.check_reaped()
+
+    def test_direct_settings_resume_timeout_keeps_recovery_without_replay(self):
+        self.options["settings_rpc_failure"] = {"thread/resume": "stall"}
+        result = self.receipt(self.new("--thinking", "high", "--timeout", "4"), 6, "recovery_required", "timeout")
+        self.assertIn("Do not rerun new-task --direct", result["recovery"]["instruction"])
+        self.assertEqual(self.methods().count("thread/resume"), 1)
+        self.assertFalse(self.slot.exists())
+        self.assertFalse(self.calls)
+        self.check_reaped()
+
+    def test_direct_reproves_state_database_before_each_settings_rpc(self):
+        prove_state = bridge._prove_app_server_state_db
+        for previous in ("thread/start", "thread/unsubscribe"):
+            with self.subTest(previous=previous):
+                self.make_fixture()
+
+                def replace_store_then_prove(*args):
+                    if self.methods()[-1] == previous:
+                        original = self.db.with_suffix(".previous")
+                        self.db.rename(original)
+                        self.db.write_bytes(original.read_bytes())
+                    return prove_state(*args)
+
+                with mock.patch.object(bridge, "_prove_app_server_state_db", side_effect=replace_store_then_prove):
+                    self.receipt(self.new("--thinking", "high"), 6, "recovery_required", "state_store_changed")
+                self.assertEqual(self.methods()[-1], previous)
+                self.assertFalse(self.slot.exists())
+                self.assertFalse(self.calls)
+                self.check_reaped()
+
+    def test_direct_verifies_created_thread_ownership_before_settings_rpc(self):
+        self.options["project_id"] = "different-project"
+        self.receipt(self.new("--thinking", "high"), 6, "recovery_required", "root_mismatch")
+        self.assertEqual(self.methods(), ["initialize", "initialized", "thread/start"])
+        self.assertIsNone(self.get_field("reasoning_effort"))
+        self.assertFalse(self.slot.exists())
+        self.assertFalse(self.calls)
+
+    def test_direct_resume_with_invalid_settings_types_keeps_recovery(self):
+        for key, value in (("resume_model", ""), ("resume_effort", 3)):
+            with self.subTest(key=key):
+                self.make_fixture()
+                self.options[key] = value
+                self.receipt(self.new("--model", "fixture-model", "--thinking", "high"), 6, "recovery_required", "app_server_protocol")
+                self.assertEqual(self.methods()[-1], "thread/resume")
+                self.assertFalse(self.slot.exists())
+                self.assertFalse(self.calls)
 
     def test_untitled_lazy_chat_materializes_once_with_default_name(self):
         self.options["lazy_rollout"] = True
@@ -540,7 +864,8 @@ class DesktopDirectTests(unittest.TestCase):
         result = self.receipt(self.new(), 0, "bound")
         self.assertEqual(self.state()["thread_name"], "Native title")
         self.assertNotIn("requested_title", result)
-        self.assertNotIn("thread/name/set", self.methods())
+        self.assertEqual(self.methods(), ["initialize", "initialized", "thread/start"])
+        self.assertEqual(result["warnings"], [])
 
     def test_untitled_lazy_defaults_only_with_known_null_name_safe_path_and_no_existing_row(self):
         variants = ({"omit_name": True}, {"native_name": "Native title"}, {"unsafe_rollout": True},

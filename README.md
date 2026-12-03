@@ -86,6 +86,8 @@ Antigravity checks readiness, creates and binds the Desktop chat, dispatches Mar
 
     Use `--root PATH` to select a registered root in a Project with several roots, or `--cwd PATH` to select an existing directory. If you omit `--title` and Codex has yet to write the thread to disk, the bridge can apply the default title `New chat` to complete binding without a model turn. If the receipt says `bound_pending_activation`, open its existing chat URL and check `bridge status --project example-project --json`. Keep working with that chat.
 
+    When you request a model or Codex selects a reasoning effort, direct creation uses `thread/unsubscribe` and `thread/resume` to persist the settings before activation unless Codex already stored them. After activation, the bridge reads the catalog and rollout. Check the receipt's `model`, `reasoning_effort`, and `warnings` for the effective settings and any lost or unconfirmed selection. Warnings such as `desktop_reasoning_effort_mismatch` and `desktop_model_mismatch` accompany the observed values and the original selections in `requested_*`. A warning preserves the successful binding.
+
     If checks rule out direct creation before submission, use a dedicated, lightweight launcher whose writer is active, rounds are settled, and queue is empty.
 
     ```bash
@@ -267,6 +269,8 @@ Antigravity 会检查就绪状态，创建并绑定 Desktop 聊天、派发 Mark
     ```
 
     项目有多个根目录时，用 `--root PATH` 选择已登记的根。也可以用 `--cwd PATH` 选择现有目录。省略 `--title` 且 Codex 尚未将聊天写入磁盘时，桥接可用默认标题 `New chat` 完成绑定，无需模型回合。若收到 `bound_pending_activation`，打开回执中的现有聊天链接，并运行 `bridge status --project example-project --json` 检查状态，后续沿用同一聊天。
+
+    指定模型或 Codex 选定推理档位时，direct 会先检查设置是否已持久化，必要时通过 `thread/unsubscribe` 和 `thread/resume` 在激活前保存。激活后，桥接会读回聊天目录库和 rollout。通过回执中的 `model`、`reasoning_effort` 和 `warnings` 核对实际设置。出现 `desktop_reasoning_effort_mismatch` 或 `desktop_model_mismatch` 时，回执会返回读到的值，并在 `requested_*` 中保留原选项。读回告警仍保留成功的绑定。
 
     预检确认直连不可用且尚未提交建聊时，可用独立的轻量 launcher。该启动聊天的 writer 要活跃，轮次已收尾，队列为空。
 
