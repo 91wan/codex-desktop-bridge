@@ -10,13 +10,16 @@ import io
 import itertools
 import json
 import os
+import shlex
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 from urllib.parse import unquote, urlsplit
@@ -3344,3 +3347,939 @@ class TestConcurrentRoundRecovery(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestReconcile(unittest.TestCase):
+    catalog_snapshot_supported = hasattr(sqlite3.Connection, "deserialize")
+    event = staticmethod(TestConcurrentRoundRecovery.event)
+    message = staticmethod(TestConcurrentRoundRecovery.message)
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.base = Path(folder.name).resolve()
+        self.home = self.base / "home"
+        self.root = self.base / "bridge runtime"
+        self.repo = self.base / "workspace"
+        self.repo.mkdir()
+        self.project = "fixture project"
+        self.pdir = self.root / "projects" / self.project
+        self.thread = str(uuid.uuid4())
+        self.log = self.home / "sessions" / "2026" / "12" / "01" / f"rollout-fixture-{self.thread}.jsonl"
+        self.log.parent.mkdir(parents=True)
+        self.header = self.record({"type": "session_meta", "payload": {"id": self.thread}})
+        self.log.write_bytes(self.header)
+        _seed_state_db(self.home, [(self.thread, "Fixture thread", str(self.log), str(self.repo))])
+        _seed_queue_db(self.home, [])
+        with mock.patch.object(bridge, "find_codex_binary", return_value="/usr/bin/true"):
+            rc, _, err = self.cli("bind", "--thread", self.thread, "--repo", str(self.repo))
+        self.assertEqual(rc, 0, err)
+
+    @staticmethod
+    def record(event):
+        return (json.dumps(event) + "\n").encode()
+
+    def append(self, *events, path=None):
+        with (path or self.log).open("ab") as stream:
+            for event in events:
+                stream.write(self.record(event))
+
+    def cli(self, command, *args, project=True):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = bridge.main(["--bridges-dir", str(self.root), "--codex-home", str(self.home),
+                              command, *(("--project", self.project) if project else ()), *args])
+        return rc, out.getvalue(), err.getvalue()
+
+    def reconcile(self, *args, project=True, expected=0):
+        guarded = ("find_codex_binary", "_probe_codex_cli", "get_queued_items_for_thread", "KqueueWatcher",
+                   "open_ro_sqlite_snapshot")
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(tempfile, "TemporaryDirectory", side_effect=AssertionError("temp snapshot")))
+            for name in guarded:
+                stack.enter_context(mock.patch.object(bridge, name, side_effect=AssertionError(name)))
+            rc, out, err = self.cli("reconcile", "--json", *args, project=project)
+        self.assertEqual(rc, expected, out + err)
+        return {item.get("round_id", item["project"]): item for item in json.loads(out)["rounds"]}
+
+    def rdir(self, round_id):
+        return self.pdir / "rounds" / round_id
+
+    def dispatch(self, round_id):
+        rc, _, err = self.cli("prepare-round", "--round-id", round_id, "--mode", "review")
+        self.assertEqual(rc, 0, err)
+        with mock.patch.object(bridge, "find_codex_binary", return_value="/usr/bin/true"):
+            rc, _, err = self.cli("dispatch", "--round-id", round_id, "--no-wait")
+        self.assertEqual(rc, 0, err)
+        return self.read(self.rdir(round_id) / "dispatch.json")
+
+    @staticmethod
+    def read(path):
+        return json.loads(path.read_bytes())
+
+    def image(self):
+        return {p.relative_to(self.base): p.read_bytes() if p.is_file() else None for p in self.base.rglob("*")}
+
+    def legacy_receipt(self, round_id, turn, *, thread=None, path=None):
+        rdir = self.rdir(round_id)
+        rdir.mkdir(parents=True)
+        report = rdir / "report.md"
+        report.write_text("Fixture report")
+        dispatch = {"project": self.project, "round_id": round_id, "run_token": f"fixture-{round_id}",
+                    "phase": "finalized", "mode": "review", "thread_id": thread or self.thread,
+                    "target_turn_id": turn, "codex_home": str(self.home), "rollout_path": str(path or self.log),
+                    "report_path": str(report), "report_before_meta": {"exists": False, "sha256": None}}
+        bridge._write_json_atomic(rdir / "dispatch.json", dispatch)
+        result = {"project": self.project, "round_id": round_id, "run_token": dispatch["run_token"],
+                  "status": "task_complete", "thread_id": dispatch["thread_id"], "turn_id": turn,
+                  "delivery_status": "missing_or_stale_report", "report_path": str(report)}
+        result_path = rdir / "result.json"
+        bridge._write_json_atomic(result_path, result)
+        return result_path
+
+    def test_reverify_and_audit_exact_receipts_across_active_and_archived_sessions(self):
+        archived_thread = str(uuid.uuid4())
+        archive = self.home / "archived_sessions" / f"rollout-fixture-{archived_thread}.jsonl"
+        archive.parent.mkdir()
+        archive.write_bytes(self.record({"type": "session_meta", "payload": {"id": archived_thread}}))
+        old_path = self.log.with_name(archive.name)
+        failures = (
+            ("invalid", "invalid_prompt", self.log, self.thread, self.log),
+            ("policy", "cyber_policy", archive, archived_thread, old_path),
+            ("aborted", None, self.log, self.thread, self.log),
+        )
+        for rid, code, rollout, thread, old in failures:
+            result = self.legacy_receipt(rid, rid, thread=thread, path=old)
+            event = (self.event("task_complete", rid, error={"codex_error_info": code}) if code else
+                     self.event("turn_aborted", rid, reason="Fixture cancelled"))
+            self.append(event, path=rollout)
+            before = result.read_bytes()
+            rc, _, err = self.cli("watch", "--resume-inflight", "--round-id", rid, "--reverify-report")
+            self.assertEqual(rc, 1, err)
+            self.assertIn("recorded=task_complete", err)
+            self.assertIn("observed=task_error" if code else "observed=turn_aborted", err)
+            if code:
+                self.assertIn(f"error_code={code}", err)
+            self.assertEqual(result.read_bytes(), before)
+
+        clean = self.legacy_receipt("clean", "clean")
+        self.append(self.event("error", "clean", code="irrelevant"), self.event("task_complete", "clean"))
+        rc, _, err = self.cli("watch", "--resume-inflight", "--round-id", "clean", "--reverify-report", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.read(clean)["delivery_status"], "verified")
+        before = self.image()
+        rows = self.reconcile()
+        self.assertEqual(set(rows), {"invalid", "policy", "aborted"})
+        self.assertEqual(rows["policy"]["rollout_path"], str(archive))
+        self.assertEqual(rows["aborted"]["abort_reason"], "Fixture cancelled")
+        self.assertEqual(rows["invalid"]["error_code"], "invalid_prompt")
+        self.assertEqual(self.reconcile("--apply"), rows)
+        self.assertEqual(self.image(), before)
+
+        bridge_archive = self.pdir / "archive"
+        bridge_archive.mkdir()
+        self.rdir("aborted").rename(bridge_archive / "aborted")
+        state_path = self.pdir / "state.json"
+        bridge._write_json_atomic(state_path, {**self.read(state_path), **bridge._UNBOUND_FIELDS})
+        before = self.image()
+        self.assertEqual(set(self.reconcile("--all", project=False)), {"invalid", "policy"})
+        self.assertEqual(self.image(), before)
+
+    def append_large_tool_output(self, mib):
+        context = self.record({"type": "response_item", "payload": {
+            "type": "function_call_output",
+            "output": 'Quoted example: {"type":"event_msg","payload":{"type":"turn_aborted"}}',
+        }})
+        block = b"x" * (1024 * 1024)
+        with self.log.open("ab") as stream:
+            # Leave the quoted sample intact and extend its enclosing output string.
+            stream.write(context[:-4])
+            for _ in range(mib):
+                stream.write(block)
+            stream.write(context[-4:])
+
+    def test_receipt_reverify_streams_large_history_and_quoted_tool_text(self):
+        receipt = self.legacy_receipt("legacy-large", "ours")
+        self.append(self.event("task_started", "ours"))
+        self.append_large_tool_output(21)
+        self.append(self.event("task_complete", "ours"))
+        self.assertGreater(self.log.stat().st_size, 20 * 1024 * 1024)
+        self.assertEqual(self.reconcile(), {})
+        rc, _, err = self.cli("watch", "--resume-inflight", "--round-id", "legacy-large", "--reverify-report", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.read(receipt)["delivery_status"], "verified")
+
+    def test_inflight_replays_large_prefix_and_output_without_a_supplemental_digest(self):
+        self.append(self.event("task_started", "before"), self.event("task_complete", "before"))
+        self.append_large_tool_output(2)
+        dispatch = self.dispatch("large")
+        self.assertEqual(dispatch["start_offset"], self.log.stat().st_size)
+        self.append(self.event("task_started", "ours"), self.message(dispatch["run_token"], "ours"))
+        self.append_large_tool_output(2)
+        self.append(
+            {"type": "token_usage_record", "payload": {"thread_id": self.thread, "turn_id": "ours",
+             "session_id": self.thread, "response_id": "sample", "usage": {"input_tokens": 2, "output_tokens": 1}}},
+            self.event("task_complete", "ours"),
+        )
+        before = self.image()
+        self.assertEqual(self.reconcile()["large"]["status"], "settleable")
+        self.assertEqual(self.image(), before)
+        eof = self.log.stat().st_size
+        self.append(self.event("turn_aborted", "ours"))
+        self.assertEqual(self.reconcile("--apply", expected=1)["large"]["status"], "unverifiable")
+        self.assertFalse((self.rdir("large") / "result.json").exists())
+        with self.log.open("r+b") as stream:
+            stream.truncate(eof)
+        self.assertEqual(self.reconcile("--apply")["large"]["status"], "settled")
+        result = self.read(self.rdir("large") / "result.json")
+        self.assertEqual((result["status"], result["turn_id"]), ("task_complete", "ours"))
+        self.assertIsNone(result.get("token_usage"))
+        checkpoint = self.read(self.rdir("large") / "dispatch.json").get("checkpoint") or {}
+        self.assertNotIn("terminal_observation_v1", checkpoint)
+
+    def test_apply_and_reverify_reject_invalid_round_metadata_before_writes(self):
+        rdir = self.rdir("audit")
+        dispatch = self.dispatch(rdir.name)
+        self.append(self.message(dispatch["run_token"], "ours"), self.event("task_complete", "ours"))
+        meta_path = rdir / "round_meta.json"
+        metadata = self.read(meta_path)
+        self.assertIsNone(metadata["inline_directive"])
+        invalid = {
+            "wrong JSON type": (self.record({**metadata, "inline_directive": 42}), "inline_directive"),
+            "wrong directive": (self.record({**metadata, "inline_directive": "Unpinned text"}), "inline_directive"),
+            "duplicate directive": (br'{"inline_directiv\u0065":null,' + meta_path.read_bytes().lstrip()[1:],
+                                    "Duplicate JSON key"),
+            "duplicate profile key": (
+                meta_path.read_bytes().replace(b'"name": "default"', b'"name": "default", "name": "default"'),
+                "Duplicate JSON key",
+            ),
+        }
+        for label, (raw, reason) in invalid.items():
+            with self.subTest(path="reconcile", case=label):
+                meta_path.write_bytes(raw)
+                before = self.image()
+                row = self.reconcile("--apply", expected=1)[rdir.name]
+                self.assertEqual(row["status"], "unverifiable")
+                self.assertIn(reason, row["reason"])
+                self.assertEqual(self.image(), before)
+
+        # A legacy round can settle and reverify with the field absent.
+        del metadata["inline_directive"]
+        meta_path.write_bytes(self.record(metadata))
+        state_path, dispatch_path = self.pdir / "state.json", rdir / "dispatch.json"
+        inflight_state, inflight_dispatch = state_path.read_bytes(), dispatch_path.read_bytes()
+        self.assertEqual(self.reconcile("--apply")[rdir.name]["status"], "settled")
+        receipt = rdir / "result.json"
+        self.assertEqual(self.read(receipt)["delivery_status"], "missing_or_stale_report")
+        (rdir / "report.md").write_text("Completed fixture review")
+
+        for label, (raw, reason) in invalid.items():
+            with self.subTest(path="reverify", case=label):
+                meta_path.write_bytes(raw)
+                before = self.image()
+                rc, _, err = self.cli("watch", "--resume-inflight", "--round-id", rdir.name, "--reverify-report")
+                self.assertEqual(rc, 1, err)
+                self.assertIn(reason, err)
+                self.assertEqual(self.image(), before)
+
+        # Simulate interruption after result.json was written but before activation
+        # recovery updated dispatch.json and the index. Test automatic selection too.
+        finalized_state, finalized_dispatch = state_path.read_bytes(), dispatch_path.read_bytes()
+        state_path.write_bytes(inflight_state)
+        dispatch_path.write_bytes(inflight_dispatch)
+        before = self.image()
+        rc, _, err = self.cli("watch", "--resume-inflight", "--reverify-report")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("Duplicate JSON key", err)
+        self.assertEqual(self.image(), before)
+
+        state_path.write_bytes(finalized_state)
+        dispatch_path.write_bytes(finalized_dispatch)
+        meta_path.write_bytes(self.record(metadata))
+        rc, _, err = self.cli("watch", "--resume-inflight", "--round-id", rdir.name, "--reverify-report")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.read(receipt)["delivery_status"], "verified")
+
+    def test_multipart_assistant_output_is_discarded_before_and_within_the_turn(self):
+        text = 'Quoted lifecycle example {"type":"event_msg","payload":{"type":"task_complete"}}'
+        response = {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [
+            {"type": "output_text", "text": text.ljust(4096, "x")} for _ in range(256)
+        ]}}
+        self.assertGreater(len(self.record(response)), bridge.APP_SERVER_LINE_LIMIT)
+        self.append(response)
+        dispatch = self.dispatch("multipart")
+        self.append(self.message(dispatch["run_token"], "ours"), response, self.event("task_complete", "ours"))
+        self.assertEqual(self.reconcile("--apply")["multipart"]["status"], "settled")
+        self.assertEqual(self.read(self.rdir("multipart") / "result.json")["turn_id"], "ours")
+        checkpoint = self.read(self.rdir("multipart") / "dispatch.json").get("checkpoint") or {}
+        self.assertNotIn("terminal_observation_v1", checkpoint)
+
+    def test_multipart_output_proof_does_not_depend_on_the_length_of_each_text_part(self):
+        for width, physical_bytes in ((128, 1056092), (129, 1062492)):
+            with self.subTest(width=width):
+                round_id = f"multipart-{width}"
+                dispatch = self.dispatch(round_id)
+                turn = f"turn-{width}"
+                response = {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "a" * width} for _ in range(6400)
+                ]}}
+                self.assertEqual(len(self.record(response)), physical_bytes)
+                self.append(self.message(dispatch["run_token"], turn), response, self.event("task_complete", turn))
+                self.assertEqual(self.reconcile("--apply")[round_id]["status"], "settled")
+                result_path = self.rdir(round_id) / "result.json"
+                self.assertEqual(self.read(result_path)["turn_id"], turn)
+                self.assertEqual(self.read(result_path)["delivery_status"], "missing_or_stale_report")
+
+                (self.rdir(round_id) / "report.md").write_text("Completed fixture review")
+                rc, _, err = self.cli("watch", "--resume-inflight", "--round-id", round_id, "--reverify-report")
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(self.read(result_path)["delivery_status"], "verified")
+
+    def test_oversized_suffix_never_hides_lifecycle_correlation_or_malformed_json(self):
+        dispatch = self.dispatch("inflight")
+        receipt = self.legacy_receipt("receipt", "ours")
+        self.append(self.event("task_started", "ours"), self.message(dispatch["run_token"], "ours"),
+                    self.event("task_complete", "ours"))
+        prefix = self.log.read_bytes()
+        long = b"x" * bridge.APP_SERVER_LINE_LIMIT
+        head = b'{"padding":"' + long + b'",'
+        tool = b'"type":"response_item","payload":{"type":"function_call_output"}'
+        cases = {
+            "event first": b'{"type":"event_msg","payload":{"type":"turn_aborted","detail":"' + long + b'"}}\n',
+            "event late": head + b'"payload":{"type":"task_complete"},"type":"event_msg"}\n',
+            "escaped event": head + br'"ty\u0070e":"event_\u006dsg","payload":{"type":"turn_aborted"}}' + b"\n",
+            "duplicate root type": head + tool + br',"ty\u0070e":"event_msg"}' + b"\n",
+            "duplicate root benign last": head + b'"type":"event_msg",' + tool + b"}\n",
+            "session": head + b'"type":"session_meta","payload":{"id":"unexpected"}}\n',
+            "payload alias": head + br'"type":"response_item","paylo\u0061d":{"ty\u0070e":"turn_\u0063omplete"}}' + b"\n",
+            "payload start alias": head + b'"type":"fixture","payload":{"type":"turn_started"}}\n',
+            "shortened payload type": b'{"type":"response_item","payload":{"type":"' + long + b'"}}\n',
+            "shortened root type": b'{"type":"' + long + b'","payload":{}}\n',
+            "observation record": head + b'"type":"token_usage_record","payload":{}}\n',
+            "long key": b'{"' + long + b'":"value",' + tool + b"}\n",
+            "duplicate retained keys": head + tool + b',"extra":{"' + b"k" * 512 + b'a":0,"'
+            + b"k" * 512 + br'\u0061":1}}' + b"\n",
+            "structural budget": b'{' + tool + b',"extra":[' + b"0," * (bridge.APP_SERVER_LINE_LIMIT // 2)
+            + b"0]}\n",
+            "nesting budget": head + tool + b',"extra":' + b"[" * bridge._ROLLOUT_AUDIT_DEPTH_LIMIT + b"]"
+            * bridge._ROLLOUT_AUDIT_DEPTH_LIMIT + b"}\n",
+            "injected constant": head + tool + b',"other":NaN}\n',
+            "invalid escape": b'{"padding":"' + long + br'\u12w4",' + tool + b"}\n",
+            "invalid UTF-8": b'{"padding":"' + long + b'\xff",' + tool + b"}\n",
+            "broken structure": head + tool + b",}\n",
+            "missing delimiter": head + tool + b',"other":["short" "text"]}\n',
+            "incomplete line": head + tool + b"}",
+        }
+        user = self.message(dispatch["run_token"], "other")
+        user["payload"]["extra"] = "x" * bridge.APP_SERVER_LINE_LIMIT
+        cases["possible user marker"] = self.record(user).replace(b'"role": "user"', br'"ro\u006ce": "\u0075ser"')
+        for label, suffix in cases.items():
+            with self.subTest(case=label):
+                self.log.write_bytes(prefix + suffix)
+                before = self.image()
+                rows = self.reconcile("--apply", expected=1)
+                self.assertEqual(rows["inflight"]["status"], "unverifiable")
+                self.assertEqual(rows["receipt"]["status"], "unverifiable")
+                if label == "structural budget":
+                    self.assertIn("too much JSON structure", rows["inflight"]["reason"])
+                self.assertEqual(self.image(), before)
+        self.assertEqual(self.read(receipt)["delivery_status"], "missing_or_stale_report")
+
+    def test_oversized_line_keeps_original_offsets_validates_chunked_escapes_and_counts_records(self):
+        head = (br'{"ty\u0070e":"response_\u0069tem","paylo\u0061d":{"ty\u0070e":"m\u0065ssage",'
+                br'"ro\u006ce":"ass\u0069stant","content":"')
+        terminal = self.record(self.event("task_complete", "ours"))
+        edge = 131072
+        pieces = (
+            (b"x", br'\u0061'),
+            (b"x", br'\"'),
+            (b"x", "字".encode()),
+        )
+        with self.log.open("ab") as stream:
+            stream.write(head)
+            for index, (char, spelling) in enumerate(pieces, 1):
+                stream.write(char * (edge * index - stream.tell() - 1))
+                stream.write(spelling)
+            stream.write(b"x" * bridge.APP_SERVER_LINE_LIMIT)
+            stream.write(b'"}}\n')
+            terminal_offset = stream.tell()
+            stream.write(terminal)
+        with self.log.open("rb") as stream:
+            def records(maximum, deadline=None):
+                return bridge._snapshot_rollout_records(
+                    stream.fileno(), terminal_offset + len(terminal), strict=True, deadline=deadline,
+                    expected_thread=self.thread, record_limit=maximum,
+                )
+
+            with mock.patch.object(os, "pread", wraps=os.pread) as read_chunk:
+                first, oversized, last = records(3)
+                self.assertEqual((first[:2], oversized[:2], last[:2]),
+                                 ((0, len(self.header)), (len(self.header), terminal_offset),
+                                  (terminal_offset, terminal_offset + len(terminal))))
+                self.assertEqual(oversized[2], {"type": "response_item", "payload": {
+                    "type": "message", "role": "assistant", "content": "",
+                }})
+                self.assertIsNone(oversized[3])
+                self.assertEqual(last[3] + b"\n", terminal)
+                self.assertTrue(all(call.args[1] <= edge for call in read_chunk.call_args_list))
+            with self.assertRaisesRegex(ValueError, "record limit"):
+                list(records(2))
+            with mock.patch.object(bridge.time, "monotonic", return_value=1.0) as clock:
+                scan = records(3, deadline=2.0)
+                for _ in range(3):
+                    next(scan)
+                clock.return_value = 2.0
+                with self.assertRaisesRegex(bridge.DesktopTaskError, "deadline expired"):
+                    next(scan)
+
+        with self.log.open("r+b") as stream:
+            stream.seek(2 * edge)
+            stream.write(b"q")  # Turns the escape straddling the chunk boundary into backslash-q.
+        self.legacy_receipt("bad-escape", "ours")
+        self.assertEqual(self.reconcile(expected=1)["bad-escape"]["status"], "unverifiable")
+
+    def test_rollout_aggregate_cap_and_oversized_header_fail_closed(self):
+        self.legacy_receipt("bounds", "ours")
+        rotated = self.log.with_suffix(".jsonl.1")
+        cap = bridge._RECONCILE_ROLLOUT_BYTES
+        self.assertEqual(cap, 128 * 1024 * 1024)
+        self.assertEqual(bridge._RECONCILE_REPORT_BYTES, 16 * 1024 * 1024)
+        self.assertEqual((bridge._RECONCILE_SECONDS, bridge._RECONCILE_RECORDS), (5.0, 131072))
+        for path in (rotated, self.log):
+            path.write_bytes(self.header)
+            with path.open("r+b") as stream:
+                stream.truncate(cap // 2 + 1)
+        row = self.reconcile(expected=1)["bounds"]
+        self.assertEqual(row["status"], "unverifiable")
+        self.assertIn("oversized", row["reason"])
+        rotated.unlink()
+        self.log.write_bytes(self.record({
+            "type": "session_meta", "payload": {"id": self.thread, "padding": "x" * bridge.APP_SERVER_LINE_LIMIT},
+        }))
+        self.append(self.event("task_complete", "ours"))
+        self.assertEqual(self.reconcile(expected=1)["bounds"]["status"], "unverifiable")
+
+    def test_reverify_requires_historical_thread_for_known_turn(self):
+        result = self.legacy_receipt("legacy", "ours")
+        dispatch = self.rdir("legacy") / "dispatch.json"
+        originals = {path: self.read(path) for path in (result, dispatch)}
+        self.append(self.event("task_complete", "ours", error={"code": "invalid_prompt"}))
+        command = [sys.executable, "-B", bridge.__file__, "--bridges-dir", str(self.root),
+                   "--codex-home", str(self.home), "watch", "--project", self.project,
+                   "--resume-inflight", "--round-id", "legacy", "--reverify-report", "--json"]
+
+        for source in (None, dispatch, result):
+            with self.subTest(thread_source=source.name if source else None):
+                for path, original in originals.items():
+                    record = original.copy()
+                    if path != source:
+                        del record["thread_id"]
+                    bridge._write_json_atomic(path, record)
+                before = self.image()
+                proc = subprocess.run(command, capture_output=True, text=True, timeout=5)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                if source is None:
+                    self.assertIn("Rollout unverifiable", proc.stderr)
+                    self.assertIn("Missing historical thread ID", proc.stderr)
+                else:
+                    self.assertIn("recorded=task_complete, observed=task_error, error_code=invalid_prompt", proc.stderr)
+                rows = self.reconcile()
+                self.assertEqual(set(rows), {"legacy"} if source == result else set())
+                self.assertEqual(self.image(), before)
+
+    def test_reverify_requires_agreement_between_recorded_report_paths(self):
+        result = self.legacy_receipt("paths", "ours")
+        self.append(self.event("task_complete", "ours"))
+        dispatch_path = self.rdir("paths") / "dispatch.json"
+        current, dispatch = self.read(result), self.read(dispatch_path)
+        original = result.read_bytes()
+        alternate = self.rdir("paths") / "alternate.md"
+        bridge._write_json_atomic(dispatch_path, {**dispatch, "report_path": str(alternate)})
+
+        options = ("--resume-inflight", "--round-id", "paths", "--reverify-report", "--json")
+        with mock.patch.object(bridge, "evaluate_report_freshness", side_effect=AssertionError("report read")):
+            rc, _, err = self.cli("watch", *options)
+        self.assertEqual(rc, 1, err)
+        self.assertIn("different report paths", err)
+        self.assertEqual(result.read_bytes(), original)
+
+        for missing in (result, dispatch_path):
+            with self.subTest(missing=missing.name):
+                bridge._write_json_atomic(result, {key: value for key, value in current.items()
+                                                   if missing != result or key != "report_path"})
+                bridge._write_json_atomic(dispatch_path, {key: value for key, value in dispatch.items()
+                                                          if missing != dispatch_path or key != "report_path"})
+                rc, _, err = self.cli("watch", *options)
+                self.assertEqual(rc, 0, err)
+                receipt = self.read(result)
+                self.assertEqual(receipt["delivery_status"], "verified")
+                self.assertEqual(receipt["report_preview"], "Fixture report")
+
+    def test_dry_run_and_apply_settle_three_statuses_preserving_other_rounds(self):
+        ids = ("complete", "error", "stop", "active", "queued", "relay", "partial", "partial-terminal")
+        dispatched = {rid: self.dispatch(rid) for rid in ids}
+        relay_meta = self.rdir("relay") / "round_meta.json"
+        bridge._write_json_atomic(relay_meta, {**self.read(relay_meta), "desktop_relay": {}})
+        partial = self.rdir("partial") / "result.json"
+        bridge._write_json_atomic(partial, {"status": "timeout", "run_token": dispatched["partial"]["run_token"]})
+        bridge._write_json_atomic(self.rdir("partial-terminal") / "result.json", {
+            "status": "task_complete", "thread_id": self.thread, "turn_id": "partial-terminal",
+            "run_token": dispatched["partial-terminal"]["run_token"],
+        })
+        (self.rdir("complete") / "report.md").write_text("Fixture report")
+        for rid in ids:
+            if rid == "queued":
+                continue
+            self.append(self.event("task_started", rid), self.message(dispatched[rid]["run_token"], rid))
+            if rid == "active":
+                continue
+            elif rid == "stop":
+                self.append(self.event("turn_aborted", rid, reason="Fixture cancelled"))
+            elif rid == "error":
+                self.append(self.event("task_complete", rid, error={"code": "invalid_prompt"}))
+            else:
+                self.append(self.event("task_complete", rid))
+        before = self.image()
+        rows = self.reconcile()
+        statuses = {"complete": "task_complete", "error": "task_error", "stop": "turn_aborted"}
+        for rid, status in statuses.items():
+            self.assertEqual((rows[rid]["status"], rows[rid]["observed_status"]), ("settleable", status))
+            self.assertIn(f"--project={self.project}", shlex.split(rows[rid]["settle_command"]))
+        self.assertEqual(set(rows), set(ids) - {"relay", "partial-terminal"})
+        self.assertEqual([rows[rid]["status"] for rid in ("active", "queued", "partial")],
+                         ["active", "unsettled", "unsettled"])
+        self.assertEqual(self.image(), before)
+        applied = self.reconcile("--apply")
+        for rid, status in statuses.items():
+            self.assertEqual(applied[rid]["status"], "settled")
+            self.assertEqual(self.read(self.rdir(rid) / "result.json")["status"], status)
+            self.assertEqual(self.read(self.rdir(rid) / "dispatch.json")["phase"], "finalized")
+        state = self.read(self.pdir / "state.json")
+        self.assertEqual(set(state["in_flight_rounds"]), {"active", "queued", "relay", "partial", "partial-terminal"})
+        self.assertEqual(state["last_round"]["round_id"], "stop")
+        self.assertEqual(self.read(self.rdir("complete") / "result.json")["delivery_status"], "verified")
+        for rid in ("active", "queued", "relay", "partial", "partial-terminal"):
+            for path in self.rdir(rid).glob("*"):
+                self.assertEqual(path.read_bytes(), before[path.relative_to(self.base)])
+
+    def test_reconcile_accepts_owned_dispatch_after_explicit_repo_override(self):
+        round_id = "moved"
+        new_repo = self.base / "new workspace"
+        new_repo.mkdir()
+        rc, _, err = self.cli("prepare-round", "--round-id", round_id, "--mode", "review")
+        self.assertEqual(rc, 0, err)
+        rdir = self.rdir(round_id)
+        self.assertEqual(self.read(rdir / "round_meta.json")["repo_path"], str(self.repo))
+        with mock.patch.object(bridge, "find_codex_binary", return_value="/usr/bin/true"):
+            rc, _, err = self.cli("bind", "--thread", self.thread, "--repo", str(new_repo))
+            self.assertEqual(rc, 0, err)
+            rc, _, err = self.cli("dispatch", "--round-id", round_id, "--allow-repo-mismatch", "--no-wait")
+            self.assertEqual(rc, 0, err)
+
+        dpath, state_path = rdir / "dispatch.json", self.pdir / "state.json"
+        dispatch, state = self.read(dpath), self.read(state_path)
+        self.assertEqual(dispatch["repo_path"], str(new_repo))
+        self.assertEqual(state["in_flight_rounds"][round_id], dispatch)
+        self.append(self.message(dispatch["run_token"], "ours"), self.event("task_complete", "ours"))
+        (rdir / "report.md").write_text("Fixture report")
+
+        for path, original in ((dpath, dispatch), (state_path, state)):
+            with self.subTest(disagreement=path.name):
+                bridge._write_json_atomic(path, {**original, "repo_path": str(self.repo)})
+                before = self.image()
+                row = self.reconcile("--apply", expected=1)[round_id]
+                self.assertEqual(row["status"], "unverifiable")
+                self.assertEqual(self.image(), before)
+                bridge._write_json_atomic(path, original)
+
+        before = self.image()
+        self.assertEqual(self.reconcile()[round_id]["status"], "settleable")
+        self.assertEqual(self.image(), before)
+        with mock.patch.object(bridge, "capture_git_snapshot", wraps=bridge.capture_git_snapshot) as snapshot:
+            self.assertEqual(self.reconcile("--apply")[round_id]["status"], "settled")
+        snapshot.assert_called_once_with(str(new_repo), dispatch["pre_head"])
+        self.assertEqual(self.read(rdir / "result.json")["delivery_status"], "verified")
+        self.assertEqual(self.read(dpath)["phase"], "finalized")
+        self.assertEqual(self.read(state_path)["in_flight_rounds"], {})
+
+    def test_reconcile_accepts_owned_dispatch_after_same_repo_thread_rebind(self):
+        round_id = "rebound"
+        thread = str(uuid.uuid4())
+        rollout = self.log.with_name(f"rollout-fixture-{thread}.jsonl")
+        rollout.write_bytes(self.record({"type": "session_meta", "payload": {"id": thread}}))
+        _seed_state_db(self.home, [(self.thread, "First", str(self.log), str(self.repo)),
+                                   (thread, "Second", str(rollout), str(self.repo))])
+        for command, *args in (
+            ("prepare-round", "--round-id", round_id, "--mode", "review"),
+            ("bind", "--thread", thread, "--repo", str(self.repo)),
+            ("dispatch", "--round-id", round_id, "--no-wait"),
+        ):
+            proc = subprocess.run(
+                [sys.executable, "-B", bridge.__file__, "--bridges-dir", str(self.root),
+                 "--codex-home", str(self.home), command, "--project", self.project, *args],
+                env=dict(os.environ, CODEX_BIN="/usr/bin/true"), capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        rdir = self.rdir(round_id)
+        dpath, state_path = rdir / "dispatch.json", self.pdir / "state.json"
+        dispatch, state = self.read(dpath), self.read(state_path)
+        self.assertEqual(self.read(rdir / "round_meta.json")["thread_id"], self.thread)
+        self.assertEqual((dispatch["thread_id"], state["thread_id"]), (thread, thread))
+        self.assertEqual(state["in_flight_rounds"][round_id], dispatch)
+        self.append(self.message(dispatch["run_token"], "ours"), self.event("task_complete", "ours"), path=rollout)
+        (rdir / "report.md").write_text("Fixture report")
+
+        former_thread = {**dispatch, "thread_id": self.thread}
+        for path, original, conflicting in (
+            (dpath, dispatch, former_thread),
+            (state_path, state, {**state, "in_flight_rounds": {round_id: former_thread}}),
+            (state_path, state, {**state, "thread_id": self.thread}),
+        ):
+            with self.subTest(conflicting=conflicting):
+                bridge._write_json_atomic(path, conflicting)
+                before = self.image()
+                self.assertEqual(self.reconcile("--apply", expected=1)[round_id]["status"], "unverifiable")
+                self.assertEqual(self.image(), before)
+                bridge._write_json_atomic(path, original)
+
+        before = self.image()
+        row = self.reconcile()[round_id]
+        self.assertEqual((row["status"], row["thread_id"], row["turn_id"]), ("settleable", thread, "ours"))
+        self.assertEqual(self.image(), before)
+        self.assertEqual(self.reconcile("--apply")[round_id]["status"], "settled")
+        result = self.read(rdir / "result.json")
+        self.assertEqual((result["delivery_status"], result["thread_id"], result["turn_id"]),
+                         ("verified", thread, "ours"))
+        self.assertEqual(self.read(dpath)["phase"], "finalized")
+        self.assertEqual(self.read(state_path)["in_flight_rounds"], {})
+
+    def test_reconcile_preserves_watch_metrics_at_the_terminal(self):
+        receipts = {}
+        for method in ("watch", "apply"):
+            dispatch = self.dispatch(method)
+            (self.rdir(method) / "report.md").write_text("Fixture report")
+            self.append(
+                self.event("task_started", method, started_at="2026-01-01T00:00:00Z"),
+                self.message(dispatch["run_token"], method),
+                {"type": "compacted", "payload": {"message": "during"}},
+                {"type": "token_usage_record", "payload": {"thread_id": self.thread, "turn_id": method,
+                 "session_id": self.thread, "response_id": "before", "usage": {"input_tokens": 2, "output_tokens": 1}}},
+                self.event("task_complete", method, completed_at="2026-01-01T00:00:01Z", duration_ms=1000),
+                self.event("task_started", f"{method}-later"),
+                {"type": "compacted", "payload": {"message": "after"}},
+                {"type": "token_usage_record", "payload": {"thread_id": self.thread, "turn_id": f"{method}-later",
+                 "session_id": self.thread, "response_id": "after", "usage": {"input_tokens": 5, "output_tokens": 4}}},
+                self.event("task_complete", f"{method}-later"),
+            )
+            if method == "watch":
+                rc, _, err = self.cli("watch", "--resume-inflight", "--round-id", method, "--json")
+                self.assertEqual(rc, 0, err)
+            else:
+                self.assertEqual(self.reconcile("--apply")[method]["status"], "settled")
+            receipts[method] = self.read(self.rdir(method) / "result.json")
+
+        for field in ("status", "delivery_status", "turn_started_at", "turn_completed_at", "duration_ms",
+                      "compactions_during_turn", "non_object_lines_skipped", "token_usage"):
+            self.assertEqual(receipts["apply"][field], receipts["watch"][field], field)
+        self.assertEqual(receipts["apply"]["compactions_during_turn"], 1)
+        self.assertEqual(receipts["apply"]["token_usage"]["totals"]["total_tokens"], 3)
+
+    def test_reconcile_rejects_conflicts_and_unreadable_records_after_terminal(self):
+        dispatch = self.dispatch("suffix")
+        self.append(self.event("task_started", "ours"), self.message(dispatch["run_token"], "ours"),
+                    self.event("task_complete", "ours"))
+        terminal_prefix = self.log.read_bytes()
+        self.assertEqual(self.reconcile()["suffix"]["status"], "settleable")
+        for suffix in (
+            self.record(self.message(dispatch["run_token"], "later")),
+            self.record(self.message("different-run", "ours")),
+            self.record(self.event("task_started", "ours")),
+            self.record(self.event("turn_aborted", "ours", reason="Conflicts with completion")),
+            b"invalid JSON\n",
+            b'{"type":',
+        ):
+            with self.subTest(suffix=suffix):
+                self.log.write_bytes(terminal_prefix + suffix)
+                before = self.image()
+                row = self.reconcile("--apply", expected=1)["suffix"]
+                self.assertEqual(row["status"], "unverifiable")
+                self.assertEqual(self.image(), before)
+
+    def test_rotation_and_git_snapshot_settle_without_leaving_an_inflight_blocker(self):
+        repo = self.repo
+        for command in (["init", "-q"], ["-c", "user.name=Fixture", "-c", "user.email=fixture",
+                                         "commit", "--allow-empty", "-qm", "Fixture"]):
+            subprocess.run(["git", "-C", str(repo), *command], check=True)
+        dispatch = self.dispatch("rotate")
+        self.append(self.message(dispatch["run_token"], "ours"))
+        self.log.rename(self.log.with_suffix(".jsonl.1"))
+        self.log.write_bytes(self.header)
+        self.append(self.event("task_complete", "ours"))
+        before = self.image()
+        self.assertEqual(self.reconcile()["rotate"]["status"], "settleable")
+        self.assertEqual(self.image(), before)
+        self.assertEqual(self.reconcile("--apply")["rotate"]["status"], "settled")
+        self.assertTrue(self.read(self.rdir("rotate") / "result.json")["git"]["is_git_repo"])
+        self.assertEqual(self.read(self.pdir / "state.json")["in_flight_rounds"], {})
+        repo_dir = repo.relative_to(self.base)
+        self.assertEqual({path: raw for path, raw in self.image().items() if path.is_relative_to(repo_dir)},
+                         {path: raw for path, raw in before.items() if path.is_relative_to(repo_dir)})
+        with mock.patch.object(bridge, "_status_direct_archive", return_value="app_server") as archive_check:
+            _, out, err = self.cli("status", "--json")
+        self.assertTrue(json.loads(out)["direct_archive_eligible"], err)
+        archive_check.assert_called_once()
+
+    def test_reconcile_never_settles_after_newer_rollout_generations_disappear(self):
+        dispatch = self.dispatch("rotate")
+        self.append(self.message(dispatch["run_token"], "ours"), self.event("task_complete", "ours"))
+        (self.rdir("rotate") / "report.md").write_text("Fixture report")
+        self.log.rename(self.log.with_suffix(".jsonl.2"))
+        middle = self.log.with_suffix(".jsonl.1")
+        middle.write_bytes(self.header)
+        self.append(self.event("turn_aborted", "ours", reason="Conflicts with completion"), path=middle)
+        self.log.write_bytes(self.header)
+        command = [sys.executable, "-B", bridge.__file__, "--bridges-dir", str(self.root),
+                   "--codex-home", str(self.home), "reconcile", "--project", self.project, "--json"]
+
+        for removed, reason in (
+            (None, "Conflicting terminal evidence"),
+            (self.log, "Ambiguous or incomplete rollout generations"),
+            (middle, "Ambiguous or incomplete rollout generations"),
+        ):
+            if removed is not None:
+                removed.unlink()
+            before = self.image()
+            for args in ((), ("--apply",)):
+                with self.subTest(removed=removed, args=args):
+                    proc = subprocess.run([*command, *args], capture_output=True, text=True, timeout=5)
+                    self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                    row, = json.loads(proc.stdout)["rounds"]
+                    self.assertEqual((row["round_id"], row["status"], row["mutated"]),
+                                     ("rotate", "unverifiable", False))
+                    self.assertIn(reason, row["reason"])
+                    self.assertEqual(self.image(), before)
+
+    def test_reverify_refuses_incomplete_rotation_and_accepts_contiguous_old(self):
+        result = self.legacy_receipt("legacy", "ours")
+        self.append(self.event("task_complete", "ours"))
+        numbered = self.log.with_suffix(".jsonl.2")
+        self.log.rename(numbered)
+        self.log.write_bytes(self.header)
+        command = ("--resume-inflight", "--round-id", "legacy", "--reverify-report", "--json")
+
+        for missing in (".1", "current"):
+            with self.subTest(missing=missing):
+                if missing == "current":
+                    self.log.unlink()
+                    numbered.rename(self.log.with_suffix(".jsonl.old"))
+                before = self.image()
+                rc, _, err = self.cli("watch", *command)
+                self.assertEqual(rc, 1, err)
+                self.assertIn("Rollout unverifiable", err)
+                self.assertIn("Ambiguous or incomplete rollout generations", err)
+                self.assertEqual(self.image(), before)
+
+        self.log.write_bytes(self.header)
+        rc, _, err = self.cli("watch", *command)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.read(result)["delivery_status"], "verified")
+
+    def test_reconcile_reports_busy_missing_scope_and_conflicting_scope(self):
+        before = self.image()
+        with bridge.state_lock(self.root, self.project):
+            row = self.reconcile("--all", project=False, expected=1)[self.project]
+        self.assertEqual(row["status"], "busy")
+        self.assertEqual(self.reconcile("--apply", project=False, expected=1)[None]["status"], "blocked")
+        with self.assertRaises(SystemExit) as raised, contextlib.redirect_stderr(io.StringIO()):
+            self.cli("reconcile", "--all")
+        self.assertEqual(raised.exception.code, 2)
+        self.assertEqual(self.image(), before)
+        bad = self.root / "projects" / "no-lock"
+        bad.mkdir()
+        row = self.reconcile("--all", project=False, expected=1)["no-lock"]
+        self.assertEqual(row["status"], "blocked")
+        self.assertFalse((bad / ".state.lock").exists())
+
+    def test_unsafe_and_incomplete_rollout_evidence_fails_closed(self):
+        result = self.legacy_receipt("legacy", "ours")
+        terminal = self.record(self.event("task_complete", "ours", error={"code": "invalid_prompt"}))
+        outside = self.base / self.log.name
+        outside.write_bytes(self.header + terminal)
+        original = result.read_bytes()
+
+        def rejected(reason=None, reverify_detail=None):
+            before = self.image()
+            for args in ((), ("--apply",)):
+                row = self.reconcile(*args, expected=1)["legacy"]
+                self.assertEqual(row["status"], "unverifiable")
+                if reason:
+                    self.assertEqual(row["reason"], reason)
+                self.assertEqual(self.image(), before)
+            rc, _, err = self.cli("watch", "--resume-inflight", "--round-id", "legacy", "--reverify-report")
+            self.assertEqual(rc, 1, err)
+            self.assertIn("Rollout unverifiable", err)
+            if reverify_detail:
+                self.assertIn(reverify_detail, err)
+            self.assertEqual(result.read_bytes(), original)
+
+        self.log.unlink()
+        self.log.symlink_to(outside)
+        rejected()
+        self.log.unlink()
+        os.link(outside, self.log)
+        rejected()
+        self.log.unlink()
+        real_parent = self.log.parent
+        moved = self.base / "outside session"
+        real_parent.rename(moved)
+        (moved / self.log.name).write_bytes(self.header + terminal)
+        real_parent.symlink_to(moved, target_is_directory=True)
+        rejected()
+        real_parent.unlink()
+        moved.rename(real_parent)
+        for raw in (
+            self.record({"type": "session_meta", "payload": {"id": str(uuid.uuid4())}}) + terminal,
+            self.header + terminal + b'{"type":',
+            self.header + terminal + b'not JSON\n',
+            self.header + terminal + self.record(self.event("task_complete", "ours")),
+        ):
+            self.log.write_bytes(raw)
+            rejected()
+        self.log.unlink()
+        compressed = self.log.with_suffix(".jsonl.zst")
+        compressed.write_bytes(b"fixture")
+        rejected("rollout_compressed_only")
+        compressed.unlink()
+        with contextlib.closing(sqlite3.connect(self.home / "state_5.sqlite")) as db, db:
+            db.execute("ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'paginated'")
+        rejected("rollout_paginated_only" if self.catalog_snapshot_supported else
+                 "No plaintext rollout and no stable catalog for the exact thread.",
+                 reverify_detail=str(bridge._RolloutFormatError("paginated_only")))
+
+    def test_reverify_accepts_genuinely_missing_rollout_with_stable_ordinary_catalog(self):
+        result = self.legacy_receipt("legacy", "ours")
+        self.log.unlink()
+        before = self.image()
+        for args in ((), ("--apply",)):
+            self.assertEqual(self.reconcile(*args, expected=1)["legacy"]["status"], "unverifiable")
+            self.assertEqual(self.image(), before)
+
+        with mock.patch.object(tempfile, "TemporaryDirectory", wraps=tempfile.TemporaryDirectory) as scratch:
+            rc, out, err = self.cli("watch", "--resume-inflight", "--round-id", "legacy", "--reverify-report", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["delivery_status"], "verified")
+        self.assertEqual(self.read(result)["delivery_status"], "verified")
+        self.assertEqual(scratch.call_count, 0 if self.catalog_snapshot_supported else 1)
+        self.assertEqual({path: raw for path, raw in self.image().items() if path.is_relative_to("home")},
+                         {path: raw for path, raw in before.items() if path.is_relative_to("home")})
+
+    def test_unavailable_catalog_never_opens_substituted_paths_or_vetoes_plaintext(self):
+        result = self.legacy_receipt("legacy", "legacy")
+        dispatch = self.dispatch("stale")
+        self.append(self.event("task_complete", "legacy"), self.message(dispatch["run_token"], "stale"),
+                    self.event("task_complete", "stale"))
+        self.legacy_receipt("mismatch", "mismatch")
+        self.append(self.event("task_complete", "mismatch", error={"code": "invalid_prompt"}))
+        db = self.home / "state_5.sqlite"
+        with contextlib.closing(sqlite3.connect(db)) as connection:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("CREATE TABLE unrelated (id INT)")
+            connection.commit()
+            self.assertGreater(db.with_name(db.name + "-wal").stat().st_size, 0)
+            before = self.image()
+            rows = self.reconcile()
+            self.assertEqual(rows["stale"]["status"], "settleable")
+            self.assertEqual(rows["mismatch"]["status"], "mismatch")
+            self.assertEqual(self.image(), before)
+            rc, _, err = self.cli("watch", "--resume-inflight", "--round-id", "legacy", "--reverify-report", "--json")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(self.reconcile("--apply")["stale"]["status"], "settled")
+        self.assertEqual(self.read(result)["delivery_status"], "verified")
+        outside = self.base / "outside catalog"
+        read = bridge._read_bounded_regular_file
+
+        def replace_catalog(anchor, path, *args):
+            if path == db and not db.is_symlink():
+                db.rename(outside)
+                db.symlink_to(outside)
+            return read(anchor, path, *args)
+
+        with (mock.patch.object(bridge, "_read_bounded_regular_file", side_effect=replace_catalog) as read_file,
+              mock.patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect):
+            self.assertEqual(self.reconcile()["mismatch"]["status"], "mismatch")
+        catalog_reads = [call for call in read_file.call_args_list if call.args[1] == db]
+        self.assertEqual(bool(catalog_reads), self.catalog_snapshot_supported)
+        self.assertEqual(db.is_symlink(), self.catalog_snapshot_supported)
+        self.assertTrue(connect.call_args_list)
+        self.assertTrue(all(call.args == (":memory:",) for call in connect.call_args_list))
+        db.unlink()
+        with db.open("wb") as stream:
+            stream.truncate(bridge._RECONCILE_REPORT_BYTES + 1)
+        self.assertEqual(self.reconcile()["mismatch"]["status"], "mismatch")
+
+    def test_forged_checkpoint_ownership_and_rollout_replacement_cannot_settle(self):
+        dispatch = self.dispatch("target")
+        dpath = self.rdir("target") / "dispatch.json"
+        state_path = self.pdir / "state.json"
+        state = self.read(state_path)
+        self.append(self.message(dispatch["run_token"], "ours"))
+
+        def save(current):
+            bridge._write_json_atomic(dpath, current)
+            bridge._write_json_atomic(state_path, {**state, "in_flight_rounds": {"target": current}})
+
+        cursor = bridge.compute_file_fingerprint(self.log, self.log.stat().st_size)
+        event = self.event("turn_aborted", "ours", reason="Fabricated checkpoint")
+        saved = {**dispatch, "target_turn_id": "ours", "checkpoint": {
+            "rollout_path": str(self.log), "offset": cursor["offset"], "fingerprint": cursor,
+            "target_turn_id": "ours", "terminal_event": event, "terminal_status": "turn_aborted",
+        }}
+        save(saved)
+        self.assertEqual(self.reconcile("--apply", expected=1)["target"]["status"], "unverifiable")
+        save(dispatch)
+        self.append(event)
+        bridge._write_json_atomic(dpath, {**dispatch, "run_token": dispatch["run_token"] + "-other"})
+        self.assertEqual(self.reconcile("--apply", expected=1)["target"]["status"], "unverifiable")
+        save(dispatch)
+        conflicting = self.home / "archived_sessions" / "rollout-conflict.jsonl"
+        conflicting.parent.mkdir()
+        conflicting.write_bytes(self.header)
+        outside = self.base / self.log.name
+        outside.write_bytes(self.log.read_bytes())
+        for hint, reason in ((conflicting, "Conflicting plaintext rollout candidates."),
+                             (outside, "Unsafe rollout path outside")):
+            with self.subTest(hint=hint):
+                save({**dispatch, "rollout_path": str(hint)})
+                row = self.reconcile("--apply", expected=1)["target"]
+                self.assertEqual(row["status"], "unverifiable")
+                self.assertIn(reason, row["reason"])
+        save(dispatch)
+
+        if self.catalog_snapshot_supported:
+            catalog = self.home / "state_5.sqlite"
+            for pointer, reason in ((conflicting, "Conflicting plaintext rollout candidates."),
+                                    (outside, "Unsafe rollout path outside")):
+                with self.subTest(catalog_pointer=pointer):
+                    with contextlib.closing(sqlite3.connect(catalog)) as db, db:
+                        db.execute("UPDATE threads SET rollout_path=? WHERE id=?", (str(pointer), self.thread))
+                    row = self.reconcile("--apply", expected=1)["target"]
+                    self.assertEqual(row["status"], "unverifiable")
+                    self.assertIn(reason, row["reason"])
+            with contextlib.closing(sqlite3.connect(catalog)) as db, db:
+                db.execute("UPDATE threads SET rollout_path=? WHERE id=?", (str(self.log), self.thread))
+        conflicting.unlink()
+        before = self.log.read_bytes()
+        scan = bridge._snapshot_rollout_records
+
+        def replace_during_scan(*args, **kwargs):
+            for item in scan(*args, **kwargs):
+                yield item
+                if item[2] == event:
+                    replacement = self.log.with_suffix(".tmp")
+                    replacement.write_bytes(before)
+                    replacement.replace(self.log)
+
+        with mock.patch.object(bridge, "_snapshot_rollout_records", side_effect=replace_during_scan):
+            self.assertEqual(self.reconcile("--apply", expected=1)["target"]["status"], "unverifiable")
+        # The dispatch cursor belonged to the replaced inode.
+        self.assertFalse((self.rdir("target") / "result.json").exists())

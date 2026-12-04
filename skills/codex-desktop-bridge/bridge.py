@@ -50,6 +50,7 @@ import fcntl
 import functools
 import glob
 import hashlib
+import io
 import itertools
 import json
 import math
@@ -84,7 +85,7 @@ try:
 except ImportError:  # Python 3.10
     tomllib = None
 
-BRIDGE_VERSION = "2.3.1"
+BRIDGE_VERSION = "2.3.2"
 SIDEBAR_BADGE_RUNNING = "🟢 "
 SIDEBAR_BADGE_ERROR = "🔴 "
 _SIDEBAR_REQUEST_TIMEOUT = 1.5
@@ -321,7 +322,7 @@ def _copy_sqlite_snapshot(source: Path, target: Path, *, byte_limit: Optional[in
         )
 
 
-def _sqlite_snapshot_parent(source: Path) -> Path:
+def _sqlite_snapshot_parent(source: Path, *, excluded_roots: tuple[Path, ...] = ()) -> Path:
     candidates = (tempfile.tempdir, *(os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP")), "/tmp", "/var/tmp")
     try:
         home = source.parent.resolve()
@@ -331,7 +332,8 @@ def _sqlite_snapshot_parent(source: Path) -> Path:
         if raw:
             try:
                 parent = Path(os.fsdecode(raw)).resolve(strict=True)
-                if parent.is_dir() and os.access(parent, os.W_OK | os.X_OK) and not _within_existing_path(parent, home):
+                if (parent.is_dir() and os.access(parent, os.W_OK | os.X_OK)
+                        and not any(_within_existing_path(parent, root) for root in (home, *excluded_roots))):
                     return parent
             except (OSError, RuntimeError, ValueError):
                 continue
@@ -923,17 +925,20 @@ def _write_task_atomic(path: Path, content: str | Path) -> None:
 
 
 def _read_runtime_json(path: Path) -> Optional[dict[str, Any]]:
+    is_round_metadata = path.name == "round_meta.json"
     _check_path_type(path, directory=False)
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
     try:
-        value = json.loads(raw)
-    except ValueError as exc:
-        raise ValueError(f"Invalid runtime JSON: {path}") from exc
+        value = _strict_json(raw) if is_round_metadata else json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"Invalid runtime JSON: {path}: {exc}") from exc
     if not isinstance(value, dict):
         raise ValueError(f"Expected a JSON object: {path}")
+    if is_round_metadata and "inline_directive" in value:
+        _pinned_round_profile(value)
     return value
 
 
@@ -949,6 +954,8 @@ def _identifier_key(value: str) -> str:
 
 
 PROFILE_LIMIT = 65536
+PROFILE_INLINE_DIRECTIVE_LIMIT = 400
+_LEGACY_PROFILE_INLINE_DIRECTIVE_LIMIT = 512
 DEFAULT_PROFILE = "default"
 BUILTIN_PROFILES = frozenset({DEFAULT_PROFILE, "pr-review-loop"})
 
@@ -957,6 +964,53 @@ def _validate_profile_name(name: str) -> None:
     _validate_identifier(name, "profile name")
     if _identifier_key(name) in BUILTIN_PROFILES and name not in BUILTIN_PROFILES:
         raise ValueError(f"Profile {name!r} aliases a reserved built-in name; use its exact spelling.")
+
+
+def _extract_profile_inline_directive(
+    text: str, *, limit: int = PROFILE_INLINE_DIRECTIVE_LIMIT,
+) -> Optional[str]:
+    directive = None
+    in_comment = False
+    for line in re.split(r"\r\n|\r|\n", text.removeprefix("\ufeff")):
+        standalone = not in_comment
+        if in_comment:
+            _, close, line = line.partition("-->")
+            if not close:
+                continue
+            in_comment = False
+            line = line.lstrip(" \t")
+        elif not line.strip(" \t"):
+            continue
+        elif not re.match(r" {0,3}<!--", line):
+            break
+        else:
+            line = line.lstrip(" ")
+
+        while line.startswith("<!--"):
+            header = re.match(r"<!--[ \t]*INLINE_DIRECTIVE:", line)
+            if header:
+                if directive is not None:
+                    raise ValueError("Duplicate profile INLINE_DIRECTIVE.")
+                body, close, tail = line[header.end():].partition("-->")
+                if not standalone or not close or tail.strip(" \t"):
+                    raise ValueError("Profile INLINE_DIRECTIVE must occupy one physical line with one closing token.")
+                if "<!--" in body or "--!>" in body or body.endswith("<!-"):
+                    raise ValueError("Profile INLINE_DIRECTIVE contains invalid HTML comment syntax.")
+                if (re.search(r"[\x00-\x08\x0b-\x1f\x7f\x85\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]", body)
+                        or limit == PROFILE_INLINE_DIRECTIVE_LIMIT and re.search(r"[\x80-\x9f]", body)
+                        or any(prefix in body for prefix in ("[AGY-BRIDGE-RUN:", "[CODEX-BRIDGE-"))):
+                    raise ValueError("Profile INLINE_DIRECTIVE contains a forbidden character or protocol marker.")
+                directive = re.sub(r"[ \t]+", " ", body.strip())
+                if len(directive) > limit or not _has_visible_text(directive):
+                    raise ValueError(f"Profile INLINE_DIRECTIVE requires visible text within {limit} characters.")
+            else:
+                _, close, tail = line.partition("-->")
+            in_comment = not close
+            line = tail.lstrip(" \t")
+            standalone = False
+        if line:
+            break
+    return directive
 
 
 def _profile_pin(name: str, data: bytes) -> dict[str, str]:
@@ -974,10 +1028,10 @@ def _profile_pin(name: str, data: bytes) -> dict[str, str]:
     return {"name": name, "sha256": hashlib.sha256(data).hexdigest(), "text": text}
 
 
-def _load_profile(root: Path, name: str) -> dict[str, str]:
+def _load_profile(root: Path, name: str) -> tuple[dict[str, str], Optional[str]]:
     _validate_profile_name(name)
     if name == DEFAULT_PROFILE:
-        return _profile_pin(name, b"")
+        return _profile_pin(name, b""), None
     filename = f"{name}.md"
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
@@ -1009,16 +1063,27 @@ def _load_profile(root: Path, name: str) -> dict[str, str]:
                     raise ValueError(f"Profile {name!r} changed while reading it.")
     except OSError as exc:
         raise ValueError(f"Profile {name!r} could not be read safely: {exc.strerror or 'unavailable'}.") from exc
-    return _profile_pin(name, data)
+    pin = _profile_pin(name, data)
+    return pin, _extract_profile_inline_directive(pin["text"])
 
 
 def _round_profile(
     root: Path, state: dict[str, Any], explicit: Optional[str], metadata: Optional[dict[str, Any]],
-) -> dict[str, str]:
+    *, preparing: bool = False,
+) -> tuple[dict[str, str], Optional[str]]:
     if explicit is not None:
         _validate_profile_name(explicit)
     if metadata is None:
         return _load_profile(root, explicit if explicit is not None else state.get("default_profile", DEFAULT_PROFILE))
+    pin, directive = _pinned_round_profile(metadata, preparing=preparing)
+    if explicit is not None and explicit != pin["name"]:
+        raise RuntimeError(f"The round has locked profile {pin['name']!r}; refusing conflicting --profile {explicit!r}.")
+    return pin, directive
+
+
+def _pinned_round_profile(
+    metadata: dict[str, Any], *, preparing: bool = False,
+) -> tuple[dict[str, str], Optional[str]]:
     if "profile" not in metadata:
         pin = _profile_pin(DEFAULT_PROFILE, b"")
     else:
@@ -1034,9 +1099,18 @@ def _round_profile(
         pin = _profile_pin(name, data)
         if recorded["sha256"] != pin["sha256"]:
             raise ValueError(f"Pinned profile {name!r} has a SHA-256 digest mismatch.")
-    if explicit is not None and explicit != pin["name"]:
-        raise RuntimeError(f"The round has locked profile {pin['name']!r}; refusing conflicting --profile {explicit!r}.")
-    return pin
+    directive = None
+    if pin["name"] != DEFAULT_PROFILE:
+        # Dispatch preserves earlier pins without adding the new field to their sidecars.
+        legacy = not preparing and "inline_directive" not in metadata
+        limit = _LEGACY_PROFILE_INLINE_DIRECTIVE_LIMIT if legacy else PROFILE_INLINE_DIRECTIVE_LIMIT
+        directive = _extract_profile_inline_directive(pin["text"], limit=limit)
+    if "inline_directive" in metadata:
+        recorded_directive = metadata["inline_directive"]
+        if (recorded_directive is not None and not isinstance(recorded_directive, str)
+                or recorded_directive != directive):
+            raise ValueError("Pinned round inline_directive does not match the profile.")
+    return pin, directive
 
 
 def _reject_identifier_alias(parent: Path, name: str) -> None:
@@ -1716,7 +1790,7 @@ def _sync_round_seq_from_explicit_id(state: dict[str, Any], round_id: str) -> No
 
 def _run_git(repo_path: Path, args: list[str]) -> Optional[str]:
     try:
-        res = _run_readonly_probe(["git", "-C", str(repo_path), *args], 10.0)
+        res = _run_readonly_probe(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(repo_path), *args], 10.0)
         if res.returncode == 0:
             return res.stdout.strip()
     except DesktopTaskError:
@@ -2208,7 +2282,10 @@ def _rollout_turn_trigger(payload: dict[str, Any]) -> Optional[str]:
 
 
 def _strict_rollout_object(line: bytes) -> dict[str, Any]:
-    obj = _strict_json(line.decode("utf-8"))
+    return _typed_rollout_object(_strict_json(line.decode("utf-8")))
+
+
+def _typed_rollout_object(obj: Any) -> dict[str, Any]:
     if (not isinstance(obj, dict) or not isinstance(obj.get("type"), str) or not obj["type"]
             or not isinstance(obj.get("payload"), dict)):
         raise ValueError("Expected a typed rollout record.")
@@ -2235,49 +2312,222 @@ def _followed_rollout_object(line: bytes, *, strict: bool) -> Any:
         return _UNREADABLE_ROLLOUT_RECORD
 
 
-def _rollout_turn_events(
-    fd: int, limit: int, *, strict: bool = False, deadline: Optional[float] = None,
-    expected_thread: Optional[str] = None,
-) -> Iterator[tuple[int, dict[str, Any], str, bytes]]:
-    """Stream complete lifecycle events in a fixed prefix of an open rollout."""
-    strict = strict or expected_thread is not None
-    splitter = ChunkLineSplitter()
-    read_offset = line_offset = 0
-    while read_offset < limit:
+_ROLLOUT_STRING_RUN = re.compile(r'[^"\\\x00-\x1f]*(?:\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})[^"\\\x00-\x1f]*)*')
+_ROLLOUT_JSON_TOKEN = re.compile(r'["{}\[\],:]')
+_ROLLOUT_AUDIT_KEY_LIMIT = 8192
+# Enough for all typed classifiers even if every character is written as a Unicode escape.
+_ROLLOUT_AUDIT_CLASSIFIER_LIMIT = 128
+_ROLLOUT_AUDIT_DEPTH_LIMIT = 128
+
+
+class _OversizedRolloutRecord:
+    """Keep a bounded JSON skeleton and validate even the discarded string bytes."""
+
+    def __init__(self) -> None:
+        self.decoder = codecs.getincrementaldecoder("utf-8")()
+        self.skeleton = io.StringIO()
+        self.containers: list[str] = []
+        self.payload_object = False
+        self.key = ""
+        self.last_token = ""
+        self.is_key = False
+        self.string_limit = 0
+        self.in_string = False
+        self.string = ""
+        self.escape_tail = ""
+
+    def _append(self, fragment: str) -> None:
+        if self.skeleton.tell() + len(fragment) >= APP_SERVER_LINE_LIMIT:
+            raise ValueError("Oversized rollout record has too much JSON structure.")
+        self.skeleton.write(fragment)
+
+    def feed(self, data: bytes, *, final: bool = False) -> None:
+        text = self.escape_tail + self.decoder.decode(data, final=final)
+        self.escape_tail = ""
+        pos = 0
+        while pos < len(text):
+            if not self.in_string:
+                match = _ROLLOUT_JSON_TOKEN.search(text, pos)
+                if match is None:
+                    self._append(text[pos:])
+                    break
+                token = match[0]
+                depth = len(self.containers)
+                if token == '"':
+                    self._append(text[pos:match.start()])
+                    self.in_string = True
+                    self.is_key = bool(depth and self.containers[-1] == "}" and self.last_token in ("{", ","))
+                    if self.is_key:
+                        self.string_limit = _ROLLOUT_AUDIT_KEY_LIMIT
+                    elif self.last_token == ":" and (
+                        depth == 1 and self.key == "type"
+                        or depth == 2 and self.payload_object and self.key in ("type", "role")
+                    ):
+                        self.string_limit = _ROLLOUT_AUDIT_CLASSIFIER_LIMIT
+                    else:
+                        self.string_limit = 0
+                else:
+                    self._append(text[pos:match.end()])
+                    if token in ("{", "["):
+                        if depth >= _ROLLOUT_AUDIT_DEPTH_LIMIT:
+                            raise ValueError("Oversized rollout record has too much JSON nesting.")
+                        if depth == 1:
+                            self.payload_object = token == "{" and self.last_token == ":" and self.key == "payload"
+                        self.containers.append("}" if token == "{" else "]")
+                    elif token in ("}", "]"):
+                        if not self.containers or self.containers.pop() != token:
+                            raise ValueError("Invalid container in oversized rollout JSON.")
+                self.last_token = token
+                pos = match.end()
+                continue
+
+            end = _ROLLOUT_STRING_RUN.match(text, pos).end()
+            if self.string_limit:
+                if len(self.string) + end - pos > self.string_limit:
+                    raise ValueError("Oversized rollout record has a JSON key or classifier above the proof limit.")
+                self.string += text[pos:end]
+            if end == len(text):
+                break
+            if text[end] == '"':
+                # An empty string preserves the token's grammar without retaining ordinary text.
+                literal = '"' + self.string + '"'
+                self._append(literal)
+                if self.is_key and (len(self.containers) == 1 or len(self.containers) == 2 and self.payload_object):
+                    self.key = json.loads(literal) if "\\" in self.string else self.string
+                self.in_string, self.string = False, ""
+                pos = end + 1
+            elif text[end] == "\\" and not final and len(text) - end < 6:
+                self.escape_tail = text[end:]
+                break
+            else:
+                raise ValueError("Invalid string in oversized rollout JSON.")
+
+    def finish(self) -> dict[str, Any]:
+        self.feed(b"", final=True)
+        if self.in_string:
+            raise ValueError("Incomplete string in oversized rollout JSON.")
+        obj = _typed_rollout_object(_strict_json(self.skeleton.getvalue()))
+        kind, payload = obj["type"], obj["payload"]
+        payload_type = payload.get("type")
+        event = _rollout_event_type(payload_type)
+        # Never let a skeleton substitute for data used by turn correlation or accounting.
+        if (kind in ("session_meta", "event_msg", "compacted", "turn_context", "token_usage_record")
+                or event == "task_started" or event in _ROLLOUT_TERMINAL_EVENTS
+                or (kind == "response_item" and payload_type == "message" and payload.get("role") == "user")):
+            raise ValueError("Oversized rollout record may carry lifecycle or correlation evidence.")
+        return obj
+
+
+def _audit_rollout_lines(
+    chunks: Iterator[bytes],
+) -> Iterator[tuple[bytes | _OversizedRolloutRecord, int]]:
+    """Frame physical lines while retaining original lengths, including the newline."""
+    parts: list[bytes] = []
+    size = 0
+    first = True
+    oversized = None
+    for chunk in chunks:
+        pos = 0
+        while pos < len(chunk):
+            newline = chunk.find(b"\n", pos)
+            end = len(chunk) if newline == -1 else newline
+            part = chunk[pos:end]
+            size += len(part)
+            if oversized is None and size >= APP_SERVER_LINE_LIMIT:
+                if first:
+                    raise ValueError("The first rollout line exceeds the observation limit.")
+                oversized = _OversizedRolloutRecord()
+                for prior in parts:
+                    oversized.feed(prior)
+                parts.clear()
+            if oversized is not None:
+                oversized.feed(part)
+            else:
+                parts.append(part)
+            if newline == -1:
+                break
+            yield oversized if oversized is not None else b"".join(parts), size + 1
+            parts.clear()
+            size, first, oversized = 0, False, None
+            pos = newline + 1
+
+
+def _snapshot_rollout_chunks(fd: int, limit: int, deadline: Optional[float]) -> Iterator[bytes]:
+    offset = 0
+    while offset < limit:
         if deadline is not None:
             _relay_wait_budget(deadline, 0.0)
-        chunk = os.pread(fd, min(131072, limit - read_offset), read_offset)
+        chunk = os.pread(fd, min(131072, limit - offset), offset)
         if not chunk:
             raise OSError("Rollout was truncated during the scan.")
-        read_offset += len(chunk)
-        for line, length in splitter.feed_with_lengths(chunk):
-            offset, line_offset = line_offset, line_offset + length
-            if not strict and not any(event in line for event in (
-                b"task_started", b"turn_started", b"task_complete", b"turn_complete", b"turn_aborted",
-            )):
-                continue
-            try:
-                obj = _strict_rollout_object(line) if strict else json.loads(line.decode("utf-8", errors="replace"))
-            except (ValueError, RecursionError) as exc:
-                if strict:
-                    raise ValueError(f"Malformed rollout JSON at byte {offset}.") from exc
-                continue
-            if not isinstance(obj, dict):
-                continue
-            kind = obj.get("type")
-            if expected_thread is not None and (
-                offset == 0 and kind != "session_meta"
-                or kind == "session_meta" and obj["payload"].get("id") != expected_thread
-            ):
-                raise ValueError("The rollout does not belong to the exact expected session.")
-            if kind != "event_msg":
-                continue
-            payload = obj.get("payload")
-            event = _rollout_event_type(payload.get("type")) if isinstance(payload, dict) else None
-            if event == "task_started" or event in _ROLLOUT_TERMINAL_EVENTS:
-                yield offset, obj, event, line
+        offset += len(chunk)
+        yield chunk
+
+
+def _snapshot_rollout_records(
+    fd: int, limit: int, *, strict: bool, deadline: Optional[float], expected_thread: Optional[str],
+    record_limit: Optional[int] = None,
+) -> Iterator[tuple[int, int, dict[str, Any], Optional[bytes]]]:
+    chunks = _snapshot_rollout_chunks(fd, limit, deadline)
+    if record_limit is not None:
+        strict = True
+        lines = _audit_rollout_lines(chunks)
+    else:
+        splitter = ChunkLineSplitter()
+        lines = (record for chunk in chunks for record in splitter.feed_with_lengths(chunk))
+    line_offset = 0
+    for record, length in lines:
+        if record_limit is not None:
+            _relay_wait_budget(deadline, 0.0)
+            record_limit -= 1
+            if record_limit < 0:
+                raise ValueError("Rollout replay exceeded the record limit.")
+        offset, line_offset = line_offset, line_offset + length
+        line = record if isinstance(record, bytes) else None
+        if line is not None and not strict and not any(event in line for event in (
+            b"task_started", b"turn_started", b"task_complete", b"turn_complete", b"turn_aborted",
+        )):
+            continue
+        try:
+            if isinstance(record, _OversizedRolloutRecord):
+                obj = record.finish()
+            else:
+                obj = _strict_rollout_object(record) if strict else json.loads(record.decode("utf-8", errors="replace"))
+        except (ValueError, RecursionError) as exc:
+            if strict:
+                raise ValueError(f"Malformed rollout JSON at byte {offset}.") from exc
+            continue
+        if not isinstance(obj, dict):
+            continue
+        kind = obj.get("type")
+        if expected_thread is not None and (
+            offset == 0 and kind != "session_meta"
+            or kind == "session_meta" and obj["payload"].get("id") != expected_thread
+        ):
+            raise ValueError("The rollout does not belong to the exact expected session.")
+        yield offset, line_offset, obj, line
     if strict and line_offset != limit:
         raise OSError("Rollout changed at the captured line boundary during the scan.")
+    if record_limit is not None:
+        _relay_wait_budget(deadline, 0.0)
+
+
+def _rollout_turn_events(
+    fd: int, limit: int, *, strict: bool = False, deadline: Optional[float] = None,
+    expected_thread: Optional[str] = None, record_limit: Optional[int] = None,
+) -> Iterator[tuple[int, dict[str, Any], str, bytes]]:
+    """Stream complete lifecycle events in a fixed prefix of an open rollout."""
+    for offset, _, obj, line in _snapshot_rollout_records(
+        fd, limit, strict=strict or expected_thread is not None, deadline=deadline, expected_thread=expected_thread,
+        record_limit=record_limit,
+    ):
+        if obj.get("type") != "event_msg":
+            continue
+        payload = obj.get("payload")
+        event = _rollout_event_type(payload.get("type")) if isinstance(payload, dict) else None
+        if event == "task_started" or event in _ROLLOUT_TERMINAL_EVENTS:
+            assert line is not None
+            yield offset, obj, event, line
 
 
 _ROLLOUT_OBSERVATIONS = {
@@ -2580,11 +2830,11 @@ class _OpenRolloutHistory:
 
 def _scan_open_rollout_turns(
     fd: int, limit: int, *, strict: bool = False, deadline: Optional[float] = None,
-    expected_thread: Optional[str] = None,
+    expected_thread: Optional[str] = None, record_limit: Optional[int] = None,
 ) -> _OpenRolloutHistory:
     history = _OpenRolloutHistory()
     for offset, obj, event, line in _rollout_turn_events(
-        fd, limit, strict=strict, deadline=deadline, expected_thread=expected_thread,
+        fd, limit, strict=strict, deadline=deadline, expected_thread=expected_thread, record_limit=record_limit,
     ):
         if deadline is not None:
             _relay_wait_budget(deadline, 0.0)
@@ -3871,8 +4121,13 @@ class RolloutFollower:
                         os.close(fd)
         return False
 
-    def open_for_resume(self, inflight: dict[str, Any]) -> TurnWatchState:
-        """Recover state and a matching cursor together, before processing any new lines."""
+    def open_for_resume(
+        self, inflight: dict[str, Any], *, snapshot: Optional[list[_ReconcileSegment]] = None,
+        deadline: Optional[float] = None,
+    ) -> TurnWatchState:
+        """Recover a live cursor or drain an already validated, fixed-size snapshot."""
+        if snapshot is not None:
+            return self._resume_snapshot(inflight, snapshot, deadline)
         self.watcher = KqueueWatcher()
         self.directory_mtime_ns = self._live_directory_mtime()
         checkpoint = inflight.get("checkpoint")
@@ -3976,6 +4231,125 @@ class RolloutFollower:
                 raise _RolloutFormatError("mixed_history")
             self.pending_reopen = True
             self.replay_initial_archives = True
+        return state
+
+    def _resume_snapshot(
+        self, inflight: dict[str, Any], segments: list[_ReconcileSegment], deadline: float,
+    ) -> TurnWatchState:
+        state = TurnWatchState(run_token=inflight["run_token"])
+        if not segments:
+            return state
+        floor = inflight.get("start_offset")
+        start = _reconcile_cursor(segments, floor, inflight.get("start_fingerprint"))
+        checkpoint = inflight.get("checkpoint")
+        target = inflight.get("target_turn_id")
+        if checkpoint is not None:
+            cp_index = _reconcile_cursor(segments, checkpoint.get("offset"), checkpoint.get("fingerprint"))
+            if (cp_index, checkpoint["offset"]) < (start, floor):
+                raise ValueError("Checkpoint precedes the verified dispatch cursor.")
+            target = checkpoint.get("target_turn_id") or target
+
+        self.expected_fingerprint = compute_fd_fingerprint(segments[start].fd, floor, require_complete=True)
+        self.boundary_verified = True
+        # Anonymous aborts require a single continuous verified prefix and suffix.
+        state.requires_explicit_abort = len(segments) > 1 or (
+            checkpoint is not None and checkpoint.get("requires_explicit_abort") is True
+        )
+        history = _scan_open_rollout_turns(
+            segments[start].fd, floor, deadline=deadline, expected_thread=self.thread_id,
+            record_limit=_RECONCILE_RECORDS,
+        )
+        state.active_turns = {key for key in history.active if isinstance(key, str)}
+        state.requires_explicit_abort |= bool(history.pending) or len(state.active_turns) != len(history.active)
+        state.observation_prefix_idle = history.idle
+
+        terminal = terminal_path = terminal_position = None
+        own_marker_ids: set[str] = set()
+        earlier_terminals: set[str] = set()
+        explicit_terminals: dict[str, dict[str, Any]] = {}
+        conflicts: set[str] = set()
+        try:
+            for index, segment in enumerate(segments):
+                self.fd = segment.fd  # Borrow the verified descriptor from the snapshot.
+                self.dev, self.ino = _file_identity(os.fstat(segment.fd))[:2]
+                self.rollout_path = segment.path
+                self.offset = self.parsed_offset = floor if index == start else 0
+                if index == start:
+                    self._begin_observation(state)
+                else:
+                    self.observation_window = None
+                for offset, end, obj, line in _snapshot_rollout_records(
+                    segment.fd, segment.size, strict=True, deadline=deadline, expected_thread=self.thread_id,
+                    record_limit=_RECONCILE_RECORDS,
+                ):
+                    payload = obj["payload"]
+                    event = _rollout_event_type(payload.get("type")) if obj["type"] == "event_msg" else None
+                    turn = payload.get("turn_id")
+                    if index < start or index == start and offset < floor:
+                        if event in _ROLLOUT_TERMINAL_EVENTS and isinstance(turn, str):
+                            earlier_terminals.add(turn)
+                        continue
+
+                    if isinstance(turn, str):
+                        if event in _ROLLOUT_TERMINAL_EVENTS:
+                            if turn in explicit_terminals and obj != explicit_terminals[turn]:
+                                conflicts.add(turn)
+                            explicit_terminals[turn] = obj
+                        elif event == "task_started" and turn in explicit_terminals:
+                            conflicts.add(turn)
+                        elif event == "task_started" and terminal is not None and turn == state.target_turn_id:
+                            conflicts.add(turn)
+                    message = _rollout_user_message(obj["type"], payload)
+                    if message and message[1]:
+                        token = extract_bridge_header_token(message[0], state.run_token)
+                        if token == state.run_token:
+                            _reconcile_terminal_identity(obj, self.thread_id)
+                            own_marker_ids.add(message[1])
+                        elif terminal is not None and token is not None:
+                            conflicts.add(message[1])
+                    # Match watch's terminal state while still validating every suffix record.
+                    if terminal is not None:
+                        continue
+                    if event == "task_started" and not turn:
+                        state.requires_explicit_abort = True
+                    self.parsed_offset = end
+                    window = self.observation_window
+                    # A skeleton has no original bytes to include in an observation digest.
+                    if window is not None and (line is None or not window.add(line, offset, end)
+                                               or not window.track_opening(obj, offset, self.thread_id)):
+                        self.observation_window = None
+                    if process_rollout_object(obj, state):
+                        terminal = state.terminal_event
+                        _reconcile_terminal_identity(terminal, self.thread_id)
+                        terminal_path, terminal_position = segment.path, (index, end)
+                        self._finish_observation(obj, state, inflight["dispatch_seq"], deadline, checkpoint=True)
+        finally:
+            self.fd = None
+            self.observation_window = None
+
+        observed_turn = state.target_turn_id
+        if (len(own_marker_ids) > 1 or target is not None and target != observed_turn
+                or observed_turn is not None and (
+                    observed_turn in state.foreign_turn_ids or own_marker_ids and observed_turn not in own_marker_ids
+                )):
+            raise ValueError("Conflicting rollout evidence for the dispatch turn.")
+        if terminal is not None:
+            if (observed_turn is None or observed_turn in state.active_turns
+                    or observed_turn in earlier_terminals or observed_turn in conflicts
+                    or explicit_terminals.get(observed_turn, terminal) != terminal):
+                raise ValueError("Conflicting terminal evidence for the dispatch turn.")
+            self.rollout_path = terminal_path
+        if checkpoint is not None and "terminal_event" in checkpoint and checkpoint["terminal_event"] is not None:
+            saved = _checkpoint_terminal_status(checkpoint, inflight.get("target_turn_id"))
+            if (saved is None or saved != state.terminal_status or checkpoint["terminal_event"] != terminal
+                    or (cp_index, checkpoint["offset"]) != terminal_position):
+                raise ValueError("Terminal checkpoint disagrees with the verified rollout.")
+            if "terminal_observation_v1" in checkpoint:
+                saved_observation = _validated_terminal_observation(inflight, checkpoint, self.thread_id)
+                if saved_observation is None or saved_observation != state.terminal_observation:
+                    raise ValueError("Terminal checkpoint observation disagrees with the verified rollout.")
+            else:
+                state.terminal_observation = None
         return state
 
     def _allow_newer_unstamped_segments(
@@ -4623,12 +4997,20 @@ def evaluate_report_freshness(
     *,
     relay: Optional[dict[str, Any]] = None,
     require_valid_relay_report: bool = True,
+    report_root: Optional[Path] = None,
 ) -> tuple[bool, Optional[bool], Optional[str], dict[str, Any]]:
     """
     Single-read atomic report evaluation: hash, non_empty (Unicode/BOM aware), and text preview
     are ALL computed from the exact same `read_bytes()` snapshot!
     """
-    if relay is None:
+    if report_root is not None and report_path is not None:
+        try:
+            raw = _read_bounded_regular_file(report_root, report_path, _RECONCILE_REPORT_BYTES, "round report")
+        except FileNotFoundError:
+            after, report_text = read_report_snapshot(None)
+        else:
+            after, report_text = _report_snapshot_from_bytes(raw)
+    elif relay is None:
         after, report_text = read_report_snapshot(report_path)
     else:
         after, report_text = _relay_report_snapshot(report_path, relay, require_valid=require_valid_relay_report)
@@ -4669,6 +5051,7 @@ def build_result_summary(
     queued_msg_id: Optional[str] = None,
     note: Optional[str] = None,
     relay: Optional[dict[str, Any]] = None,
+    report_root: Optional[Path] = None,
 ) -> dict[str, Any]:
     terminal_event = watch_state.terminal_event or {}
     term_payload = terminal_event.get("payload", {})
@@ -4698,6 +5081,7 @@ def build_result_summary(
 
     report_exists, report_updated, report_text, report_after_meta = evaluate_report_freshness(
         report_path, report_before_meta, relay=relay, require_valid_relay_report=status != "task_error",
+        report_root=report_root,
     )
 
     note = _with_checkpoint_warning(note, watch_state.checkpoint_warning)
@@ -4818,6 +5202,7 @@ def commit_round_result(
     queue_status_note: Optional[Callable[[str], Optional[str]]] = None,
     terminal_checkpoint: Optional[dict[str, Any]] = None,
     watch_state: Optional[TurnWatchState] = None,
+    locked_state: Optional[dict[str, Any]] = None,
 ) -> tuple[dict[str, Any], Optional[Path]]:
     """
     Atomically commit result.json, dispatch.json, and state.json under the SAME exclusive project lock.
@@ -4830,14 +5215,17 @@ def commit_round_result(
     if rdir is None or round_id is None:
         return result, None
 
-    with state_lock(bridges_dir, project):
-        state = _read_state_unlocked(bridges_dir, project)
+    # Reconcile arrives with the exclusive lock already held from evidence to commit.
+    with (state_lock(bridges_dir, project) if locked_state is None else contextlib.nullcontext()):
+        state = _read_state_unlocked(bridges_dir, project) if locked_state is None else locked_state
         rdir = _active_round_path(project_dir(bridges_dir, project), round_id, state, rdir)
         _require_binding(state)
         result_path = rdir / "result.json"
         dpath = rdir / "dispatch.json"
         dmeta = _read_runtime_json(dpath)
         existing = _read_runtime_json(result_path)
+        if locked_state is not None and existing is not None:
+            raise RuntimeError(f"A result already exists for {round_id!r}.")
         _check_round_identity(dmeta, project, round_id, dpath)
         _check_round_identity(existing, project, round_id, result_path)
         _check_round_identity(result, project, round_id, result_path)
@@ -5291,7 +5679,7 @@ class _RolloutCatalog:
 
 
 def _thread_history_from_snapshot(
-    connection: sqlite3.Connection, thread: str, *, require_archive_status: bool = False,
+    connection: sqlite3.Connection, thread: str, *, require_archive_status: bool = False, strict: bool = False,
 ) -> Optional[_CatalogHistory]:
     # Bound each lookup, including the advisory's probe of smaller legacy tables.
     deadline = time.monotonic() + 0.02
@@ -5309,22 +5697,24 @@ def _thread_history_from_snapshot(
         projection = ", ".join(name if name in columns else "NULL" for name in fields)
         collation = "NOCASE" if require_archive_status else "BINARY"
         query = f"SELECT {projection} FROM threads WHERE id COLLATE {collation} = ? LIMIT 2"
-        if not require_archive_status:
+        if not (require_archive_status or strict):
             plan = connection.execute("EXPLAIN QUERY PLAN " + query, (thread,)).fetchall()
             if not any(detail.startswith("SEARCH threads USING ") and "(id=?)" in detail for *_, detail in plan):
                 return None
         rows = connection.execute(query, (thread,)).fetchall()
-        if len(rows) > 1 and require_archive_status:
-            raise ValueError("The catalog contains duplicate sibling rows.")
+        if len(rows) > 1 and (require_archive_status or strict):
+            raise ValueError("The catalog contains duplicate thread rows.")
         if len(rows) == 1:
             mode, path = rows[0][:2]
             archived = rows[0][2] if require_archive_status else 0
             if archived not in (0, 1):
                 raise ValueError("The catalog has an invalid sibling archive status.")
+            if strict and path not in (None, "") and not _absolute_text_path(path):
+                raise ValueError("The catalog contains an invalid rollout path.")
             known_mode = mode if mode in (None, "legacy", "paginated") else "unknown"
             return _CatalogHistory(known_mode, Path(path) if _absolute_text_path(path) else None, archived == 1)
     except sqlite3.Error:
-        if require_archive_status:
+        if require_archive_status or strict:
             raise
     finally:
         connection.set_progress_handler(None, 0)
@@ -5439,10 +5829,10 @@ def _strict_json(raw: str) -> Any:
             result[key] = value
         return result
 
-    def reject_constant(_: str) -> Any:
+    def parse_constant(_token: str) -> Any:
         raise ValueError("Invalid JSON constant.")
 
-    return json.loads(raw, object_pairs_hook=single_keys, parse_constant=reject_constant)
+    return json.loads(raw, object_pairs_hook=single_keys, parse_constant=parse_constant)
 
 
 def _parse_relay_report(text: str, claim: dict[str, Any]) -> dict[str, Any]:
@@ -7668,7 +8058,7 @@ def _reserve_desktop_relay(
         else:
             task = _desktop_relay_task(claim, rdir / "report.md")
             dispatch_args = _relay_dispatch_args(root, claim, task, _relay_wait_budget(deadline, 0.0))
-            plan = _plan_dispatch(dispatch_args, launcher_dir, launcher_state, rdir, metadata, profile)
+            plan = _plan_dispatch(dispatch_args, launcher_dir, launcher_state, rdir, metadata, profile, None)
             if plan.rollout_path != _rollout_in_sessions(home, rollout):
                 raise DesktopTaskError("launcher_unavailable", "The launcher rollout changed before reservation.")
         _relay_wait_budget(deadline, 0.0)
@@ -10246,6 +10636,206 @@ def cmd_gc(args: argparse.Namespace) -> int:
     return int(any(row["status"] in ("busy", "blocked") for row in rows))
 
 
+def _reconcile_home(
+    explicit: Optional[str], *records: dict[str, Any],
+) -> Path:
+    values = [record["codex_home"] for record in records if record.get("codex_home") is not None]
+    if any(not _absolute_text_path(value) for value in values):
+        raise ValueError("Invalid recorded CODEX_HOME.")
+    homes = {_checked_root_path(value, "--codex-home") for value in values}
+    home = _checked_root_path(explicit, "--codex-home") if explicit is not None else (
+        next(iter(homes)) if homes else _checked_root_path(str(DEFAULT_CODEX_HOME), "--codex-home")
+    )
+    if homes - {home}:
+        raise ValueError("Conflicting CODEX_HOME values for the round.")
+    return home
+
+
+def _reconcile_receipt_terminal(
+    explicit_home: Optional[str], state: dict[str, Any], dispatch: dict[str, Any], receipt: dict[str, Any],
+    *, catalog_temp_exclusions: tuple[Path, ...] = (),
+) -> Optional[dict[str, Any]]:
+    thread = receipt.get("thread_id") or dispatch.get("thread_id")
+    turn = receipt["turn_id"]
+    if not isinstance(turn, str):
+        raise ValueError("Invalid receipt turn ID.")
+    if not thread:
+        raise ValueError("Missing historical thread ID in dispatch and result receipts.")
+    if dispatch.get("thread_id") not in (None, thread):
+        raise ValueError("Conflicting thread IDs in dispatch and result receipts.")
+    binding = state if state.get("thread_id") == thread else {}
+    records = (receipt, dispatch)
+    home = _reconcile_home(explicit_home, *(records if any(rec.get("codex_home") for rec in records) else (binding,)))
+    path, terminal = _exact_receipt_terminal(
+        home, thread, turn, receipt.get("rollout_path"), dispatch.get("rollout_path"),
+        binding.get("rollout_path") if not any(rec.get("rollout_path") for rec in records) else None,
+        catalog_temp_exclusions=catalog_temp_exclusions,
+    )
+    if terminal is None:
+        return None
+    watch = TurnWatchState(target_turn_id=turn)
+    process_rollout_object(terminal, watch)
+    return {"rollout_path": str(path), **_reconcile_terminal_fields(watch)}
+
+
+def _reconcile_inflight(
+    args: argparse.Namespace, state: dict[str, Any], rdir: Path, row: dict[str, Any],
+    metadata: Optional[dict[str, Any]], disk: Optional[dict[str, Any]], indexed: dict[str, Any],
+) -> None:
+    project, round_id = state["project"], rdir.name
+    root = args.bridges_dir
+    _require_binding(state)
+    _active_round_path(rdir.parent.parent, round_id, state, rdir)
+    _assert_round_scope(rdir, state, metadata, disk, indexed)
+    # Dispatch can supersede the prepared thread or repo. The dispatch receipt,
+    # index, and active binding must still agree on ownership.
+    if (not metadata or not disk or any(record.get("project") != project or record.get("round_id") != round_id
+                                       for record in (metadata, disk, indexed))
+            or _receipt_owner(disk, round_id) is None or _receipt_owner(disk, round_id) != _receipt_owner(indexed, round_id)
+            or any(disk.get(key) != indexed.get(key) for key in (
+                "thread_id", "repo_path", "mode", "codex_home", "rollout_path", "start_offset", "start_fingerprint",
+                "task_path", "report_path", "report_before_meta",
+            ))
+            or disk.get("thread_id") != state["thread_id"]
+            or disk.get("repo_path") != state.get("repo_path")
+            or metadata.get("batch_id") is not None and metadata["batch_id"] != disk.get("batch_id")
+            or disk.get("mode") not in MODE_PROMPTS or disk["mode"] != metadata.get("mode")
+            or any(record.get("phase") not in ("intent", "unknown", "queued_after_nonzero_exit", "queued")
+                   for record in (disk, indexed))):
+        raise ValueError("In-flight round metadata, binding, and dispatch ownership do not agree.")
+
+    checkpoints = [record["checkpoint"] for record in (disk, indexed) if record.get("checkpoint") is not None]
+    if any(not isinstance(cp, dict) for cp in checkpoints) or (
+        len(checkpoints) == 2 and checkpoints[0] != checkpoints[1]
+    ):
+        raise ValueError("Dispatch and index contain different checkpoints.")
+    targets = [rec["target_turn_id"] for rec in (disk, indexed, *checkpoints) if rec.get("target_turn_id") is not None]
+    if any(not isinstance(target, str) or target != targets[0] for target in targets):
+        raise ValueError("In-flight receipts have conflicting turn identities.")
+
+    owner = _merge_dispatch_records(indexed, disk)
+    thread, token, seq = owner["thread_id"], owner["run_token"], owner["dispatch_seq"]
+    if not token.startswith(f"{quote(project, safe='')}:{quote(round_id, safe='')}:"):
+        raise ValueError("Run marker does not belong to the owning project and round.")
+    if seq > state["dispatch_seq"]:
+        raise ValueError("Round sequence is outside its project index.")
+    home = _reconcile_home(args.codex_home, owner, state)
+    _assert_round_scope(rdir, state, owner, {"codex_home": str(home)})
+    recorded = _reconcile_rollout_path(home, owner.get("rollout_path"))
+    checkpoint_path = owner["checkpoint"].get("rollout_path") if owner.get("checkpoint") is not None else None
+    report = _runtime_output_path(root, owner["report_path"], rdir, "--report-file") if owner.get("report_path") else None
+    if report is not None:
+        _assert_round_scope(report.parent, state, owner, metadata, {"codex_home": str(home)})
+    row["turn_id"] = owner.get("target_turn_id")
+    started = time.monotonic()
+    deadline = started + _RECONCILE_SECONDS
+    follower = RolloutFollower(recorded, 0, home, thread)
+    result = None
+    with _reconcile_rollout_snapshot(home, thread, deadline, (str(recorded), checkpoint_path)) as segments:
+        if not segments:
+            row.update(status="unverifiable", reason="No verified plaintext rollout for the dispatch.")
+            return
+        watch = follower.open_for_resume(owner, snapshot=segments, deadline=deadline)
+        row.update(turn_id=watch.target_turn_id, rollout_path=str(follower.rollout_path))
+        if watch.terminal_status not in TERMINAL_STATUSES:
+            row["status"] = "active" if watch.target_turn_id or watch.pending_correlation else "unsettled"
+            return
+        row.update(kind="stale_inflight", status="settleable", **_reconcile_terminal_fields(watch),
+                   settle_command=shlex.join(["bridge.py", "--bridges-dir", str(root), "--codex-home", str(home),
+                                              "watch", f"--project={project}", "--resume-inflight",
+                                              f"--round-id={round_id}", "--json"]))
+        if args.apply:
+            remaining = _RELAY_LOCK_DEADLINE.set(deadline)
+            try:
+                result = build_result_summary(
+                    project=project, round_id=round_id, mode=owner["mode"], dispatch_seq=seq, thread_id=thread,
+                    rollout_path=follower.rollout_path, status=watch.terminal_status, watch_state=watch,
+                    task_path=Path(owner["task_path"]) if owner.get("task_path") else None,
+                    report_path=report, report_root=root, report_before_meta=owner.get("report_before_meta"),
+                    git_snapshot=capture_git_snapshot(owner.get("repo_path"), owner.get("pre_head")),
+                    watch_elapsed_sec=time.monotonic() - started, dispatched_at=owner.get("dispatched_at"),
+                    queued_msg_id=owner.get("queued_message_id"),
+                )
+            finally:
+                _RELAY_LOCK_DEADLINE.reset(remaining)
+    if result is not None:
+        _, path = commit_round_result(
+            bridges_dir=root, project=project, round_id=round_id, rdir=rdir, run_token=token, dispatch_seq=seq,
+            result=result, watch_state=watch, terminal_checkpoint=follower.terminal_checkpoint, locked_state=state,
+        )
+        if path is None:
+            raise ValueError("In-flight ownership changed before committing the result.")
+        row.update(status="settled", mutated=True, result_path=str(path))
+
+
+def _reconcile_project(args: argparse.Namespace, pdir: Path, state: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    rounds = _round_parent(pdir, "rounds")
+    inflight = state["in_flight_rounds"]
+    names = set(inflight)
+    if rounds.exists():
+        names.update(entry.name for entry in rounds.iterdir())
+    for round_id in sorted(names):
+        rdir = rounds / round_id
+        row = {"project": pdir.name, "round_id": round_id, "mutated": False}
+        try:
+            meta, dispatch, result = _read_round_sidecars(rdir, pdir.name)
+            indexed = inflight.get(round_id)
+            if any("desktop_relay" in rec for rec in (meta, dispatch, indexed) if rec is not None):
+                continue
+            if result is not None:
+                # A partially committed result still belongs to the original writer.
+                if _terminal_receipt(result) and result.get("thread_id") and result.get("turn_id"):
+                    row.update(kind="receipt", thread_id=result["thread_id"], turn_id=result["turn_id"],
+                               recorded_status=result["status"], result_path=str(rdir / "result.json"))
+                    observed = _reconcile_receipt_terminal(args.codex_home, state, dispatch or {}, result)
+                    if observed is None:
+                        row.update(status="unverifiable", reason="No verified terminal for the exact receipt turn.")
+                    elif observed["observed_status"] != row["recorded_status"]:
+                        row.update(kind="receipt_mismatch", status="mismatch", **observed)
+                    else:
+                        continue
+                elif indexed is not None:
+                    row.update(kind="in_flight", status="unsettled", reason="An existing result was preserved.")
+                else:
+                    continue
+            elif indexed is not None and "desktop_relay" not in state:
+                row.update(kind="in_flight", thread_id=indexed.get("thread_id"), turn_id=indexed.get("target_turn_id"))
+                _reconcile_inflight(args, state, rdir, row, meta, dispatch, indexed)
+            else:
+                continue
+        except (OSError, TypeError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            row.update(status="unverifiable", reason=getattr(exc, "reason", str(exc)), detail=str(exc))
+        yield row
+
+
+def cmd_reconcile(args: argparse.Namespace) -> int:
+    rows = []
+    if args.apply and not (args.project or args.all):
+        rows.append({"project": None, "status": "blocked", "reason": "reconcile --apply requires --project NAME or --all."})
+    else:
+        for pdir in _project_paths(args.bridges_dir, args.project):
+            try:
+                with state_lock(args.bridges_dir, pdir.name, shared=not args.apply, nonblocking=True):
+                    state = _read_state_unlocked(args.bridges_dir, pdir.name)
+                    rows.extend(_reconcile_project(args, pdir, state))
+            except BlockingIOError:
+                rows.append({"project": pdir.name, "status": "busy", "reason": "project lock is held"})
+            except (OSError, ValueError, RuntimeError) as exc:
+                rows.append({"project": pdir.name, "status": "blocked", "reason": str(exc)})
+    if args.json or not rows:
+        _print_rows(rows, "rounds", args.json)
+    else:
+        for row in rows:
+            label = "/".join(value for value in (row.get("project"), row.get("round_id")) if value) or "reconcile"
+            detail = row.get("detail") or row.get("reason") or " ".join(
+                f"{key}={row[key]}" for key in ("recorded_status", "observed_status", "error_code") if row.get(key)
+            )
+            print(f"{label}: {row['status']}" + (f" ({detail})" if detail else ""))
+            if row["status"] == "settleable":
+                print(f"  {row['settle_command']}")
+    return int(any(row["status"] in ("busy", "blocked", "unverifiable") for row in rows))
+
+
 def _safe_tree_members(directory: Path) -> Iterator[tuple[Path, bool]]:
     """Walk a managed tree without following links or special files."""
     for entry in sorted(directory.iterdir()):
@@ -10501,7 +11091,7 @@ def cmd_prepare_round(args: argparse.Namespace) -> int:
         existing_meta = _read_runtime_json(rdir / "round_meta.json") if rdir is not None else None
         if existing_meta is not None and "desktop_relay" in existing_meta:
             raise DesktopTaskError("reserved_round", "A dedicated Desktop relay round cannot be re-prepared.")
-        profile = _round_profile(bridges_dir, state, args.profile, existing_meta)
+        profile, directive = _round_profile(bridges_dir, state, args.profile, existing_meta, preparing=True)
         reconcile_project_state_unlocked(bridges_dir, args.project, state)
         locked_batch_id = args.batch_id
         if rdir is not None:
@@ -10575,6 +11165,7 @@ def cmd_prepare_round(args: argparse.Namespace) -> int:
             "task_path": str(task_path),
             "report_path": str(report_path),
             "profile": profile,
+            "inline_directive": directive,
         }
         _write_json_atomic(rdir / "round_meta.json", round_meta)
         _write_state_unlocked(bridges_dir, args.project, state)
@@ -10591,6 +11182,7 @@ def cmd_prepare_round(args: argparse.Namespace) -> int:
                 "task_path": str(task_path),
                 "report_path": str(report_path),
                 "profile": profile,
+                "inline_directive": directive,
             },
             ensure_ascii=False,
             indent=2,
@@ -10649,6 +11241,274 @@ def _resolve_rollout_path(
     if allow_missing:
         return rpath
     raise FileNotFoundError(f"Rollout file missing for thread {thread_id}: {rpath}")
+
+
+_RECONCILE_SECONDS = 5.0
+_RECONCILE_REPORT_BYTES = 16 * 1024 * 1024
+_RECONCILE_ROLLOUT_BYTES = 128 * 1024 * 1024
+_RECONCILE_ENTRIES = 8192
+_RECONCILE_SEGMENTS = 16
+_RECONCILE_RECORDS = 131072
+_RECONCILE_ROLLOUT_NAME = re.compile(r"(?P<base>rollout-.+?\.jsonl)(?P<suffix>\.zst|\.old|\.[0-9]{1,9})?")
+
+
+def _reconcile_rollout_path(home: Path, raw: Any) -> Path:
+    if not _absolute_text_path(raw):
+        raise ValueError("Expected an absolute rollout path beneath CODEX_HOME.")
+    path = _platform_path(Path(raw))
+    if (home not in path.parents or ".." in path.parts
+            or path.relative_to(home).parts[0] not in {"sessions", "archived_sessions"}
+            or not _RECONCILE_ROLLOUT_NAME.fullmatch(path.name)):
+        raise ValueError("Unsafe rollout path outside the supported CODEX_HOME session stores.")
+    return path
+
+
+def _reconcile_identity(path: Path) -> Optional[tuple[int, int, int, int, int]]:
+    try:
+        return _file_identity(_rollout_lstat(path))
+    except FileNotFoundError:
+        return None
+
+
+def _reconcile_catalog(
+    home: Path, thread: str, identities: dict, *, temp_exclusions: tuple[Path, ...] = (),
+) -> Optional[_RolloutCatalog]:
+    # Consult an independently stable catalog when available. A live WAL, an
+    # oversized database, or a replaced file cannot veto self-identifying JSONL.
+    db = home / "state_5.sqlite"
+    paths = (db, db.with_name(db.name + "-wal"), db.with_name(db.name + "-journal"))
+    try:
+        before = {path: _reconcile_identity(path) for path in paths}
+        if any(before[path] is not None and before[path][2] for path in paths[1:]):
+            return None
+        history = None
+        if before[db] is not None:
+            with contextlib.ExitStack() as stack:
+                conn = stack.enter_context(contextlib.closing(sqlite3.connect(":memory:")))
+                in_memory = hasattr(conn, "deserialize")
+                if not in_memory and not temp_exclusions:
+                    return None
+                try:
+                    raw = _read_bounded_regular_file(home, db, _RECONCILE_REPORT_BYTES, "rollout catalog")
+                except (OSError, ValueError):
+                    return None
+                if not raw.startswith(b"SQLite format 3\x00") or len(raw) < 100:
+                    return None
+                # Deserialize a checkpointed WAL-mode database as rollback journal.
+                if raw[18:20] == b"\x02\x02":
+                    raw = raw[:18] + b"\x01\x01" + raw[20:]
+                if in_memory:
+                    conn.deserialize(raw)
+                else:
+                    # Older SQLite bindings can use a private copy during report reverification.
+                    if any(_reconcile_identity(path) != identity for path, identity in before.items()):
+                        return None
+                    parent = _sqlite_snapshot_parent(db, excluded_roots=temp_exclusions)
+                    scratch = stack.enter_context(tempfile.TemporaryDirectory(prefix="codex-bridge-sqlite-", dir=parent))
+                    snapshot = Path(scratch) / "catalog.db"
+                    snapshot.write_bytes(raw)
+                    conn = stack.enter_context(contextlib.closing(sqlite3.connect(
+                        f"{snapshot.as_uri()}?mode=ro&immutable=1", uri=True, timeout=0,
+                    )))
+                conn.execute("PRAGMA temp_store = MEMORY")
+                conn.execute("PRAGMA trusted_schema = OFF")
+                history = _thread_history_from_snapshot(conn, thread, strict=True)
+        if any(_reconcile_identity(path) != identity for path, identity in before.items()):
+            return None
+    except (OSError, SQLiteSnapshotError, sqlite3.Error):
+        return None
+    identities.update(before)
+    return _RolloutCatalog(home, thread, checked=True, history=history)
+
+
+def _reconcile_rollout_paths(
+    home: Path, thread: str, identities: dict, deadline: float, hints: set[Path],
+) -> set[Path]:
+    paths: set[Path] = set()
+    remaining = _RECONCILE_ENTRIES
+    named = re.compile(r"rollout-(?:.*-)?" + re.escape(thread) + r"\.jsonl(?:\..*)?")
+    hinted_stems = {path.name.partition(".jsonl")[0] + ".jsonl" for path in hints}
+
+    def visit(directory: Path, depth: int) -> None:
+        nonlocal remaining
+        try:
+            with _desktop_parent_fd(home, directory / "probe") as parent, os.scandir(parent) as entries:
+                identities[directory] = _file_identity(os.fstat(parent))
+                for entry in entries:
+                    _relay_wait_budget(deadline, 0.0)
+                    remaining -= 1
+                    if remaining < 0:
+                        raise ValueError("Rollout discovery exceeded the entry limit.")
+                    path = directory / entry.name
+                    stem, marker, _ = entry.name.partition(".jsonl")
+                    if named.fullmatch(entry.name) or marker and stem + marker in hinted_stems:
+                        paths.add(_reconcile_rollout_path(home, str(path)))
+                    elif depth < 3 and re.fullmatch(r"[0-9]{4}" if depth == 0 else r"[0-9]{2}", entry.name):
+                        visit(path, depth + 1)
+        except FileNotFoundError:
+            if directory in identities:
+                raise
+            identities[directory] = None
+
+    for store in ("sessions", "archived_sessions"):
+        visit(home / store, 0)
+    for parent in sorted({path.parent for path in hints} - identities.keys()):
+        visit(parent, 3)
+    return paths
+
+
+@dataclass(frozen=True)
+class _ReconcileSegment:
+    path: Path
+    fd: int
+    size: int
+
+
+@contextlib.contextmanager
+def _reconcile_rollout_snapshot(
+    home: Path, thread: str, deadline: float, hints: tuple[Any, ...],
+    *, catalog_temp_exclusions: tuple[Path, ...] = (),
+) -> Iterator[list[_ReconcileSegment]]:
+    """Select and hold one ordered plaintext history through the snapshot recheck."""
+    if not isinstance(thread, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,128}", thread):
+        raise ValueError("Invalid rollout thread ID.")
+    identities: dict[Path, Optional[tuple[int, int, int, int, int]]] = {}
+    pointers = {_reconcile_rollout_path(home, hint) for hint in hints if hint is not None}
+    catalog = _reconcile_catalog(home, thread, identities, temp_exclusions=catalog_temp_exclusions)
+    if catalog is not None and catalog.history is not None and catalog.history.path is not None:
+        pointers.add(_reconcile_rollout_path(home, str(catalog.history.path)))
+    paths = _reconcile_rollout_paths(home, thread, identities, deadline, pointers)
+    for path in pointers:
+        # A missing pointer may be an ordinary move to archived_sessions.
+        identities[path] = _reconcile_identity(path)
+        if identities[path] is not None:
+            paths.add(path)
+
+    if len(paths) > _RECONCILE_SEGMENTS:
+        raise ValueError("Rollout discovery exceeded the segment limit.")
+    compressed = {path for path in paths if _plaintext_rollout_path(path) != path}
+    for path in compressed:
+        if not stat.S_ISREG(_rollout_lstat(path).st_mode):
+            raise ValueError("Unsafe compressed rollout candidate.")
+        if _plaintext_rollout_path(path) not in paths:
+            raise _RolloutFormatError("compressed_only")
+    paths -= compressed
+    if not paths:
+        if catalog is None:
+            raise ValueError("No plaintext rollout and no stable catalog for the exact thread.")
+        if _catalog_uses_pagination(catalog.history):
+            raise _RolloutFormatError("paginated_only")
+    # Suppress the live watcher catalog fallback, which takes a disk-backed copy.
+    catalog = catalog or _RolloutCatalog(home, thread, checked=True)
+
+    generations = {}
+    basenames = set()
+    for path in paths:
+        match = _RECONCILE_ROLLOUT_NAME.fullmatch(path.name)
+        basename, suffix = match.group("base", "suffix")
+        basenames.add(basename)
+        generation = int(suffix[1:]) if suffix and suffix != ".old" else int(suffix == ".old")
+        if generation in generations or suffix and generation == 0:
+            raise ValueError("Conflicting plaintext rollout candidates.")
+        generations[generation] = path
+    if len(basenames) > 1 or (generations and (
+        0 not in generations or max(generations) + 1 != len(generations)
+        or len(paths) > 2 and any(path.name.endswith(".old") for path in paths)
+    )):
+        raise ValueError("Ambiguous or incomplete rollout generations.")
+
+    with contextlib.ExitStack() as stack:
+        segments = []
+        remaining = _RECONCILE_ROLLOUT_BYTES
+        for _, path in sorted(generations.items(), reverse=True):
+            _relay_wait_budget(deadline, 0.0)
+            expected = _reconcile_identity(path)
+            twin_path = path.with_suffix(".jsonl.zst") if path.name.endswith(".jsonl") else None
+            twin = _reconcile_identity(twin_path) if twin_path is not None else None
+            fd, size, storage = stack.enter_context(_open_plaintext_rollout(
+                path, home, thread, require_header=True, catalog=catalog,
+            ))
+            info = os.fstat(fd)
+            identity = _file_identity(info)
+            if (info.st_nlink != 1 or not 0 < size <= remaining or size != info.st_size
+                    or identity != expected or _reconcile_identity(path) != identity
+                    or identities.get(path, identity) != identity
+                    or storage.compressed_twin and len(paths) > 1):
+                raise ValueError("Unsafe, oversized, or changing plaintext rollout.")
+            identities[path] = identity
+            if twin_path is not None:
+                if (storage.compressed_twin != (twin is not None) or _reconcile_identity(twin_path) != twin
+                        or identities.get(twin_path, twin) != twin):
+                    raise _RolloutFormatError("mixed_history")
+                identities[twin_path] = twin
+            remaining -= size
+            segments.append(_ReconcileSegment(path, fd, size))
+        yield segments
+        _relay_wait_budget(deadline, 0.0)
+        if (any(_file_identity(os.fstat(segment.fd)) != identities[segment.path] for segment in segments)
+                or any(_reconcile_identity(path) != identity for path, identity in identities.items())):
+            raise ValueError("Rollout history or catalog changed during verification.")
+
+
+def _reconcile_cursor(segments: list[_ReconcileSegment], offset: Any, fp: Any) -> int:
+    if not isinstance(fp, dict) or not _valid_observation_cursor(fp, offset, fp.get("dev"), fp.get("ino")):
+        raise ValueError("Missing or malformed rollout cursor fingerprint.")
+    for expected in (fp, _fingerprint_content(fp)):
+        matches = [
+            index for index, segment in enumerate(segments)
+            if offset <= segment.size and verify_fd_fingerprint(segment.fd, expected)
+            and (offset == 0 or os.pread(segment.fd, 1, offset - 1) == b"\n")
+            and (expected is fp or offset > 0 and (
+                index < len(segments) - 1 or "archived_sessions" in segment.path.parts
+            ))
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            break
+    raise ValueError("Rollout cursor has no unique verified segment.")
+
+
+def _exact_receipt_terminal(
+    home: Path, thread: str, turn: str, *hints: Any, catalog_temp_exclusions: tuple[Path, ...] = (),
+) -> tuple[Optional[Path], Optional[dict[str, Any]]]:
+    deadline = time.monotonic() + _RECONCILE_SECONDS
+    path = terminal = None
+    with _reconcile_rollout_snapshot(
+        home, thread, deadline, hints, catalog_temp_exclusions=catalog_temp_exclusions,
+    ) as segments:
+        for segment in segments:
+            for _, obj, event, _ in _rollout_turn_events(
+                segment.fd, segment.size, deadline=deadline, expected_thread=thread, record_limit=_RECONCILE_RECORDS,
+            ):
+                if obj["payload"].get("turn_id") != turn:
+                    continue
+                if event == "task_started" and terminal is None:
+                    continue
+                if not _is_explicit_terminal(obj, turn) or (terminal is not None and obj != terminal):
+                    raise ValueError("Conflicting rollout evidence for the exact receipt turn.")
+                _reconcile_terminal_identity(obj, thread)
+                terminal, path = obj, segment.path
+        if path is None and segments:
+            path = segments[-1].path
+    return path, terminal
+
+
+def _reconcile_terminal_identity(event: dict[str, Any], thread: str) -> None:
+    payload = event["payload"]
+    if (any(key in payload for key in _THREAD_KEYS) and _consensus_text(payload, _THREAD_KEYS) != thread
+            or any(payload.get(key) is not None for key in _TURN_KEYS)
+            and _consensus_text(payload, _TURN_KEYS) != payload.get("turn_id")):
+        raise ValueError("Conflicting thread or turn identity in rollout evidence.")
+
+
+def _reconcile_terminal_fields(state: TurnWatchState) -> dict[str, Any]:
+    payload = state.terminal_event["payload"]
+    error = _decode_turn_error(payload.get("error"))
+    if state.terminal_status == "turn_aborted" and payload.get("error") is None:
+        error = (state.terminal_observation or {}).get("abort_error") or error
+    return {"observed_status": state.terminal_status, "abort_reason": payload.get("reason")
+            if state.terminal_status == "turn_aborted" else None, **_result_error_projection(error)}
 
 
 def _make_checkpoint_callback(
@@ -10870,6 +11730,7 @@ class DispatchPlan:
     report_path: Path
     has_task: bool
     profile: dict[str, str]
+    inline_directive: Optional[str]
     rework_batch_key: Optional[str]
     run_token: str
     message: str
@@ -10877,7 +11738,7 @@ class DispatchPlan:
 
 def _plan_dispatch(
     args: argparse.Namespace, pdir: Path, state: dict[str, Any], rdir: Optional[Path],
-    metadata: Optional[dict[str, Any]], profile: dict[str, str],
+    metadata: Optional[dict[str, Any]], profile: dict[str, str], directive: Optional[str],
 ) -> DispatchPlan:
     """Validate and render one attempt without changing persistent state or starting live observers."""
     codex_home = _resolve_effective_codex_home(args.codex_home if args.codex_home is not None else state.get("codex_home"))
@@ -10997,6 +11858,8 @@ def _plan_dispatch(
     run_token = f"{quote(args.project, safe='')}:{quote(round_id, safe='')}:{nonce}"
     body = args.raw_message or MODE_PROMPTS[mode].format(task_path=task_path, report_path=report_path)
     if profile["name"] != DEFAULT_PROFILE:
+        if directive is not None:
+            body += f"\n\nProfile directive ({profile['name']}): {directive}"
         body += (f"\n\nRead the workflow profile pinned in `{rdir / 'round_meta.json'}` at `profile.text`. "
                  "Apply it within the mode and task instructions above.")
     message = f"{format_run_marker(run_token)}\n{body}"
@@ -11004,7 +11867,8 @@ def _plan_dispatch(
                         thread_id=thread_id, repo_path=repo_path, prepared_repo=prepared_repo, codex_home=codex_home,
                         rollout_path=rollout_path, require_rollout_header=str(rollout_path) != state.get("rollout_path"),
                         task_path=task_path, report_path=report_path, has_task=has_task,
-                        profile=profile, rework_batch_key=rework_batch_key, run_token=run_token, message=message)
+                        profile=profile, inline_directive=directive, rework_batch_key=rework_batch_key,
+                        run_token=run_token, message=message)
 
 
 def _print_dispatch_preview(args: argparse.Namespace, plan: DispatchPlan) -> None:
@@ -11014,7 +11878,8 @@ def _print_dispatch_preview(args: argparse.Namespace, plan: DispatchPlan) -> Non
             "round_provisional": args.round_id is None, "run_token_provisional": True,
             "mode": plan.mode, "batch_id": plan.batch_id, "thread_id": plan.thread_id, "repo_path": plan.repo_path,
             "task_path": str(plan.task_path) if plan.has_task else None, "report_path": str(plan.report_path),
-            "profile": plan.profile, "rework": args.rework, "message": plan.message,
+            "profile": plan.profile, "inline_directive": plan.inline_directive,
+            "rework": args.rework, "message": plan.message,
         }, ensure_ascii=False, indent=2))
     else:
         round_note = " (provisional round ID)" if args.round_id is None else ""
@@ -11076,12 +11941,12 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                     raise ValueError(f"Cannot verify ownership of the legacy dispatch receipt for round {selected.name!r}.")
                 # Earlier bridge versions dispatched some rounds without round metadata.
                 profile_metadata = {}
-        profile = _round_profile(bridges_dir, state, args.profile, profile_metadata)
+        profile, directive = _round_profile(bridges_dir, state, args.profile, profile_metadata)
         planned_state = deepcopy(state)
         needs_reconciliation = reconcile_project_state_unlocked(
             bridges_dir, args.project, planned_state, write=False, keep_preview=True,
         )
-        plan = _plan_dispatch(args, pdir, planned_state, selected, metadata, profile)
+        plan = _plan_dispatch(args, pdir, planned_state, selected, metadata, profile, directive)
         if args.dry_run:
             boundary = _capture_rollout_boundary(
                 plan.rollout_path, inspect_open_turns=True, home=plan.codex_home, thread=plan.thread_id,
@@ -11138,7 +12003,7 @@ def _reserve_dispatch(
             "project": args.project, "round_id": round_id, "mode": effective_mode, "batch_id": effective_batch_id,
             "repo_path": plan.prepared_repo or repo_path, "thread_id": thread_id,
             "task_path": str(task_path) if plan.has_task else None, "report_path": str(report_path),
-            "dispatch_pinned": True, "profile": plan.profile,
+            "dispatch_pinned": True, "profile": plan.profile, "inline_directive": plan.inline_directive,
         })
     if args.task_text is not None:
         _write_task_atomic(task_path, args.task_text)
@@ -11558,6 +12423,7 @@ def _reverify_cached_result_if_requested(
     inflight: dict[str, Any],
     cached: dict[str, Any],
     reverify: bool,
+    codex_home_arg: Optional[str] = None,
 ) -> dict[str, Any]:
     with state_lock(bridges_dir, project):
         state = _read_state_unlocked(bridges_dir, project)
@@ -11580,8 +12446,27 @@ def _reverify_cached_result_if_requested(
         _assert_round_scope(rdir, state, dispatch, current)
         if _conflicting_run_ownership(dispatch, current) or _conflicting_result_target(dispatch, current):
             raise RuntimeError(f"Dispatch and completion receipts for {round_id!r} have different owners or targets.")
+        receipt_report, dispatch_report = current.get("report_path"), dispatch.get("report_path")
+        if receipt_report and dispatch_report and receipt_report != dispatch_report:
+            raise RuntimeError(f"Dispatch and completion receipts for {round_id!r} have different report paths.")
+        if current.get("turn_id"):
+            try:
+                repo_roots = tuple(
+                    Path(record["repo_path"]).expanduser().resolve()
+                    for record in (state, dispatch, current) if record.get("repo_path")
+                )
+                observed = _reconcile_receipt_terminal(
+                    codex_home_arg, state, dispatch, current, catalog_temp_exclusions=(bridges_dir, *repo_roots),
+                )
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                raise RuntimeError(f"Rollout unverifiable for {round_id!r}: {exc}") from exc
+            if observed is not None and observed["observed_status"] != "task_complete":
+                code = observed["error_code"]
+                detail = f", error_code={code}" if code is not None else ""
+                raise RuntimeError(f"Receipt mismatch for {round_id!r}: recorded=task_complete, "
+                                   f"observed={observed['observed_status']}{detail}.")
         mode = current.get("mode") or dispatch.get("mode") or cached.get("mode")
-        path = current.get("report_path") or dispatch.get("report_path")
+        path = receipt_report or dispatch_report
         report_path = Path(path) if path else None
         exists, updated, text, digest = evaluate_report_freshness(report_path, dispatch.get("report_before_meta"))
         required = mode in ("design", "review")
@@ -11740,7 +12625,7 @@ def cmd_watch(args: argparse.Namespace, *, deadline: Optional[float] = None) -> 
         if already_done is not None:
             rid = inflight["round_id"]
             final_cached = _reverify_cached_result_if_requested(
-                bridges_dir, args.project, rid, inflight, already_done, args.reverify_report
+                bridges_dir, args.project, rid, inflight, already_done, args.reverify_report, args.codex_home,
             )
             if deadline is not None:
                 return _exit_code_for_result(final_cached)
@@ -12012,6 +12897,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_gc.add_argument("--apply", action="store_true")
     p_gc.add_argument("--json", action="store_true")
     p_gc.set_defaults(func=cmd_gc)
+
+    p_reconcile = sub.add_parser("reconcile", help="Audit rollout receipts and optionally settle terminated rounds")
+    reconcile_scope = p_reconcile.add_mutually_exclusive_group()
+    reconcile_scope.add_argument("--project")
+    reconcile_scope.add_argument("--all", action="store_true")
+    p_reconcile.add_argument("--apply", action="store_true")
+    p_reconcile.add_argument("--json", action="store_true")
+    p_reconcile.set_defaults(func=cmd_reconcile)
 
     p_migrate = sub.add_parser("migrate", help="Copy settled legacy projects to the external runtime root")
     p_migrate.add_argument("--from", required=True, dest="source")

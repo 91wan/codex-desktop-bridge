@@ -40,6 +40,12 @@ Use status for the settled round's code, classification, and HTTP status. The lo
 
 Resuming by round ID returns the first settled observation. If the user starts a permitted continuation with *Keep going* in Desktop, use `watch --project PROJECT --attach-active --json` while that turn is open. A missing `token_usage` can mean the observer missed the opening, crossed a rollout generation, or could not prove the range or a legacy baseline. An older terminal checkpoint can still settle the round and recover its embedded error. Reverification updates report evidence and preserves the original usage and error attribution.
 
+## Reconcile after an interrupted watcher
+
+Run `bridge reconcile --project PROJECT --json` to audit the project's receipts and see which in-flight rounds have a verified terminal event at the captured rollout EOF. Use `bridge reconcile --all --json` to include all projects. If settlement is authorized, rerun with `--apply` and explicit scope. A settled round receives its normal terminal receipt and leaves the in-flight index. Recheck live status before attempting a separate archive.
+
+A receipt mismatch reports the original and observed statuses. Keep the original evidence and inspect the exact turn in Desktop. `watch --reverify-report` refuses to upgrade contradicted receipts. If a project is busy or a rollout is unverifiable, reconcile exits `1` and reports the affected item. A mismatch alone exits `0` and remains in the JSON audit output.
+
 ## Recover a direct Desktop operation
 
 Require archive exit `0` and verify the receipt reports `archived` for the intended chat before creating a replacement. Any shell sequence that joins archive and new-task must use fail-fast gating with `&&` or `set -e` and check the archive receipt before new-task.

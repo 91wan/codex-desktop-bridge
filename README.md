@@ -173,6 +173,10 @@ bridge dispatch --project example-project --round-id ROUND_ID --dry-run --json
 
 A prepared round keeps its profile snapshot in `round_meta.json`. Edits to a source profile apply to future rounds. `--dry-run` checks the current binding, round and quota, then shows the exact message for the preview token. An automatically selected round ID and the preview token are provisional. After reviewing the preview, run the dispatch command without `--dry-run` to send it.
 
+A custom profile can add one leading `<!-- INLINE_DIRECTIVE: … -->` comment of at most 400 characters. See the [workflow profiles guide](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/references/profiles.md) for a template and preview checks.
+
+After an interrupted watcher, run `bridge reconcile --project PROJECT --json` to identify terminated in-flight rounds and audit historical receipts against active or archived Codex rollout files. Add `--apply` with explicit project scope to settle verified in-flight rounds. Historical receipt mismatches remain audit findings.
+
 Both `dispatch` and `dispatch --dry-run` refuse with exit `1` if the bound rollout has an active or unresolved open turn. This includes a turn Desktop resumed after a restart or a manual continuation. With `--json`, the response has reason `active_turn_in_progress`, `active_turn_*` fields, and an attach command. Use `bridge watch --project PROJECT --attach-active` to follow the existing turn, or pass `--allow-queue-while-active` to dispatch if you intend to queue behind it.
 
 ### Safety guardrails
@@ -367,6 +371,10 @@ bridge dispatch --project example-project --round-id ROUND_ID --dry-run --json
 ```
 
 已准备轮次的工作流快照保存在 `round_meta.json`，修改配置原件会影响之后的轮次。`--dry-run` 核对当前绑定、轮次和配额，再显示该预览令牌对应的实际消息文本。自动选出的轮次 ID 和预览令牌都是暂定值。确认预览后，去掉 `--dry-run` 即可派发。
+
+自定义工作流可在 Markdown 开头的注释区添加一行 `<!-- INLINE_DIRECTIVE: … -->`，最多 400 字符。模板和预览验证方法见[工作流配置指南](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/references/profiles.md)。
+
+监听中断后，用 `bridge reconcile --project PROJECT --json` 查找已结束但仍在途的轮次，并对照活动或已归档的 Codex rollout 核验历史结果。确认要结算时，带上明确的项目范围和 `--apply`。结算只处理能验证归属及终态的在途轮次，并保留历史结果中的差异记录。
 
 如果绑定的 rollout 中有活动轮次，或仍有未判明是否结束的轮次，`dispatch` 与 `dispatch --dry-run` 默认返回退出码 `1`。Desktop 重启后自动续跑或手动继续都可能触发此保护。`--json` 会返回原因 `active_turn_in_progress`、`active_turn_*` 字段和接管命令。用 `bridge watch --project PROJECT --attach-active` 跟踪当前轮次。确需在其后排队时，给 `dispatch` 加上 `--allow-queue-while-active`。
 

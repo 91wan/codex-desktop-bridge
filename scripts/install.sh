@@ -18,10 +18,14 @@ import tempfile
 NAME = "codex-desktop-bridge"
 REPOSITORY = "https://github.com/91wan/codex-desktop-bridge"
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-TEMPLATE_PATH = Path("skills") / NAME / "templates"
+SKILL_PATH = Path("skills") / NAME
+TEMPLATE_PATH = SKILL_PATH / "templates"
+REFERENCES_PATH = SKILL_PATH / "references"
+PROFILES_REF = REFERENCES_PATH / "profiles.md"
 HOOK_PATH = TEMPLATE_PATH / "hooks"
 MANIFEST_PATH = Path("plugin.json")
 FIRST_HOOK_VERSION = (2, 3, 0)
+FIRST_PROFILES_REF_VERSION = (2, 3, 2)
 HISTORICAL_VERSIONS = {(2, 0, 0), (2, 0, 1), (2, 1, 0), *((2, 2, patch) for patch in range(7))}
 MANIFEST_KEYS = {
     "name", "displayName", "description", "version", "author", "homepage",
@@ -39,7 +43,7 @@ PAYLOAD = {
             "SKILL.md": None,
             "__init__.py": None,
             "bridge.py": None,
-            "references": {"protocol.md": None, "recovery.md": None},
+            "references": {"protocol.md": None, "recovery.md": None, "profiles.md": None},
             "templates": {
                 "design_task.md": None,
                 "impl_task.md": None,
@@ -91,6 +95,14 @@ def read_tree(fd, allowed, path, *, exact, version):
         if version == (2, 0, 0) and "profiles" not in entries:
             omitted.add("profiles")
         allowed = {name: subtree for name, subtree in allowed.items() if name not in omitted}
+    if path == REFERENCES_PATH:
+        guides = {name for name in os.listdir(fd) if name.casefold() == PROFILES_REF.name}
+        if version < FIRST_PROFILES_REF_VERSION:
+            if guides:
+                raise ValueError("Earlier package contains an unexpected workflow profiles guide")
+            allowed = {name: subtree for name, subtree in allowed.items() if name != PROFILES_REF.name}
+        elif guides != {PROFILES_REF.name}:
+            raise ValueError("Expected the workflow profiles guide at its exact payload path")
     if (exact or path == HOOK_PATH) and set(os.listdir(fd)) != set(allowed):
         raise ValueError(f"Unexpected or missing files at {path}")
     for name, subtree in allowed.items():
@@ -98,7 +110,10 @@ def read_tree(fd, allowed, path, *, exact, version):
         if child == MANIFEST_PATH:
             continue
         if subtree is None:
-            yield child, file_snapshot(fd, name)[0]
+            data, _ = file_snapshot(fd, name)
+            if child == PROFILES_REF and not data.decode("utf-8").strip():
+                raise ValueError("The workflow profiles guide is empty")
+            yield child, data
         else:
             with open_directory(name, fd) as child_fd:
                 yield from read_tree(child_fd, subtree, child, exact=exact, version=version)

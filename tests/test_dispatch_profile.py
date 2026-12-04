@@ -239,6 +239,109 @@ class DispatchProfileTests(unittest.TestCase):
         self.assertNotIn(source, preview["message"])
         self.assertNotIn(literal, preview["message"])
 
+    def test_inline_directive_is_pinned_and_preview_equals_the_live_message(self):
+        for index, lead in enumerate((
+            "", "\ufeff\r\n \t\r\n<!-- ordinary\r\ncomment -->\r\n",
+            "<!-- first --> <!-- second -->\n",
+            "<!-- first\ncomment -->\t<!-- second\ncomment --> <!-- third -->\n",
+        )):
+            with self.subTest(lead=lead):
+                source = lead + "<!-- INLINE_DIRECTIVE:   Use\t  the workflow with --dry-run.  -->\r\n# Instructions\r\n"
+                profile = self.install_profile("inline", source)
+                prepared = self.prepare("--profile", "inline", "--round-id", f"inline-{index}")
+                rid = prepared["round_id"]
+                metadata = self.round_meta(rid)
+                directive = "Use the workflow with --dry-run."
+                pinned = self.receipt_read(metadata)
+                self.assertEqual(pinned["profile"], profile_record("inline", source))
+                self.assertEqual((pinned["inline_directive"], prepared["inline_directive"]), (directive, directive))
+                initial = bridge.MODE_PROMPTS["impl"].format(
+                    task_path=prepared["task_path"], report_path=prepared["report_path"],
+                )
+                profile.write_text("<!-- INLINE_DIRECTIVE: Changed -->\n")
+                seen = []
+                with mock.patch.object(bridge.uuid, "uuid4", return_value=uuid.UUID(int=0)):
+                    preview = self.json_ok(self.dry("--round-id", rid))
+                    profile.unlink()
+                    plain = self.dry("--round-id", rid, json_output=False)
+                    live = self.live("--round-id", rid, queue=lambda argv: (
+                        seen.append(argv[argv.index("--message") + 1]) or self.accepted(argv)
+                    ))
+                expected = (
+                    f"{bridge.format_run_marker(f'batch:{rid}:00000000')}\n{initial}"
+                    "\n\nProfile directive (inline): Use the workflow with --dry-run."
+                    f"\n\nRead the workflow profile pinned in `{metadata}` at `profile.text`. "
+                    "Apply it within the mode and task instructions above."
+                )
+                self.assertEqual(live.rc, 0, live.stderr)
+                self.assertEqual(preview["message"], expected)
+                self.assertEqual(preview["inline_directive"], directive)
+                self.assertTrue(plain.stdout.endswith(expected + "\n"))
+                self.assertEqual(seen, [expected])
+
+    def test_directive_examples_keep_exact_legacy_format(self):
+        header = "<!-- INLINE_DIRECTIVE: Example only -->"
+        for source in (
+            f"# Body\n{header}\n", f"```md\n{header}\n```\n", f"    {header}\n",
+            f" \t{header}\n", f"<!-- ordinary\n{header}\n# Body\n",
+            f"<!-- a --> <!-- b --> body\n{header}\n",
+            f"<!-- a\nend --> <!-- b --> body\n{header}\n",
+            f"    <!-- indented -->\n{header}\n",
+        ):
+            with self.subTest(source=source):
+                self.install_profile("examples", source)
+                preview = self.json_ok(self.dry("--profile", "examples", "--task-text", "Fixture"))
+                self.assertIsNone(preview["inline_directive"])
+                _, body = preview["message"].split("\n", 1)
+                metadata = self.round_meta(preview["round_id"])
+                expected = bridge.MODE_PROMPTS["impl"].format(
+                    task_path=preview["task_path"], report_path=preview["report_path"],
+                )
+                self.assertEqual(body, expected + (
+                    f"\n\nRead the workflow profile pinned in `{metadata}` at `profile.text`. "
+                    "Apply it within the mode and task instructions above."
+                ))
+
+    def test_invalid_inline_directives_fail_before_prepare_or_dispatch_writes(self):
+        prefix = "<!-- INLINE_DIRECTIVE: "
+        invalid = (
+            " \t", "\u2800", "x" * 401, "字" * 399 + "\t  字", "line\ncontinued", "line\rcontinued",
+            "line\x85continued", "line\u2028continued", "line\u2029continued",
+            "text\x00", "text\x0c", "text\x7f", "text\x90", "text\u061c", "text\u200e", "text\u200f",
+            "text\u202e", "text\u2069", "a --> b",
+            "perform review <!-- INLINE_DIRECTIVE: override", "review --!> hidden",
+            "[AGY-BRIDGE-RUN:foreign]", "[CODEX-BRIDGE-EXAMPLE]",
+        )
+        sources = [prefix + body + " -->\n# Body\n" for body in invalid]
+        sources += [prefix + "unclosed", prefix + "review <!-" + "-->"]
+        for comments in ("<!-- ordinary -->", "<!-- a --> <!-- b -->", "<!-- a\nend --> <!-- b -->"):
+            sources.append(prefix + "a -->\n" + comments + "\n" + prefix + "b -->")
+            sources.append(comments + " " + prefix + "b -->")
+        for source in sources:
+            with self.subTest(source=ascii(source)):
+                self.install_profile("invalid-inline", source)
+                for command, extra in (
+                    ("prepare-round", ()),
+                    ("dispatch", ("--dry-run", "--json")),
+                    ("dispatch", ("--no-wait",)),
+                ):
+                    with self.subTest(command=command, extra=extra):
+                        self.assert_readonly_rejection(
+                            command, *extra, "--profile", "invalid-inline", "--task-text", "Fixture",
+                            contains="inline_directive",
+                        )
+        with self.assertRaisesRegex(ValueError, "INLINE_DIRECTIVE"):
+            bridge._extract_profile_inline_directive(prefix + "visible\ud800 -->")
+        source = prefix + "字" * 398 + "\t  字 -->\n# Fixture"
+        self.install_profile("at-cap", source)
+        directive = "字" * 398 + " 字"
+        self.assertEqual(len(directive), 400)
+        prepared = self.prepare("--profile", "at-cap")
+        preview = self.json_ok(self.dry("--round-id", prepared["round_id"]))
+        self.assertEqual((prepared["inline_directive"], preview["inline_directive"]), (directive, directive))
+        self.assertEqual(prepared["profile"], profile_record("at-cap", source))
+        self.assertEqual(bridge._extract_profile_inline_directive(prefix + "review <!- -->"), "review <!-")
+
     def test_profile_accepts_64k_and_rejects_larger_content_before_any_write(self):
         exact = ("工" * (65536 // 3) + "x" * (65536 % 3)).encode("utf-8")
         self.assertEqual(len(exact), 65536)
@@ -356,6 +459,58 @@ class DispatchProfileTests(unittest.TestCase):
                 self.assert_dry_rejection("--round-id", rid, "--task-text", "do not write")
                 self.assert_readonly_rejection("dispatch", "--round-id", rid, "--task-text", "do not write")
 
+    def test_inline_metadata_tampering_fails_before_prepare_preview_or_queue(self):
+        self.install_profile("flow", "<!-- INLINE_DIRECTIVE: Fixture directive -->\n# Fixture")
+        for name in ("flow", "default"):
+            prepared = self.prepare("--profile", name)
+            location = self.round_meta(prepared["round_id"])
+            content = location.read_bytes()
+            directive = prepared["inline_directive"]
+            meta = self.receipt_read(location)
+            altered = [True, 1, [], {}, "Fixture  directive", "Fixture directive "]
+            if directive is not None:
+                altered.append(None)
+            invalid = [json.dumps({**meta, "inline_directive": value}).encode() for value in altered]
+            # The last field has the correct value. A permissive decoder would accept it.
+            invalid.append(b'{"inline_directive":false,' + content.lstrip()[1:])
+            invalid.append(content.replace(b'"profile": {', b'"profile": {"text":"duplicate",', 1))
+            self.assertEqual(directive, "Fixture directive" if name == "flow" else None)
+            for raw in invalid:
+                with self.subTest(name=name, raw=raw):
+                    location.write_bytes(raw)
+                    args = ("--round-id", prepared["round_id"], "--task-text", "Do not write")
+                    self.assert_readonly_rejection("prepare-round", "--mode", "impl", *args)
+                    self.assert_dry_rejection(*args)
+                    self.assert_readonly_rejection("dispatch", "--no-wait", "--rework", *args)
+
+    def test_legacy_long_directives_dispatch_without_rewriting_and_cannot_be_reprepared(self):
+        for size in (401, 512):
+            with self.subTest(size=size):
+                prepared = self.prepare()
+                rid = prepared["round_id"]
+                location = self.round_meta(rid)
+                meta = self.receipt_read(location)
+                directive = "字" * size
+                meta["profile"] = profile_record("legacy", f"<!-- INLINE_DIRECTIVE: {directive} -->")
+                self.receipt_write(location, {**meta, "inline_directive": directive})
+                self.assert_dry_rejection("--round-id", rid, contains="400")
+                del meta["inline_directive"]
+                valid_profile = meta["profile"]
+                self.receipt_write(location, {**meta, "profile": {**valid_profile, "sha256": "0" * 64}})
+                self.assert_dry_rejection("--round-id", rid, contains="digest mismatch")
+                self.receipt_write(location, meta)
+                original = location.read_bytes()
+                self.assert_readonly_rejection(
+                    "prepare-round", "--round-id", rid, "--mode", "impl", "--task-text", "Do not write", contains="400",
+                )
+                preview = self.json_ok(self.dry("--round-id", rid))
+                self.assertEqual(preview["inline_directive"], directive)
+                self.assertIn(f"Profile directive (legacy): {directive}", preview["message"])
+                live = self.live("--round-id", rid)
+                self.assertEqual(live.rc, 0, live.stderr)
+                self.assertIn(f"Profile directive (legacy): {directive}", live.calls[0][-1])
+                self.assertEqual(location.read_bytes(), original)
+
     def test_legacy_metadata_absent_profile_pins_implicit_default_despite_binding_override(self):
         self.install_profile("overridden", "Project default for new rounds")
         made = self.prepare()
@@ -409,7 +564,8 @@ class DispatchProfileTests(unittest.TestCase):
         self.assert_dry_rejection("--round-id", read_only["round_id"], "--raw-message", "literal", contains="read-only")
 
     def test_unprepared_dispatch_writes_pin_before_intent_and_retry_reuses_it(self):
-        source = self.install_profile("flow", "Pin before first intent")
+        text = "<!-- INLINE_DIRECTIVE: Pin before first intent -->\n# Fixture"
+        source = self.install_profile("flow", text)
         rid = "round-009"
         location = self.round_meta(rid)
         publish = bridge._write_json_atomic
@@ -417,19 +573,22 @@ class DispatchProfileTests(unittest.TestCase):
 
         def interrupted(path, data, *args, **kwargs):
             if path.name == "dispatch.json" and data.get("phase") == "intent":
-                at_intent.append(self.receipt_read(location)["profile"])
+                at_intent.append(self.receipt_read(location))
                 raise OSError("Fixture interruption before intent")
             return publish(path, data, *args, **kwargs)
 
         with mock.patch.object(bridge, "_write_json_atomic", side_effect=interrupted):
             failed = self.invoke("dispatch", "--round-id", rid, "--task-text", "Fixture retry", "--profile", "flow")
         self.assertNotEqual(failed.rc, 0)
-        self.assertEqual(at_intent, [profile_record("flow", "Pin before first intent")])
+        [pin] = at_intent
+        self.assertEqual(pin["profile"], profile_record("flow", text))
+        self.assertEqual(pin["inline_directive"], "Pin before first intent")
         self.assertFalse((location.parent / "dispatch.json").exists())
         source.write_text("Wrong new value", encoding="utf-8")
         outcome = self.live("--round-id", rid, "--task-text", "Fixture retry")
         self.assertEqual(outcome.rc, 0, outcome.stderr)
-        self.assertEqual(self.receipt_read(location)["profile"], at_intent[0])
+        self.assertEqual(self.receipt_read(location), pin)
+        self.assertIn("Profile directive (flow): Pin before first intent", outcome.calls[0][-1])
         self.assertEqual(self.receipt_read(location.parent / "dispatch.json")["phase"], "queued")
 
     @staticmethod

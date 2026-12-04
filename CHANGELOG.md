@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.3.2
+
+- Add a standalone workflow profiles guide and echo the pinned `inline_directive` in round metadata, prepare output, and JSON dispatch previews. New directives have a 400-character limit.
+- Verify exact turn outcomes before upgrading cached report delivery. Refuse upgrades when the rollout contradicts the receipt or the evidence is unverifiable.
+- Add read-only rollout reconciliation and explicit settlement of verified terminal in-flight rounds. Historical receipt mismatches remain available for audit. Reconciliation scans up to 128 MiB of rollout history and can stream oversized non-lifecycle records when their proof fields remain verifiable.
+
 ## v2.3.1
 
 - Report verified active-turn details and an attach command when direct archive rejects an open turn. Live status and dispatch rejections now include `active_turn_trigger` when available.
