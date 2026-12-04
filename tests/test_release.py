@@ -66,6 +66,13 @@ SECRET = re.compile(
 SYNTHETIC_UUID = re.compile(
     r"(?:([1-9])\1{7}-\1{4}-\1{4}-\1{4}-\1{12}|00000000-0000-4000-8000-[0-9]{12})"
 )
+PRIVATE_ROUND_TEXT = re.compile(
+    r"\b(?:" + "|".join(re.escape(name) for name in (
+        "s" + "ol", "as" + "tra", "squ" + "ad.md", "lean-pr-" + "loop",
+        "bid" + "workflow", "w24-" + "canary", "sentinel-gate-" + "v1",
+    )) + r")\b|" + "gpt" + r"-6|\bv6" + r"-p[\w.-]*",
+    re.IGNORECASE,
+)
 
 
 def _text_findings(path, text):
@@ -82,6 +89,8 @@ def _text_findings(path, text):
             yield line_no, "email"
         if SECRET.search(line):
             yield line_no, "credential"
+        if PRIVATE_ROUND_TEXT.search(line):
+            yield line_no, "private round identifier"
         if any(match.group() not in allowed_databases for match in DATABASE_REFERENCE.finditer(line)):
             yield line_no, "SQLite artifact reference"
         for match in UUID.finditer(line):
@@ -150,7 +159,7 @@ class ReleaseLayoutTests(unittest.TestCase):
             manifest["description"],
             "Orchestrate and review tasks in live Codex Desktop chats from Antigravity via codex queue and macOS kqueue.",
         )
-        self.assertEqual(manifest["version"], "2.3.2")
+        self.assertEqual(manifest["version"], "2.3.3")
         self.assertEqual(manifest["author"], {"name": "91wan", "url": "https://github.com/91wan"})
         self.assertEqual(manifest["homepage"], PROJECT_URL)
         self.assertEqual(manifest["repository"], PROJECT_URL)
@@ -253,6 +262,10 @@ class ReleaseLayoutTests(unittest.TestCase):
             ("11111111-" + "1111-" * 3 + "1" * 12, "session identifier"),
             (LEGACY_DIRECTORY + "fixture", "legacy runtime path"),
             ("export." + "sqlite", "SQLite artifact reference"),
+            ("GPT" + "-6 Pro", "private round identifier"),
+            ("as" + "tra", "private round identifier"),
+            ("squ" + "ad.md", "private round identifier"),
+            ("v6-" + "p3", "private round identifier"),
         )
         for value, reason in examples:
             with self.subTest(rule=reason):
@@ -314,6 +327,9 @@ class ReleaseLayoutTests(unittest.TestCase):
                 installed_major = importlib.metadata.version("setuptools").split(".", 1)[0]
                 wheel_tools = int(installed_major) >= int(minimum.group(1))
             if wheel_tools:
+                env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(
+                    str(importlib.metadata.distribution(name).locate_file("")) for name in ("setuptools", "wheel")
+                ))
                 source = temp / "checkout"
                 package = source / SKILL_PATH
                 shutil.copytree(PACKAGE_DIR, package, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
@@ -332,7 +348,7 @@ class ReleaseLayoutTests(unittest.TestCase):
                     )
                     self.assertEqual(run.returncode, 0, run.stderr)
                 wheel, = wheels.glob("*.whl")
-                self.assertTrue(wheel.name.startswith("codex_desktop_bridge-2.3.2-"))
+                self.assertTrue(wheel.name.startswith("codex_desktop_bridge-2.3.3-"))
                 with zipfile.ZipFile(wheel) as archive:
                     metadata, = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
                     self.assertIn(f"Version: {manifest['version']}", archive.read(metadata).decode("utf-8").splitlines())
@@ -359,6 +375,8 @@ class ReleaseLayoutTests(unittest.TestCase):
             command_result = subprocess.run(command, env=env, cwd=temp, capture_output=True, text=True, timeout=10)
             self.assertEqual(command_result.returncode, 0, command_result.stderr)
             self.assertIn("doctor", command_result.stdout)
+            self.assertIn("config", command_result.stdout)
+            self.assertIn("models", command_result.stdout)
             installed = site / PACKAGE
             self.assertEqual((installed / "bridge.py").read_bytes(), (PACKAGE_DIR / "bridge.py").read_bytes())
             self.assertEqual({path.name for path in (installed / "templates").glob("*.md")}, TEMPLATES)
@@ -472,7 +490,7 @@ class InstallerTests(unittest.TestCase):
                         result = self.install()
                         self.assertEqual(result.returncode, 0, result.stderr)
                         data = json.loads((self.target / "plugin.json").read_bytes())
-                        self.assertEqual(data["version"], "2.3.2")
+                        self.assertEqual(data["version"], "2.3.3")
                         self.assertIs(data["disabled"], True)
                         self.assertEqual({p.relative_to(self.target) for p in self.target.rglob("*") if p.is_file()},
                                          PLUGIN_FILES)
@@ -488,20 +506,26 @@ class InstallerTests(unittest.TestCase):
     def test_copy_upgrade_from_v231_with_full_hooks(self):
         self.assert_copy_upgrade_with_full_hooks("2.3.1")
 
-    def assert_copy_upgrade_with_full_hooks(self, version):
-        self.fixture_layout(self.target, version, HOOK_PLUGIN_FILES)
-        self.assertFalse((self.target / PROFILES_GUIDE).exists())
+    def test_copy_upgrade_from_v232_with_profiles_guide(self):
+        self.assert_copy_upgrade_with_full_hooks("2.3.2", PLUGIN_FILES)
+
+    def assert_copy_upgrade_with_full_hooks(self, version, fixture_files=HOOK_PLUGIN_FILES):
+        self.fixture_layout(self.target, version, fixture_files)
+        self.assertEqual((self.target / PROFILES_GUIDE).exists(), PROFILES_GUIDE in fixture_files)
         installed_bridge = self.target / SKILL_PATH / "bridge.py"
         prior = f'BRIDGE_VERSION = "{version}"'.encode()
-        installed_bridge.write_bytes(installed_bridge.read_bytes().replace(b'BRIDGE_VERSION = "2.3.2"', prior))
+        installed_bridge.write_bytes(installed_bridge.read_bytes().replace(b'BRIDGE_VERSION = "2.3.3"', prior))
         self.assertIn(prior, installed_bridge.read_bytes())
-        for path in (SKILL_PATH / "bridge.py", HOOK_DIR / "README.md"):
+        older_assets = [SKILL_PATH / "bridge.py", HOOK_DIR / "README.md"]
+        if PROFILES_GUIDE in fixture_files:
+            older_assets.append(PROFILES_GUIDE)
+        for path in older_assets:
             with (self.target / path).open("ab") as stream:
                 stream.write(b"\n# Prior fixture\n")
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
         manifest = json.loads((self.target / "plugin.json").read_bytes())
-        self.assertEqual(manifest["version"], "2.3.2")
+        self.assertEqual(manifest["version"], "2.3.3")
         self.assertIs(manifest["disabled"], True)
         self.assertEqual({p.relative_to(self.target) for p in self.target.rglob("*") if p.is_file()}, PLUGIN_FILES)
         for path in PLUGIN_FILES - {Path("plugin.json")}:
@@ -644,7 +668,7 @@ class InstallerTests(unittest.TestCase):
         self.fixture_layout(old_source, "2.2.6", HISTORICAL_PLUGIN_FILES)
         denied = self.install("--source", str(old_source))
         self.assertNotEqual(denied.returncode, 0)
-        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.3.2")
+        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.3.3")
 
     def test_historical_installer_refuses_direct_copy_downgrade(self):
         previous = subprocess.run(["git", "show", f"{PREVIOUS_RELEASE}:scripts/install.sh"], cwd=ROOT, capture_output=True)
@@ -664,7 +688,7 @@ class InstallerTests(unittest.TestCase):
         blocked = downgrade()
         self.assertNotEqual(blocked.returncode, 0)
         self.assertIn("Unexpected or missing files", blocked.stderr)
-        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.3.2")
+        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.3.3")
         self.assertEqual(self.install("--uninstall").returncode, 0)
         installed = downgrade()
         self.assertEqual(installed.returncode, 0, installed.stderr)

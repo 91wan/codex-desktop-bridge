@@ -594,6 +594,52 @@ class DesktopDirectTests(unittest.TestCase):
         self.assertEqual(self.get_field("reasoning_effort"), "max")
         self.assertEqual(result["reasoning_effort"], "max")
         self.assertEqual(result["warnings"], [])
+        self.assertEqual(result["settings"], {
+            "requested": {"model": None, "thinking": None},
+            "effective": {"model": "example-model", "thinking": "max"},
+            "source": {"model": "codex_config", "thinking": "codex_config"},
+        })
+
+    def test_bridge_defaults_and_cli_override_are_persisted_per_field(self):
+        configured = self.runtime / "config.json"
+        self.runtime.mkdir()
+        configured.write_text(json.dumps({"model": "demo-model", "thinking": "bridge-effort"}))
+        configured.chmod(0o600)
+        result = self.receipt(self.new("--thinking", "future-effort"), 0, "bound")
+        requested = {"model": "demo-model", "thinking": "future-effort"}
+        self.assertEqual(result["settings"], {
+            "requested": requested, "effective": requested,
+            "source": {"model": "bridge_config", "thinking": "cli"},
+        })
+        self.assertEqual(self.requests()[2]["params"], {
+            "cwd": str(self.workspace), "ephemeral": False,
+            "model": "demo-model", "config": {"model_reasoning_effort": "future-effort"},
+        })
+        self.assertEqual(self.methods()[-2:], ["thread/unsubscribe", "thread/resume"])
+        self.assertNotIn("config/read", self.methods())
+        self.assertNotIn("requested_model", result)
+        self.assertNotIn("requested_reasoning_effort", result)
+        self.assertEqual(self.get_field("model"), "demo-model")
+        self.assertEqual(self.get_field("reasoning_effort"), "future-effort")
+
+    def test_bridge_effort_source_survives_desktop_readback_mismatch(self):
+        configured = self.runtime / "config.json"
+        self.runtime.mkdir()
+        configured.write_text(json.dumps({"model": "bridge-model", "thinking": "demo-effort"}))
+        configured.chmod(0o600)
+
+        def changed_on_open():
+            self.change("UPDATE threads SET reasoning_effort=? WHERE id=?", ("desktop-effort", self.options["id"]))
+
+        self.open_hook = changed_on_open
+        result = self.receipt(self.new("--model", "demo-model"), 0, "bound")
+        self.assertEqual(result["settings"], {
+            "requested": {"model": "demo-model", "thinking": "demo-effort"},
+            "effective": {"model": "demo-model", "thinking": "desktop-effort"},
+            "source": {"model": "cli", "thinking": "bridge_config"},
+        })
+        self.assertEqual(result["requested_reasoning_effort"], "demo-effort")
+        self.assertIn("desktop_reasoning_effort_mismatch", result["warnings"])
 
     def test_direct_persists_explicit_model_without_injecting_effort(self):
         result = self.receipt(self.new("--model", "fixture-model"), 0, "bound")
@@ -1364,7 +1410,7 @@ class DesktopDirectTests(unittest.TestCase):
     def test_create_refuses_incompatible_options_before_any_effect(self):
         for options in (("--via", "launcher"), ("--resume-relay",), ("--open",), ("--wait",),
                         ("--attach-thread", str(uuid.uuid4())), ("--request-id", uuid.uuid4().hex), ("--created-after", "2"),
-                        ("--model", "bad model"), ("--thinking", "unknown"), ("--title", "bad\ntitle"), ("--title", " Padded "),
+                        ("--model", "bad model"), ("--thinking", "bad effort"), ("--title", "bad\ntitle"), ("--title", " Padded "),
                         ("--timeout", "nan"), ("--timeout", "inf"), ("--timeout", "0"), ("--timeout", "-1")):
             with self.subTest(options=options):
                 self.receipt(self.new(*options), 1, "rejected", "invalid_options")
@@ -1431,7 +1477,28 @@ class DesktopDirectTests(unittest.TestCase):
         self.check_reaped()
 
     def test_timeout_help_with_denied_group_kill_reports_survivor_and_keeps_deadline_precedence(self):
-        signal_group = os.killpg
+        launch_process, signal_group = subprocess.Popen, os.killpg
+
+        def launch(argv, **kwargs):
+            child = launch_process(argv, **kwargs)
+            if argv != [str(self.selected_cli), "app-server", "--help"]:
+                return child
+            # The fixture flushes help only after its helper signals readiness.
+            # Leave those bytes in the pipe for the real probe to read.
+            try:
+                ready, _, _ = bridge.select.select([child.stdout], [], [], 5)
+                self.assertTrue(ready, "Fixture help did not become ready")
+                self.assertTrue(any(event.get("helper_group") == child.pid for event in self.events()))
+                self.assertIsNone(child.poll(), "Fixture help exited before the probe could time out")
+            except BaseException:
+                try:
+                    with contextlib.suppress(ProcessLookupError):
+                        signal_group(child.pid, signal.SIGKILL)
+                    child.wait(timeout=2)
+                finally:
+                    child.stdout.close()
+                raise
+            return child
 
         def deny_mutation(group, signum):
             if signum != 0:
@@ -1439,15 +1506,17 @@ class DesktopDirectTests(unittest.TestCase):
             return signal_group(group, signum)
 
         self.options["help_helper"] = "timeout"
-        with self.clean_test_helpers(), mock.patch.object(bridge.os, "killpg", side_effect=deny_mutation):
-            plain = self.invoke("new-task", "--project", "target", "--cwd", str(self.workspace), "--direct")
-            self.assertEqual(plain.rc, 1)
-            self.assertIn("does not advertise app-server --stdio", plain.output)
-            self.assertIn("process group is still present", plain.output)
-        with self.clean_test_helpers(), mock.patch.object(bridge.os, "killpg", side_effect=deny_mutation):
-            receipt = self.receipt(self.new("--timeout", "1.85"), 3, "timeout", "timeout")
-            self.assertEqual(receipt["process_cleanup"], "unverified")
-            self.assertIn("process group is still present", receipt["process_cleanup_detail"])
+        with (mock.patch.object(bridge.subprocess, "Popen", side_effect=launch),
+              mock.patch.object(bridge.os, "killpg", side_effect=deny_mutation)):
+            with self.clean_test_helpers():
+                plain = self.invoke("new-task", "--project", "target", "--cwd", str(self.workspace), "--direct")
+                self.assertEqual(plain.rc, 1)
+                self.assertIn("does not advertise app-server --stdio", plain.output)
+                self.assertIn("process group is still present", plain.output)
+            with self.clean_test_helpers():
+                receipt = self.receipt(self.new("--timeout", "1.85"), 3, "timeout", "timeout")
+                self.assertEqual(receipt["process_cleanup"], "unverified")
+                self.assertIn("process group is still present", receipt["process_cleanup_detail"])
         self.assertFalse(self.requests())
         self.assertFalse(self.slot.exists())
         self.check_reaped()

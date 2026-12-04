@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.3.3
+
+- Add external Bridge defaults for the direct launch model, reasoning effort, and workflow profile. Direct chat receipts report the requested overrides, observed settings, and source for each field.
+- Add an opt-in sync for the top-level Codex TOML model and reasoning values. Preserve unrelated TOML and report partial publication when a Codex write fails after Bridge has saved its defaults.
+- Add a bounded Codex model catalog with hidden-model filtering and a separate account-defaults probe.
+
 ## v2.3.2
 
 - Add a standalone workflow profiles guide and echo the pinned `inline_directive` in round metadata, prepare output, and JSON dispatch previews. New directives have a 400-character limit.

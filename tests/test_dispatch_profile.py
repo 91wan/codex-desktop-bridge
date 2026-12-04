@@ -412,6 +412,50 @@ class DispatchProfileTests(unittest.TestCase):
         self.assertEqual(self.json_ok(self.dry("--round-id", normal["round_id"]))["profile"]["text"], "Project default")
         self.assert_readonly_rejection("bind", "--thread", self.tid, "--default-profile", "missing")
 
+    def test_global_profile_precedence_and_pinned_round_ignores_invalid_defaults(self):
+        def check(prepared, name, source):
+            self.assertEqual((prepared["profile"]["name"], prepared["profile_source"]), (name, source))
+
+        def preview(*options):
+            return self.json_ok(self.dry("--task-text", "Fixture task", *options))
+
+        check(self.prepare(), "default", "default")
+        check(preview(), "default", "default")
+        profile = self.install_profile("team-review", "<!-- INLINE_DIRECTIVE: Read the fixture. -->\n# Team")
+        config = self.runtime / "config.json"
+        self.receipt_write(config, {"default_profile": "team-review"})
+        config.chmod(0o600)
+        prepared = self.prepare()
+        check(prepared, "team-review", "bridge_config")
+        self.assertEqual(prepared["inline_directive"], "Read the fixture.")
+        check(preview(), "team-review", "bridge_config")
+        unprepared = "current-demo"
+        self.assertEqual(self.live("--task-text", "Fixture task", "--round-id", unprepared).rc, 0)
+        self.assertEqual(self.receipt_read(self.round_meta(unprepared))["profile_source"], "bridge_config")
+
+        self.bound("--default-profile", "default")
+        check(self.prepare(), "default", "project_state")
+        check(preview(), "default", "project_state")
+        check(self.prepare("--profile", "team-review"), "team-review", "cli")
+        check(preview("--profile", "team-review"), "team-review", "cli")
+
+        metadata = self.round_meta(prepared["round_id"])
+        pin = metadata.read_bytes()
+        profile.unlink()
+        config.write_text('{"default_profile":')
+        pinned_preview = self.json_ok(self.dry("--round-id", prepared["round_id"]))
+        check(pinned_preview, "team-review", "pinned")
+        self.assertEqual(metadata.read_bytes(), pin)
+        check(self.prepare("--round-id", prepared["round_id"]), "team-review", "pinned")
+        self.assertEqual(self.receipt_read(metadata)["profile"], prepared["profile"])
+        legacy = self.prepare("--profile", "default")
+        legacy_path = self.round_meta(legacy["round_id"])
+        legacy_metadata = self.receipt_read(legacy_path)
+        for key in ("profile", "profile_source", "inline_directive"):
+            legacy_metadata.pop(key)
+        self.receipt_write(legacy_path, legacy_metadata)
+        check(self.json_ok(self.dry("--round-id", legacy["round_id"])), "default", "legacy")
+
     def test_load_rejects_unsafe_persisted_default_profile_name(self):
         state = self.receipt_read(self.state)
         for value in ("../profile", "Default", None, {"unexpected": "object"}):

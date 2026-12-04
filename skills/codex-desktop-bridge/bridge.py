@@ -85,7 +85,7 @@ try:
 except ImportError:  # Python 3.10
     tomllib = None
 
-BRIDGE_VERSION = "2.3.2"
+BRIDGE_VERSION = "2.3.3"
 SIDEBAR_BADGE_RUNNING = "🟢 "
 SIDEBAR_BADGE_ERROR = "🔴 "
 _SIDEBAR_REQUEST_TIMEOUT = 1.5
@@ -907,7 +907,16 @@ def _atomic_output(path: Path, before_publish: Optional[Callable[[], None]] = No
             tmp_path.unlink(missing_ok=True)
 
 
-def _write_json_atomic(path: Path, data: dict[str, Any], before_publish: Optional[Callable[[], None]] = None) -> None:
+def _write_json_atomic(
+    path: Path, data: dict[str, Any], before_publish: Optional[Callable[[], None]] = None,
+    *, directory_chain: Optional[list[int]] = None,
+) -> None:
+    if directory_chain is not None:
+        directory = directory_chain[-1]
+        raw = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        with _stage_config_file(directory, path.name, raw, 0o600) as staged:
+            _publish_config_file(directory, path, staged, before_publish, directory_chain=directory_chain)
+        return
     _check_path_type(path, directory=False)
     with _atomic_output(path, before_publish) as stream:
         stream.write((json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
@@ -1070,15 +1079,23 @@ def _load_profile(root: Path, name: str) -> tuple[dict[str, str], Optional[str]]
 def _round_profile(
     root: Path, state: dict[str, Any], explicit: Optional[str], metadata: Optional[dict[str, Any]],
     *, preparing: bool = False,
-) -> tuple[dict[str, str], Optional[str]]:
+) -> tuple[dict[str, str], Optional[str], str]:
     if explicit is not None:
         _validate_profile_name(explicit)
-    if metadata is None:
-        return _load_profile(root, explicit if explicit is not None else state.get("default_profile", DEFAULT_PROFILE))
-    pin, directive = _pinned_round_profile(metadata, preparing=preparing)
-    if explicit is not None and explicit != pin["name"]:
-        raise RuntimeError(f"The round has locked profile {pin['name']!r}; refusing conflicting --profile {explicit!r}.")
-    return pin, directive
+    if metadata is not None:
+        pin, directive = _pinned_round_profile(metadata, preparing=preparing)
+        if explicit is not None and explicit != pin["name"]:
+            raise RuntimeError(f"The round has locked profile {pin['name']!r}; refusing conflicting --profile {explicit!r}.")
+        return pin, directive, "pinned" if "profile" in metadata else "legacy"
+    if explicit is not None:
+        name, source = explicit, "cli"
+    elif "default_profile" in state:
+        name, source = state["default_profile"], "project_state"
+    else:
+        name = (_read_bridge_config(root) or {}).get("default_profile")
+        name, source = (name, "bridge_config") if name is not None else (DEFAULT_PROFILE, "default")
+    pin, directive = _load_profile(root, name)
+    return pin, directive, source
 
 
 def _pinned_round_profile(
@@ -1205,7 +1222,7 @@ def _assert_external_root(root: Path, *, repo: Optional[str] = None, codex_home:
         if os.path.lexists(directory / ".git") or os.path.lexists(directory / "plugin.json"):
             raise ValueError(f"Unsafe runtime root inside a Git checkout or plugin: {directory}")
     homes = ("~/.codex", os.environ.get("CODEX_HOME"), str(DEFAULT_CODEX_HOME), codex_home)
-    if any(home and _within_existing_path(root, Path(home).expanduser().resolve()) for home in homes):
+    if any(home and _within_existing_path(root, Path(os.path.realpath(os.path.expanduser(home)))) for home in homes):
         raise ValueError(f"Unsafe runtime root inside CODEX_HOME: {root}")
     if repo and _within_existing_path(root, Path(repo).expanduser().resolve()):
         raise ValueError(f"Runtime root must be outside the bound repository: {repo}")
@@ -1295,10 +1312,16 @@ def _check_migration_staging(root: Path) -> None:
 
 
 @contextlib.contextmanager
-def _file_lock(path: Path, *, create: bool = False, shared: bool = False, nonblocking: bool = False) -> Iterator[None]:
-    _check_path_type(path, directory=False)
+def _file_lock(
+    path: Path, *, create: bool = False, shared: bool = False, nonblocking: bool = False, dir_fd: Optional[int] = None,
+) -> Iterator[None]:
+    if dir_fd is None:
+        _check_path_type(path, directory=False)
     flags = os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
-    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    if dir_fd is None:
+        fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    else:
+        fd = os.open(path.name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=dir_fd)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -6225,7 +6248,7 @@ def _doctor_runtime_checks(args: argparse.Namespace, add: Callable[..., None]) -
 
 
 _CONFIG_TOKEN = re.compile(
-    r"""(?P<comment>\#[^\n]*)|(?P<newline>\n)|(?P<space>[ \t]+)"""
+    r"""(?P<comment>\#[^\r\n]*)|(?P<newline>\r?\n)|(?P<space>[ \t]+)"""
     r"""|(?P<string>"{3}(?:\\[\s\S]|(?!"{3})[^\\])*"{3,5}|'{3}(?:(?!'{3})[\s\S])*'{3,5}"""
     r"""|"(?:\\[^\n]|[^"\\\n])*"|'[^'\n]*')"""
     r"""|(?P<bare>[A-Za-z0-9_+:-]+)|(?P<punct>[.={},\[\]])|(?P<invalid>.)"""
@@ -6240,7 +6263,7 @@ _TOML_NUMBER = re.compile(
     r"|0o[0-7](?:_?[0-7])*|0b[01](?:_?[01])*)"
 )
 _TOML_DATETIME = re.compile(
-    r"(?:(?P<date>\d{4}-\d\d-\d\d)(?:[Tt ](?P<datetime>\d\d:\d\d:\d\d(?:[.]\d+)?(?:[Zz]|[+-]\d\d:\d\d)?))?"
+    r"(?:(?P<date>\d{4}-\d\d-\d\d)(?:[Tt ](?P<datetime>\d\d:\d\d:\d\d(?:[.]\d+)?(?:[Zz]|[+-]\d\d:[0-5]\d)?))?"
     r"|(?P<time>\d\d:\d\d:\d\d(?:[.]\d+)?))"
 )
 
@@ -6273,9 +6296,12 @@ def _toml_scalar(raw: str) -> Any:
     raise ValueError("Invalid TOML value")
 
 
-def _fallback_root_settings(content: str) -> dict[str, Any]:
+def _fallback_root_settings(
+    content: str, *, root_spans: Optional[dict[str, tuple[int, int]]] = None,
+    first_header: Optional[list[int]] = None,
+) -> dict[str, Any]:
     """Validate ordinary TOML and retain only the root settings needed by Bridge on Python 3.10."""
-    if re.search(r"[\x00-\x08\x0b-\x1f\x7f]", content):
+    if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|\r(?!\n)", content):
         raise ValueError("Invalid TOML control character")
     result: dict[str, Any] = {}
     all_keys = set()
@@ -6299,6 +6325,8 @@ def _fallback_root_settings(content: str) -> dict[str, Any]:
     def key_path(tokens: list[str]) -> tuple[str, ...]:
         if not tokens or len(tokens) % 2 == 0 or any(dot != "." for dot in tokens[1::2]):
             raise ValueError("Invalid TOML key")
+        if len(tokens) > 255:
+            raise ValueError("TOML key nesting exceeds the supported limit.")
         keys = []
         for key in tokens[::2]:
             if key.startswith('"') and not key.startswith('"""'):
@@ -6321,7 +6349,7 @@ def _fallback_root_settings(content: str) -> dict[str, Any]:
                 while end < len(tokens) and tokens[end] not in (",", "]", "}"):
                     end += 1
             raw = content[offsets[start][0]:offsets[end - 1][1]]
-            return end, _toml_scalar(raw)
+            return end, _toml_scalar(raw.replace("\r\n", "\n"))
         close = "]" if token == "[" else "}"
         pos = start + 1
         keys, prefixes = set(), set()
@@ -6359,6 +6387,8 @@ def _fallback_root_settings(content: str) -> dict[str, Any]:
         if not statement:
             return
         if statement[0] == "[":
+            if first_header is not None and not first_header:
+                first_header.append(content.rfind("\n", 0, offsets[0][0]) + 1)
             array_table = statement[:2] == ["[", "["]
             width = 2 if array_table else 1
             if (statement[-width:] != ["]"] * width
@@ -6401,8 +6431,10 @@ def _fallback_root_settings(content: str) -> dict[str, Any]:
         end, value = parse_value(statement, split + 1)
         if end != len(statement):
             raise ValueError("Invalid TOML assignment")
-        if len(key) == 1 and key[0] in ("model", "sqlite_home", "features"):
+        if len(key) == 1 and key[0] in ("model", "model_reasoning_effort", "sqlite_home", "features"):
             result[key[0]] = value
+            if root_spans is not None:
+                root_spans[key[0]] = (offsets[split + 1][0], offsets[-1][1])
         elif key[:1] == ("features",) and isinstance(key[1], str):
             features = result.setdefault("features", {})
             if isinstance(features, dict):
@@ -6410,7 +6442,7 @@ def _fallback_root_settings(content: str) -> dict[str, Any]:
         elif key[:1] == ("sqlite_home",):
             result["sqlite_home"] = None
 
-    for match in _CONFIG_TOKEN.finditer(content + "\n"):
+    for match in _CONFIG_TOKEN.finditer(content):
         kind = match.lastgroup
         token = match.group()
         if kind == "invalid":
@@ -6421,6 +6453,8 @@ def _fallback_root_settings(content: str) -> dict[str, Any]:
             offsets.clear()
         elif kind not in ("comment", "space", "newline"):
             if token in ("[", "{"):
+                if len(stack) >= 128:
+                    raise ValueError("TOML collection nesting exceeds the supported limit.")
                 stack.append("]" if token == "[" else "}")
             elif token in ("]", "}") and (not stack or stack.pop() != token):
                 raise ValueError("Invalid TOML delimiter")
@@ -6428,6 +6462,7 @@ def _fallback_root_settings(content: str) -> dict[str, Any]:
             offsets.append(match.span())
     if stack:
         raise ValueError("Unclosed TOML delimiter")
+    finish()
     return result
 
 
@@ -6448,6 +6483,345 @@ def _toml_basic_string(raw: str, *, multiline: bool = False) -> str:
 
     continuation = r"[ \t]*\n[ \t\n]*|" if multiline else ""
     return re.sub(r"\\" + r"(?:" + continuation + r"u.{0,4}|U.{0,8}|.|$)", decode, raw)
+
+
+_BRIDGE_CONFIG_FIELDS = ("model", "thinking", "default_profile")
+_BRIDGE_CONFIG_LIMIT = 16 * 1024
+_CODEX_CONFIG_LIMIT = 1024 * 1024
+_EFFORT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", re.ASCII)
+_CODEX_CONFIG_KEYS = {"model": "model", "thinking": "model_reasoning_effort"}
+
+
+def _validate_launch_overrides(settings: dict[str, Any]) -> None:
+    if "model" in settings:
+        model = settings["model"]
+        if not isinstance(model, str) or len(model) > 128 or RELAY_MODEL_RE.fullmatch(model) is None:
+            raise ValueError("model must be an ASCII model ID of at most 128 characters.")
+    if "thinking" in settings:
+        thinking = settings["thinking"]
+        if not isinstance(thinking, str) or _EFFORT_ID.fullmatch(thinking) is None:
+            raise ValueError("thinking must be an ASCII effort ID of at most 64 characters.")
+
+
+def _validate_bridge_config(root: Path, config: Any) -> None:
+    if not isinstance(config, dict) or config.keys() - set(_BRIDGE_CONFIG_FIELDS):
+        raise ValueError("Bridge config.json must be an object containing only model, thinking and default_profile.")
+    _validate_launch_overrides(config)
+    if "default_profile" in config:
+        _load_profile(root, config["default_profile"])
+
+
+@contextlib.contextmanager
+def _config_directory(path: Path, *, directory_chain: Optional[list[int]] = None) -> Iterator[int]:
+    # Traverse the original absolute path without following any link components.
+    with _desktop_parent_fd(Path(path.anchor), path, directory_chain=directory_chain) as directory:
+        yield directory
+
+
+def _check_config_directory(
+    path: Path, directory: int, *, directory_chain: Optional[list[int]] = None,
+) -> None:
+    current_chain: Optional[list[int]] = [] if directory_chain is not None else None
+    with _config_directory(path, directory_chain=current_chain) as current:
+        for old_fd, new_fd in zip(directory_chain or [directory], current_chain or [current], strict=True):
+            if not os.path.samestat(os.fstat(old_fd), os.fstat(new_fd)):
+                raise OSError(f"Config directory changed: {path.parent}")
+
+
+def _config_stat(directory: int, name: str) -> Optional[os.stat_result]:
+    try:
+        return os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def _check_config_file(
+    directory: int, name: str, original: Optional[os.stat_result],
+) -> None:
+    current = _config_stat(directory, name)
+    if current is None and original is None:
+        return
+    if (current is None or original is None or current.st_nlink != 1
+            or _file_identity(current) != _file_identity(original)):
+        raise ValueError(f"{name} changed during the config operation.")
+
+
+def _read_config_file(
+    directory: int, name: str, limit: int, *, mode: Optional[int] = None,
+) -> tuple[bytes, Optional[os.stat_result]]:
+    original = _config_stat(directory, name)
+    if original is None:
+        return b"", None
+    if (not stat.S_ISREG(original.st_mode) or original.st_nlink != 1 or original.st_size > limit
+            or (mode is not None and stat.S_IMODE(original.st_mode) != mode)):
+        required_mode = f", mode {mode:04o}" if mode is not None else ""
+        raise ValueError(f"{name} must be a single-link regular file of at most {limit} bytes{required_mode}.")
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        if _file_identity(os.fstat(fd)) != _file_identity(original):
+            raise ValueError(f"{name} changed while opening it.")
+        raw = stream.read(limit + 1)
+        if len(raw) != original.st_size or _file_identity(os.fstat(fd)) != _file_identity(original):
+            raise ValueError(f"{name} changed while reading it.")
+        _check_config_file(directory, name, original)
+    return raw, original
+
+
+def _read_bridge_config_at(root: Path, directory: int) -> tuple[dict[str, Any], Optional[os.stat_result]]:
+    raw, info = _read_config_file(directory, "config.json", _BRIDGE_CONFIG_LIMIT, mode=0o600)
+    if info is None:
+        _check_config_directory(root / "config.json", directory)
+        return {}, None
+    try:
+        config = _strict_json(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("Bridge config.json contains invalid JSON.") from exc
+    _validate_bridge_config(root, config)
+    _check_config_directory(root / "config.json", directory)
+    return config, info
+
+
+def _read_bridge_config(root: Path) -> Optional[dict[str, Any]]:
+    with contextlib.ExitStack() as closer:
+        try:
+            directory = closer.enter_context(_config_directory(root / "config.json"))
+        except FileNotFoundError:
+            return None
+        config, info = _read_bridge_config_at(root, directory)
+        return config if info is not None else None
+
+
+@contextlib.contextmanager
+def _stage_config_file(directory: int, name: str, raw: bytes, mode: int) -> Iterator[str]:
+    staged = f".{name}.{secrets.token_hex(12)}.tmp"
+    fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fchmod(fd, mode)
+            os.fsync(fd)
+        yield staged
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(staged, dir_fd=directory)
+
+
+def _publish_config_file(
+    directory: int, path: Path, staged: str, before_publish: Optional[Callable[[], None]],
+    *, directory_chain: Optional[list[int]] = None,
+) -> None:
+    if before_publish is not None:
+        before_publish()
+    os.replace(staged, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+    _confirm_config_durability(path, directory, directory_chain=directory_chain)
+
+
+def _confirm_config_durability(
+    path: Path, directory: int, *, directory_chain: Optional[list[int]] = None,
+) -> None:
+    with _confirm_directory_durability(path):
+        _check_config_directory(path, directory, directory_chain=directory_chain)
+        if directory_chain is None:
+            os.fsync(directory)
+        else:
+            _sync_directory_chain(path.parent, directory_chain=directory_chain)
+        _check_config_directory(path, directory, directory_chain=directory_chain)
+
+
+def _edit_codex_config(raw: bytes, settings: dict[str, str]) -> bytes:
+    content = raw.decode("utf-8")
+    spans: dict[str, tuple[int, int]] = {}
+    headers: list[int] = []
+    original = _fallback_root_settings(content, root_spans=spans, first_header=headers)
+    if tomllib is not None:
+        tomllib.loads(content)
+    edits = []
+    additions = []
+    for key, value in settings.items():
+        literal = json.dumps(value)
+        if key in spans:
+            start, end = spans[key]
+            if not isinstance(original[key], str) or "\n" in content[start:end]:
+                raise ValueError(f"Cannot safely replace the existing TOML value for {key}.")
+            if original[key] != value:
+                edits.append((start, end, literal))
+        else:
+            additions.append(f"{key} = {literal}")
+    if additions:
+        first_newline = re.search(r"\r?\n", content)
+        newline = first_newline.group() if first_newline else "\n"
+        insertion = headers[0] if headers else len(content)
+        prefix = newline if insertion and content[insertion - 1] != "\n" else ""
+        suffix = newline if headers or not content or content.endswith("\n") else ""
+        edits.append((insertion, insertion, prefix + newline.join(additions) + suffix))
+    for start, end, replacement in sorted(edits, reverse=True):
+        content = content[:start] + replacement + content[end:]
+    checked = _fallback_root_settings(content)
+    if tomllib is not None:
+        checked = tomllib.loads(content)
+    if any(checked.get(key) != value for key, value in settings.items()):
+        raise ValueError("The updated TOML did not verify the requested root defaults.")
+    updated = content.encode("utf-8")
+    if len(updated) > _CODEX_CONFIG_LIMIT:
+        raise ValueError("Updated config.toml exceeds 1 MiB.")
+    return updated
+
+
+def _bridge_defaults(config: dict[str, Any]) -> dict[str, Any]:
+    return {key: config.get(key) for key in _BRIDGE_CONFIG_FIELDS}
+
+
+def _effective_config_defaults(
+    bridge: dict[str, Any], codex: dict[str, Optional[str]],
+) -> tuple[dict[str, Any], dict[str, str]]:
+    effective = {key: bridge[key] or codex[key] for key in _CODEX_CONFIG_KEYS}
+    effective["default_profile"] = bridge["default_profile"] or DEFAULT_PROFILE
+    sources = {key: "bridge_config" if bridge[key] is not None else "codex_config" if codex[key] is not None else "none"
+               for key in _CODEX_CONFIG_KEYS}
+    sources["default_profile"] = "bridge_config" if bridge["default_profile"] is not None else "default"
+    return effective, sources
+
+
+def _raw_codex_config_path(raw_home: Optional[str]) -> Path:
+    raw = raw_home if raw_home is not None else os.environ.get("CODEX_HOME", str(DEFAULT_CODEX_HOME))
+    if not raw.strip():
+        raise ValueError("CODEX_HOME must name a directory.")
+    return _platform_path(Path(raw).expanduser().absolute()) / "config.toml"
+
+
+def _update_bridge_config(args: argparse.Namespace, receipt: dict[str, Any]) -> None:
+    root = args.bridges_dir
+    path = root / "config.json"
+    setting = args.config_action == "set"
+    options = {key: getattr(args, key) for key in _BRIDGE_CONFIG_FIELDS}
+    changes = {key: value for key, value in options.items() if value is not None} if setting else {
+        key: value for key, value in options.items() if value
+    }
+    sync = setting and args.sync_codex_config
+    if not changes and not sync:
+        raise ValueError("Specify --model, --thinking or --default-profile.")
+    if setting:
+        _validate_bridge_config(root, changes)
+    elif not root.exists():
+        return
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    directory_chain: list[int] = []
+    with (
+        _config_directory(path, directory_chain=directory_chain) as directory,
+        _file_lock(root / ".config.lock", create=True, dir_fd=directory),
+        contextlib.ExitStack() as closer,
+    ):
+        _check_config_directory(path, directory, directory_chain=directory_chain)
+        current, info = _read_bridge_config_at(root, directory)
+        receipt.update(exists=info is not None, bridge_defaults=_bridge_defaults(current))
+        updated = current | changes if setting else {key: value for key, value in current.items() if key not in changes}
+        codex_path = None
+        if sync:
+            codex_settings = {toml_key: updated[key] for key, toml_key in _CODEX_CONFIG_KEYS.items() if key in updated}
+            if not codex_settings:
+                raise ValueError("Sync requires at least one stored model or thinking override.")
+            codex_path = _raw_codex_config_path(args.codex_home)
+            receipt["codex_config_path"] = str(codex_path)
+            codex_dir = closer.enter_context(_config_directory(codex_path))
+            # A directory lock also serializes Bridge instances with different runtime roots.
+            fcntl.flock(codex_dir, fcntl.LOCK_EX)
+            _check_config_directory(codex_path, codex_dir)
+            original, codex_info = _read_config_file(codex_dir, codex_path.name, _CODEX_CONFIG_LIMIT)
+            edited = _edit_codex_config(original, codex_settings)
+            staged = None
+            if edited != original:
+                mode = stat.S_IMODE(codex_info.st_mode) if codex_info is not None else 0o600
+                staged = closer.enter_context(_stage_config_file(codex_dir, codex_path.name, edited, mode))
+
+        def check_codex() -> None:
+            _check_config_directory(codex_path, codex_dir)
+            _check_config_file(codex_dir, codex_path.name, codex_info)
+
+        def check_bridge() -> None:
+            if codex_path is not None:
+                check_codex()
+            _check_config_directory(path, directory, directory_chain=directory_chain)
+            _check_config_file(directory, path.name, info)
+
+        if current != updated:
+            try:
+                _write_json_atomic(path, updated, check_bridge, directory_chain=directory_chain)
+            except _DirectoryDurabilityError:
+                receipt.update(exists=True, bridge_defaults=_bridge_defaults(updated), bridge_config_published=True)
+                raise
+            receipt.update(exists=True, bridge_defaults=_bridge_defaults(updated), bridge_config_published=True)
+        elif info is not None:
+            # Identical bytes may come from a previous rename with a failed directory sync.
+            check_bridge()
+            _confirm_config_durability(path, directory, directory_chain=directory_chain)
+            _check_config_file(directory, path.name, info)
+        if codex_path is not None:
+            if staged is None:
+                check_codex()
+                _confirm_config_durability(codex_path, codex_dir)
+                _check_config_file(codex_dir, codex_path.name, codex_info)
+            else:
+                try:
+                    _publish_config_file(codex_dir, codex_path, staged, check_codex)
+                except _DirectoryDurabilityError:
+                    receipt["codex_config_published"] = True
+                    raise
+            receipt["codex_config_synced"] = True
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    if args.config_action == "show":
+        current = _read_bridge_config(args.bridges_dir)
+        bridge = _bridge_defaults(current or {})
+        probe = _probe_codex_catalog(args.codex_home, 3.0)
+        codex = probe["codex_defaults"]
+        effective, sources = _effective_config_defaults(bridge, codex)
+        receipt = {
+            "config_path": str(args.bridges_dir / "config.json"), "exists": current is not None,
+            "bridge_defaults": bridge, "codex_defaults": codex,
+            "codex_probe": {"status": probe["status"], "reason": probe["reason"]},
+            "effective_defaults": effective, "sources": sources,
+        }
+        if args.json:
+            print(json.dumps(receipt, indent=2))
+        else:
+            print(f"Bridge config: {receipt['config_path']}" + ("" if receipt["exists"] else " (absent)"))
+            for key, value in effective.items():
+                print(f"{key}: {value if value is not None else '(unset)'} [{sources[key]}]")
+            if probe["status"] != "ok":
+                print(f"Codex defaults unavailable ({probe['reason']}).")
+        return 0
+
+    receipt = {"status": "ok", "config_path": str(args.bridges_dir / "config.json"),
+               "exists": False, "bridge_defaults": _bridge_defaults({})}
+    if args.config_action == "set":
+        receipt.update(codex_config_synced=False, codex_config_path=None)
+    code = 0
+    try:
+        _update_bridge_config(args, receipt)
+    except (OSError, ValueError, RuntimeError, IndexError, KeyboardInterrupt) as exc:
+        if isinstance(exc, KeyboardInterrupt) and not receipt.get("bridge_config_published"):
+            raise
+        code = 130 if isinstance(exc, KeyboardInterrupt) else 1
+        receipt.update(status="partial" if receipt.get("bridge_config_published") else "error",
+                       detail=str(exc) or "The config update was interrupted.")
+    else:
+        receipt.pop("bridge_config_published", None)
+    if args.json:
+        print(json.dumps(receipt, indent=2))
+    elif code:
+        print(receipt["detail"], file=sys.stderr)
+        if receipt["status"] == "partial":
+            retry = ("To retry the sync, use config set --sync-codex-config."
+                     if args.config_action == "set" and args.sync_codex_config
+                     else "Repeat the same command to confirm durability.")
+            print(f"Bridge defaults were published. {retry}", file=sys.stderr)
+    else:
+        print(f"Bridge config: {receipt['config_path']}" + ("" if receipt["exists"] else " (absent)"))
+        if receipt.get("codex_config_synced"):
+            print(f"Synced Codex defaults to {receipt['codex_config_path']}.")
+    return code
 
 
 def _root_codex_config(home: Path) -> Optional[dict[str, Any]]:
@@ -7191,7 +7565,9 @@ def _rollout_first_nonce(
 
 
 @contextlib.contextmanager
-def _desktop_parent_fd(codex_home: Path, path: Path) -> Iterator[int]:
+def _desktop_parent_fd(
+    codex_home: Path, path: Path, *, directory_chain: Optional[list[int]] = None,
+) -> Iterator[int]:
     relative = path.relative_to(codex_home)
     if not relative.parts or ".." in relative.parts:
         raise ValueError("Desktop descriptor path must be beneath CODEX_HOME.")
@@ -7199,9 +7575,13 @@ def _desktop_parent_fd(codex_home: Path, path: Path) -> Iterator[int]:
     with contextlib.ExitStack() as closer:
         fd = os.open(codex_home, flags)
         closer.callback(os.close, fd)
+        if directory_chain is not None:
+            directory_chain.append(fd)
         for component in relative.parts[:-1]:
             fd = os.open(component, flags, dir_fd=fd)
             closer.callback(os.close, fd)
+            if directory_chain is not None:
+                directory_chain.append(fd)
         yield fd
 
 
@@ -8725,16 +9105,36 @@ class _DesktopAppServer:
                 raise _AppServerRPCError(method, error["code"])
             raise DesktopTaskError("app_server_protocol", "The app server response could not be interpreted safely.")
 
-    def initialize(self, home: Path) -> None:
+    def initialize(self, home: Path) -> dict[str, Any]:
         initialized = self.request("initialize", {"clientInfo": {
             "name": "codex-desktop-bridge", "title": "Codex Desktop Bridge", "version": DIRECT_CLIENT_VERSION,
         }, "capabilities": {}})
         if _canonical_desktop_path(initialized.get("codexHome")) != str(home):
             raise DesktopTaskError("codex_home_mismatch", "The app server did not confirm the selected Desktop CODEX_HOME.")
         self._send({"method": "initialized", "params": {}})
+        return initialized
 
-    def reap(self) -> bool:
+    def reap(self, *, probe: bool = False) -> bool:
         child = self.child
+        if probe:
+            # Leave the leader unreaped until the group has been signaled so its
+            # PID cannot be recycled while a short-lived probe is being cleaned up.
+            try:
+                child.stdin.close()
+                stop = min(self.deadline, time.monotonic() + 0.1)
+                while self.selector.get_map():
+                    remaining = stop - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._discard_output(remaining)
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    _signal_cli_process(child, signal.SIGKILL)
+                finally:
+                    _force_reap_cli_process(child)
+            return child.returncode == 0
         try:
             child.stdin.close()
             for wait, next_signal in ((0.5, signal.SIGTERM), (0.15, signal.SIGKILL)):
@@ -8744,10 +9144,7 @@ class _DesktopAppServer:
                     if remaining <= 0:
                         break
                     # Drain both pipes while the child handles EOF or SIGTERM.
-                    for key, _ in self.selector.select(min(0.02, remaining)):
-                        with contextlib.suppress(BlockingIOError):
-                            if not os.read(key.fd, 65536):
-                                self.selector.unregister(key.fileobj)
+                    self._discard_output(remaining)
                 if child.poll() is not None:
                     return next_signal == signal.SIGTERM and child.returncode == 0
                 if next_signal == signal.SIGTERM:
@@ -8758,15 +9155,36 @@ class _DesktopAppServer:
             _force_reap_cli_process(child)
         return False
 
+    def _discard_output(self, remaining: float) -> None:
+        for key, _ in self.selector.select(min(0.02, remaining)):
+            with contextlib.suppress(BlockingIOError):
+                if not os.read(key.fd, 65536):
+                    self.selector.unregister(key.fileobj)
+
+
+def _catalog_overrides(scratch: Path) -> list[str]:
+    paths = dict.fromkeys((str(scratch), str(scratch.resolve())))
+    projects = ",".join(
+        json.dumps(path, ensure_ascii=False).replace("\x7f", r"\u007f") + '={trust_level="untrusted"}'
+        for path in paths
+    )
+    return ["approval_policy=never", "features.plugins=false", "project_root_markers=[]", f"projects={{{projects}}}"]
+
 
 @contextlib.contextmanager
-def _direct_app_server(binary: Path, home: Path, deadline: float, receipt: dict[str, Any]) -> Iterator[_DesktopAppServer]:
+def _direct_app_server(
+    binary: Path, home: Path, deadline: float, receipt: dict[str, Any], *, scratch: Optional[Path] = None,
+) -> Iterator[_DesktopAppServer]:
     _direct_remaining(deadline)
     env = dict(os.environ, CODEX_HOME=str(home))
+    argv = [str(binary)]
+    for override in _catalog_overrides(scratch) if scratch is not None else ["features.plugins=false"]:
+        argv.extend(["-c", override])
+    argv.extend(["app-server", "--stdio"])
     with selectors.DefaultSelector() as selector:
         try:
             child = subprocess.Popen(
-                [str(binary), "-c", "features.plugins=false", "app-server", "--stdio"],
+                argv, cwd=scratch,
                 env=env, start_new_session=True, bufsize=0,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
@@ -8779,7 +9197,12 @@ def _direct_app_server(binary: Path, home: Path, deadline: float, receipt: dict[
                     os.set_blocking(stream.fileno(), False)
                 for stream in (child.stdout, child.stderr):
                     selector.register(stream, selectors.EVENT_READ)
-                server.initialize(home)
+                initialized = server.initialize(home)
+                if scratch is not None:
+                    agent = initialized.get("userAgent")
+                    match = re.match(r"[^/\s]+/([0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?)\b",
+                                     agent) if isinstance(agent, str) else None
+                    receipt["cli_version"] = match[1] if match else None
             except OSError as exc:
                 raise _app_server_startup_failure() from exc
             yield server
@@ -8793,14 +9216,167 @@ def _direct_app_server(binary: Path, home: Path, deadline: float, receipt: dict[
             raise
         finally:
             clean = False
-            with contextlib.suppress(OSError):
-                clean = server.reap()
-            _close_cli_pipes(child)
+            try:
+                with contextlib.suppress(OSError):
+                    clean = server.reap(probe=scratch is not None)
+            finally:
+                _close_cli_pipes(child)
             cleanup_detail = _cli_process_cleanup_detail(child)
+            if scratch is not None and cleanup_detail is not None:
+                cleanup_deadline = time.monotonic() + 0.08
+                while cleanup_detail is not None and time.monotonic() < cleanup_deadline:
+                    time.sleep(0.005)
+                    cleanup_detail = _cli_process_cleanup_detail(child)
             if cleanup_detail is not None:
                 receipt.update(process_cleanup="unverified", process_cleanup_detail=cleanup_detail)
-        if not clean or cleanup_detail is not None:
+        if (not clean and scratch is None) or cleanup_detail is not None:
             raise DesktopTaskError("app_server_shutdown", "The app server did not exit cleanly after stdin closed.")
+
+
+MAX_MODEL_PAGES = 20
+
+
+def _catalog_text(value: Any) -> Optional[str]:
+    return value if isinstance(value, str) and value.strip() and _is_direct_setting_text(value) else None
+
+
+def _catalog_models(server: _DesktopAppServer, include_hidden: bool) -> list[dict[str, Any]]:
+    models = []
+    seen_cursors: set[str] = set()
+    params: dict[str, Any] = {"limit": 100}
+    if include_hidden:
+        params["includeHidden"] = True
+    for _ in range(MAX_MODEL_PAGES):
+        response = server.request("model/list", params)
+        data = response.get("data")
+        if not isinstance(data, list):
+            raise DesktopTaskError("app_server_protocol", "model/list returned an invalid page.")
+        for row in data:
+            if not isinstance(row, dict):
+                continue
+            model = _catalog_text(row.get("model")) or _catalog_text(row.get("id"))
+            hidden = row.get("hidden") is True
+            if model is None or (hidden and not include_hidden):
+                continue
+            supported = []
+            values = row.get("supportedReasoningEfforts")
+            if isinstance(values, list):
+                for choice in values:
+                    if isinstance(choice, dict) and (effort := _catalog_text(choice.get("reasoningEffort"))):
+                        supported.append({"value": effort, "description": _catalog_text(choice.get("description"))})
+            models.append({
+                "id": model, "display_name": _catalog_text(row.get("displayName")) or model,
+                "description": _catalog_text(row.get("description")),
+                "is_default": row.get("isDefault") is True, "hidden": hidden,
+                "default_reasoning_effort": _catalog_text(row.get("defaultReasoningEffort")),
+                "supported_reasoning_efforts": supported,
+            })
+        cursor = response.get("nextCursor")
+        if cursor is None:
+            return models
+        if _catalog_text(cursor) is None or cursor in seen_cursors:
+            raise DesktopTaskError("app_server_protocol", "model/list returned an invalid or repeated cursor.")
+        seen_cursors.add(cursor)
+        params["cursor"] = cursor
+    raise DesktopTaskError("app_server_protocol", "model/list exceeded the page limit.")
+
+
+def _catalog_codex_defaults(server: _DesktopAppServer) -> dict[str, Optional[str]]:
+    overall = server.deadline
+    server.deadline = min(overall, time.monotonic() + 3.0)
+    try:
+        config = server.request("config/read", {"includeLayers": False}).get("config")
+        if not isinstance(config, dict) or any(
+            config.get(key) is not None and _catalog_text(config[key]) is None for key in _CODEX_CONFIG_KEYS.values()
+        ):
+            raise DesktopTaskError("app_server_protocol", "config/read returned invalid launch defaults.")
+        return {key: config.get(toml_key) for key, toml_key in _CODEX_CONFIG_KEYS.items()}
+    finally:
+        server.deadline = overall
+
+
+def _apply_catalog_defaults(models: list[dict[str, Any]], defaults: dict[str, Optional[str]]) -> None:
+    model, effort = defaults["model"], defaults["thinking"]
+    for row in models:
+        if model is not None:
+            row["is_default"] = row["id"] == model
+        if row["is_default"] and effort is not None and any(
+            choice["value"] == effort for choice in row["supported_reasoning_efforts"]
+        ):
+            row["default_reasoning_effort"] = effort
+
+
+def _probe_codex_catalog(
+    raw_home: Optional[str], timeout: float, *, list_models: bool = False, include_hidden: bool = False,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    receipt: dict[str, Any] = {
+        "status": "unavailable", "reason": None, "detail": None, "cli_source": None, "cli_version": None,
+        "codex_home": None, "models": [], "codex_defaults": dict.fromkeys(_CODEX_CONFIG_KEYS), "warnings": [],
+    }
+    try:
+        selected = raw_home if raw_home is not None else os.environ.get("CODEX_HOME", str(DEFAULT_CODEX_HOME))
+        if not selected.strip():
+            raise ValueError("CODEX_HOME must name a directory.")
+        home = _resolve_effective_codex_home(selected)
+        receipt["codex_home"] = str(home)
+        binary, receipt["cli_source"] = _discover_codex_binary()
+        # Only the probe cwd is disposable. Native Codex startup uses the selected account home.
+        with tempfile.TemporaryDirectory(prefix="bridge-catalog-") as scratch:
+            with _direct_app_server(binary, home, deadline, receipt, scratch=Path(scratch).absolute()) as server:
+                models = _catalog_models(server, include_hidden) if list_models else []
+                defaults = receipt["codex_defaults"]
+                try:
+                    defaults = _catalog_codex_defaults(server)
+                except (DesktopTaskError, OSError) as exc:
+                    if not list_models:
+                        raise
+                    receipt["warnings"].append(f"config_read_unavailable:{getattr(exc, 'reason', 'io_error')}")
+        _apply_catalog_defaults(models, defaults)
+        receipt.update(status="ok", models=models, codex_defaults=defaults)
+    except KeyboardInterrupt as exc:
+        if "process_cleanup_detail" in receipt:
+            exc.fields = {"process_cleanup_detail": receipt["process_cleanup_detail"]}
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        reason = "cli_unavailable" if isinstance(exc, FileNotFoundError) and receipt["cli_source"] is None else "probe_failed"
+        receipt.update(reason=getattr(exc, "reason", reason), detail=str(exc))
+    cleanup = receipt.pop("process_cleanup_detail", None)
+    receipt.pop("process_cleanup", None)
+    if cleanup:
+        receipt["warnings"].append(cleanup)
+    return receipt
+
+
+def cmd_models(args: argparse.Namespace) -> int:
+    try:
+        root = _resolve_runtime_root(args.bridges_dir, args.codex_home, migration=False)
+        bridge = _bridge_defaults(_read_bridge_config(root) or {})
+    except (OSError, RuntimeError, ValueError) as exc:
+        bridge = _bridge_defaults({})
+        receipt = {
+            "status": "unavailable", "reason": "invalid_bridge_config", "detail": str(exc),
+            "cli_source": None, "cli_version": None, "codex_home": None, "models": [],
+            "codex_defaults": dict.fromkeys(_CODEX_CONFIG_KEYS), "warnings": [],
+        }
+    else:
+        receipt = _probe_codex_catalog(args.codex_home, args.timeout, list_models=True, include_hidden=args.include_hidden)
+    receipt["bridge_defaults"] = bridge
+    receipt["effective_defaults"], _ = _effective_config_defaults(bridge, receipt["codex_defaults"])
+    if args.json:
+        print(json.dumps(receipt, indent=2))
+    elif receipt["status"] == "ok":
+        for model in receipt["models"]:
+            name = model["id"] + (" (default)" if model["is_default"] else "")
+            efforts = ", ".join(choice["value"] for choice in model["supported_reasoning_efforts"])
+            print(f"{name}  [{efforts}]" if efforts else name)
+        for warning in receipt["warnings"]:
+            print(f"Warning: {warning}", file=sys.stderr)
+    else:
+        print(f"Codex models unavailable ({receipt['reason']}). {receipt['detail']}", file=sys.stderr)
+        for warning in receipt["warnings"]:
+            print(f"Warning: {warning}", file=sys.stderr)
+    return 0 if receipt["status"] == "ok" else 1
 
 
 _DIRECT_THREAD_COLUMNS = {"id", "archived", "source", "originator", "cwd", "rollout_path",
@@ -9144,7 +9720,11 @@ def _direct_options(args: argparse.Namespace, action: str) -> tuple[float, dict[
         raise DesktopTaskError("invalid_options", "--direct cannot be combined with launcher, interactive, or attach options.")
     settings = {key: getattr(args, key) for key in ("model", "thinking", "title")
                 if action == "create" and getattr(args, key) is not None}
-    _relay_create_options(settings)
+    try:
+        _validate_launch_overrides(settings)
+    except ValueError as exc:
+        raise DesktopTaskError("invalid_options", str(exc)) from exc
+    _relay_create_options({"title": settings["title"]} if "title" in settings else {})
     title = settings.get("title")
     if title is not None and title != title.strip():
         raise DesktopTaskError("invalid_options", "--title cannot start or end with whitespace in direct mode.")
@@ -9287,6 +9867,13 @@ def _direct_settings_mismatch(settings: dict[str, Any], model: Any, effort: Any)
     return None
 
 
+def _record_direct_effective(receipt: dict[str, Any], model: Any, effort: Any) -> None:
+    receipt["settings"]["effective"] = {
+        "model": model if _is_direct_setting_text(model) and model else None,
+        "thinking": effort if _is_direct_setting_text(effort) else None,
+    }
+
+
 def _validate_direct_settings(model: Any, effort: Any) -> None:
     if not _is_direct_setting_text(model) or not model or effort is not None and not _is_direct_setting_text(effort):
         raise DesktopTaskError("app_server_protocol", "The app server did not return the effective model settings.")
@@ -9335,13 +9922,18 @@ def _create_direct_chat(
     if name is not None:
         receipt["requested_title"] = name
     problem: Optional[DesktopTaskError] = None
+
+    def record_submission() -> None:
+        receipt.update(status="recovery_required")
+        receipt["settings"]["requested"] = {key: settings.get(key) for key in _CODEX_CONFIG_KEYS}
+
     try:
         with _direct_app_server(binary, home, deadline, receipt) as server:
             with open_ro_sqlite_snapshot(home / "state_5.sqlite") as connection:
                 _direct_catalog(connection, target)
                 baseline = {row[0].lower() for row in connection.execute("SELECT id FROM threads") if _is_uuid(row[0])}
             _prove_app_server_state_db(server.child, home, expected_state, deadline, receipt)
-            result = server.request("thread/start", params, on_send=lambda: receipt.update(status="recovery_required"))
+            result = server.request("thread/start", params, on_send=record_submission)
             thread = result.get("thread")
             thread_id = thread.get("id") if isinstance(thread, dict) else None
             if not _is_uuid(thread_id) or thread_id.lower() in baseline:
@@ -9356,6 +9948,7 @@ def _create_direct_chat(
                     or "cwd" in result and _canonical_desktop_path(result["cwd"]) != target.root):
                 raise DesktopTaskError("thread_unverified", "The app server did not confirm the selected Desktop workspace.")
             model, effort = result.get("model"), result.get("reasoningEffort")
+            _record_direct_effective(receipt, model, effort)
             problem = _direct_settings_mismatch(settings, model, effort)
             if problem is None:
                 _validate_direct_settings(model, effort)
@@ -9372,6 +9965,7 @@ def _create_direct_chat(
                         model, effort = _persist_direct_settings(
                             server, home, thread_id, model, effort, expected_state, deadline, receipt,
                         )
+                        _record_direct_effective(receipt, model, effort)
                         problem = _direct_settings_mismatch(settings, model, effort)
     except DesktopTaskError as exc:
         if problem is None or exc.reason != "app_server_shutdown":
@@ -9972,6 +10566,21 @@ def _cmd_desktop_direct(args: argparse.Namespace, action: str) -> int:
         root = _resolve_runtime_root(args.bridges_dir, args.codex_home, migration=False)
         _validate_identifier(args.project, "project name")
         if action == "create":
+            config = (_read_bridge_config(root) or {}) if _CODEX_CONFIG_KEYS.keys() - settings.keys() else {}
+            sources = {}
+            for key in _CODEX_CONFIG_KEYS:
+                if key in settings:
+                    sources[key] = "cli"
+                elif key in config:
+                    sources[key] = "bridge_config"
+                    settings[key] = config[key]
+                else:
+                    sources[key] = "codex_config"
+            receipt["settings"] = {
+                "requested": dict.fromkeys(_CODEX_CONFIG_KEYS),
+                "effective": dict.fromkeys(_CODEX_CONFIG_KEYS),
+                "source": sources,
+            }
             target = _resolve_desktop_target(args, home)
             receipt.update(target=target.json_target(), warnings=list(target.warnings))
             _assert_external_root(root, repo=target.root, codex_home=str(home))
@@ -10030,6 +10639,8 @@ def _cmd_desktop_direct(args: argparse.Namespace, action: str) -> int:
                 _warn_direct(receipt, "workspace_has_active_sibling_turn")
     if receipt["status"] in ("bound_pending_activation", "recovery_required"):
         receipt["recovery"] = _direct_recovery(root, home, receipt, action)
+    if "settings" in receipt and "model" in receipt:
+        _record_direct_effective(receipt, receipt["model"], receipt.get("reasoning_effort"))
     if args.json:
         print(json.dumps(receipt, ensure_ascii=False, indent=2))
     else:
@@ -10937,8 +11548,15 @@ def _sync_directory(directory: Path) -> None:
         os.close(fd)
 
 
-def _sync_directory_chain(directory: Path) -> None:
+def _sync_directory_chain(directory: Path, *, directory_chain: Optional[list[int]] = None) -> None:
     """Sync directory entries through this filesystem's root, including existing ancestors."""
+    if directory_chain is not None:
+        device = os.fstat(directory_chain[-1]).st_dev
+        for fd in reversed(directory_chain):
+            if os.fstat(fd).st_dev != device:
+                break
+            os.fsync(fd)
+        return
     directory = _platform_path(directory.absolute())
     device = directory.lstat().st_dev
     while True:
@@ -11091,7 +11709,7 @@ def cmd_prepare_round(args: argparse.Namespace) -> int:
         existing_meta = _read_runtime_json(rdir / "round_meta.json") if rdir is not None else None
         if existing_meta is not None and "desktop_relay" in existing_meta:
             raise DesktopTaskError("reserved_round", "A dedicated Desktop relay round cannot be re-prepared.")
-        profile, directive = _round_profile(bridges_dir, state, args.profile, existing_meta, preparing=True)
+        profile, directive, profile_source = _round_profile(bridges_dir, state, args.profile, existing_meta, preparing=True)
         reconcile_project_state_unlocked(bridges_dir, args.project, state)
         locked_batch_id = args.batch_id
         if rdir is not None:
@@ -11167,6 +11785,10 @@ def cmd_prepare_round(args: argparse.Namespace) -> int:
             "profile": profile,
             "inline_directive": directive,
         }
+        if existing_meta is None:
+            round_meta["profile_source"] = profile_source
+        elif "profile_source" in existing_meta:
+            round_meta["profile_source"] = existing_meta["profile_source"]
         _write_json_atomic(rdir / "round_meta.json", round_meta)
         _write_state_unlocked(bridges_dir, args.project, state)
 
@@ -11182,6 +11804,7 @@ def cmd_prepare_round(args: argparse.Namespace) -> int:
                 "task_path": str(task_path),
                 "report_path": str(report_path),
                 "profile": profile,
+                "profile_source": profile_source,
                 "inline_directive": directive,
             },
             ensure_ascii=False,
@@ -11734,11 +12357,12 @@ class DispatchPlan:
     rework_batch_key: Optional[str]
     run_token: str
     message: str
+    profile_source: str
 
 
 def _plan_dispatch(
     args: argparse.Namespace, pdir: Path, state: dict[str, Any], rdir: Optional[Path],
-    metadata: Optional[dict[str, Any]], profile: dict[str, str], directive: Optional[str],
+    metadata: Optional[dict[str, Any]], profile: dict[str, str], directive: Optional[str], *, profile_source: str = "pinned",
 ) -> DispatchPlan:
     """Validate and render one attempt without changing persistent state or starting live observers."""
     codex_home = _resolve_effective_codex_home(args.codex_home if args.codex_home is not None else state.get("codex_home"))
@@ -11868,7 +12492,7 @@ def _plan_dispatch(
                         rollout_path=rollout_path, require_rollout_header=str(rollout_path) != state.get("rollout_path"),
                         task_path=task_path, report_path=report_path, has_task=has_task,
                         profile=profile, inline_directive=directive, rework_batch_key=rework_batch_key,
-                        run_token=run_token, message=message)
+                        run_token=run_token, message=message, profile_source=profile_source)
 
 
 def _print_dispatch_preview(args: argparse.Namespace, plan: DispatchPlan) -> None:
@@ -11878,7 +12502,7 @@ def _print_dispatch_preview(args: argparse.Namespace, plan: DispatchPlan) -> Non
             "round_provisional": args.round_id is None, "run_token_provisional": True,
             "mode": plan.mode, "batch_id": plan.batch_id, "thread_id": plan.thread_id, "repo_path": plan.repo_path,
             "task_path": str(plan.task_path) if plan.has_task else None, "report_path": str(plan.report_path),
-            "profile": plan.profile, "inline_directive": plan.inline_directive,
+            "profile": plan.profile, "profile_source": plan.profile_source, "inline_directive": plan.inline_directive,
             "rework": args.rework, "message": plan.message,
         }, ensure_ascii=False, indent=2))
     else:
@@ -11941,12 +12565,12 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                     raise ValueError(f"Cannot verify ownership of the legacy dispatch receipt for round {selected.name!r}.")
                 # Earlier bridge versions dispatched some rounds without round metadata.
                 profile_metadata = {}
-        profile, directive = _round_profile(bridges_dir, state, args.profile, profile_metadata)
+        profile, directive, profile_source = _round_profile(bridges_dir, state, args.profile, profile_metadata)
         planned_state = deepcopy(state)
         needs_reconciliation = reconcile_project_state_unlocked(
             bridges_dir, args.project, planned_state, write=False, keep_preview=True,
         )
-        plan = _plan_dispatch(args, pdir, planned_state, selected, metadata, profile, directive)
+        plan = _plan_dispatch(args, pdir, planned_state, selected, metadata, profile, directive, profile_source=profile_source)
         if args.dry_run:
             boundary = _capture_rollout_boundary(
                 plan.rollout_path, inspect_open_turns=True, home=plan.codex_home, thread=plan.thread_id,
@@ -12003,7 +12627,8 @@ def _reserve_dispatch(
             "project": args.project, "round_id": round_id, "mode": effective_mode, "batch_id": effective_batch_id,
             "repo_path": plan.prepared_repo or repo_path, "thread_id": thread_id,
             "task_path": str(task_path) if plan.has_task else None, "report_path": str(report_path),
-            "dispatch_pinned": True, "profile": plan.profile, "inline_directive": plan.inline_directive,
+            "dispatch_pinned": True, "profile": plan.profile, "profile_source": plan.profile_source,
+            "inline_directive": plan.inline_directive,
         })
     if args.task_text is not None:
         _write_task_atomic(task_path, args.task_text)
@@ -12796,6 +13421,13 @@ def cmd_watch(args: argparse.Namespace, *, deadline: Optional[float] = None) -> 
         return code
 
 
+def _catalog_timeout(value: str) -> float:
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("timeout must be a finite positive duration")
+    return seconds
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="bridge.py",
@@ -12818,6 +13450,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_doctor = sub.add_parser("doctor", help="Probe bridge readiness without changing runtime or Codex state")
     p_doctor.add_argument("--json", action="store_true")
     p_doctor.set_defaults(func=cmd_doctor)
+
+    p_config = sub.add_parser("config", help="Inspect or update Bridge launch defaults")
+    config_commands = p_config.add_subparsers(dest="config_action", required=True)
+    for action, help_text in (("show", "Inspect the effective defaults"), ("set", "Store Bridge overrides"),
+                              ("unset", "Remove Bridge overrides")):
+        command = config_commands.add_parser(action, help=help_text)
+        command.add_argument("--json", action="store_true")
+        command.set_defaults(func=cmd_config)
+        if action == "set":
+            command.add_argument("--model", metavar="MODEL")
+            command.add_argument("--thinking", metavar="EFFORT")
+            command.add_argument("--default-profile", metavar="NAME")
+            command.add_argument("--sync-codex-config", action="store_true")
+        elif action == "unset":
+            for name in ("model", "thinking", "default-profile"):
+                command.add_argument("--" + name, action="store_true")
+
+    p_models = sub.add_parser("models", help="Read the Codex model catalog")
+    p_models.add_argument("--timeout", type=_catalog_timeout, default=5.0, metavar="SEC")
+    p_models.add_argument("--include-hidden", action="store_true")
+    p_models.add_argument("--json", action="store_true")
+    p_models.set_defaults(func=cmd_models)
 
     p_list = sub.add_parser("list", help="List recent Codex sessions (read-only)")
     p_list.add_argument("--cwd", help="Filter by workspace path")
@@ -12988,7 +13642,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        if args.command not in ("doctor", "projects", "new-task", "archive") and (args.command != "list" or args.bridges_dir is not None):
+        if args.command not in ("doctor", "projects", "new-task", "archive", "models") and (args.command != "list" or args.bridges_dir is not None):
             args.bridges_dir = _resolve_runtime_root(
                 args.bridges_dir, args.codex_home, migration=args.command in ("migrate", "list"),
             )

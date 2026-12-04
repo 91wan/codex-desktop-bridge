@@ -160,9 +160,20 @@ Antigravity 会检查就绪状态，创建并绑定 Desktop 聊天、派发 Mark
     bridge gc --project example-project --older-than-days 30
     ```
 
+### 启动默认值与模型列表
+
+```bash
+codex-desktop-bridge config show --json
+codex-desktop-bridge models --json
+codex-desktop-bridge config set --model MODEL --thinking EFFORT
+codex-desktop-bridge config unset --thinking
+```
+
+直接创建聊天时，模型和推理强度分别按命令行参数、Bridge 默认值、Codex 默认值的顺序确定。JSON 回执提供请求值、实测值和来源。需要写回所选 Codex 主目录的 TOML 顶层默认值时，给 `config set` 加 `--sync-codex-config`。模型目录在临时工作目录中执行只读查询。Codex 启动时可能在所选账户目录中初始化自己的文件。
+
 ### 工作流配置与派发预览
 
-用 `bind --default-profile NAME` 为桥接项目设置默认工作流。给 `prepare-round` 或未经准备的 `dispatch` 加 `--profile NAME`，可为单个轮次指定工作流。内置 `default` 沿用标准模式指令，`pr-review-loop` 提供隔离工作树、独立审查和测试证据的流程。自定义配置用 UTF-8 Markdown 编写，最大 64 KiB，保存在所选运行目录的 `$CODEX_DESKTOP_BRIDGE_HOME/profiles/NAME.md`。
+新轮次依次采用 `--profile NAME`、`bind --default-profile NAME` 设置的项目默认值、`config set --default-profile NAME` 设置的 Bridge 全局默认值及内置默认值。已准备的轮次继续使用已固定的配置。内置 `default` 沿用标准模式指令，`pr-review-loop` 提供隔离工作树、独立审查和测试证据的流程。自定义配置用 UTF-8 Markdown 编写，最大 64 KiB，保存在所选运行目录的 `$CODEX_DESKTOP_BRIDGE_HOME/profiles/NAME.md`。
 
 ```bash
 bridge prepare-round --project example-project --mode impl --profile pr-review-loop

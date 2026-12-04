@@ -2,6 +2,21 @@
 
 Use the CLI next to the loaded skill. The external runtime root defaults to `~/.local/share/codex-desktop-bridge`. After `prepare-round`, use the returned paths for the task and report. The target Git repository stays available for implementation and independent review.
 
+## Inspect models and manage defaults
+
+```text
+config show [--json]
+config set [--model MODEL] [--thinking EFFORT] [--default-profile NAME] [--sync-codex-config] [--json]
+config unset [--model] [--thinking] [--default-profile] [--json]
+models [--timeout SEC] [--include-hidden] [--json]
+```
+
+Bridge stores overrides in `config.json` under the selected external runtime root. A missing file means no overrides. Reads require a regular single-link file, mode `0600`, at most 16 KiB, and a strict UTF-8 JSON object with only `model`, `thinking`, and `default_profile`. Model IDs have up to 128 ASCII characters, and effort IDs have up to 64. Each starts with a letter or digit and can include dots, underscores, and hyphens. Profiles follow the rules below.
+
+`config show` reports the Bridge and Codex values, effective defaults, and per-field sources. An unavailable Codex probe leaves the Codex values null and preserves the successful Bridge receipt. `config set` and `config unset` use a runtime config lock and atomic replacement. Sync is opt-in through `config set --sync-codex-config`. It applies all stored launch overrides to the root `model` and `model_reasoning_effort` in the selected Codex home's `config.toml`. The Codex home must already be a directory. Sync refuses linked or special files, inputs over 1 MiB, invalid TOML, and existing target values that cannot be safely replaced. It preserves the existing mode, using `0600` for a new file.
+
+`models` starts a short-lived app-server in an empty temporary working directory with plugins disabled and project trust suppressed. It issues read-only RPCs with the selected Codex account home and sends no thread or turn requests. Codex startup can initialize or update its own files in that home, such as SQLite stores, an installation ID, and system skills. The catalog uses one five-second default budget, follows up to 20 pages, and filters hidden models unless requested. The configuration read gets up to three seconds within that budget. A successful catalog remains available with a warning if the defaults read fails. `models` exits 0 on success, 1 when unavailable, 2 for argument errors, and 130 on interruption. A configured model absent from the visible catalog leaves the rows without a default badge. A configured effort becomes the displayed default on the selected row only when that row advertises the effort.
+
 ## Find a Desktop Project and bind a new chat
 
 `projects --json` reads the Desktop Project catalog from a private, read-only Codex state snapshot. It retains Projects with duplicate names and lists missing roots. Active thread counts include top-level, unarchived sessions from recognized Desktop sources. A recorded Project ID determines membership. When the ID is null or the column is unavailable, the count uses the session's canonical working directory.
@@ -22,7 +37,9 @@ The short-lived direct server uses `-c features.plugins=false app-server --stdio
 
 Single-project `status --json` reports `direct_archive_eligible` and either `direct_archive_path` (`already_archived`, `app_server` or `self_archive`) or `direct_archive_block_reason`. These read-only checks describe the observed state. The archive command revalidates under its operation locks and checks native CLI capabilities as needed. With `status --all`, all three fields are `null`.
 
-Direct creation starts a native thread without starting a model turn. The app server uses the local Codex configuration and can record project trust when its effective permissions already allow writing in the workspace. The bridge verifies explicit model and reasoning settings through the start response. Use a single-line `--title` with no surrounding whitespace so Codex can store it exactly. If you omit the title, a new unnamed thread that has yet to be written to disk can receive the default title `New chat`. The bridge verifies any applied title along with the new UUID, workspace, and rollout through local readback, saves the binding, and opens the same thread URL in Desktop with `open -g`. Exit 0 and `activation: active` mean the Desktop writer was confirmed. Exit 3 with `bound_pending_activation` retains the binding to the same UUID. See [recovery](recovery.md) for pending activation and uncertain creation.
+Direct creation starts a native thread without starting a model turn. The app server uses the local Codex configuration and can record project trust when its effective permissions already allow writing in the workspace. The bridge resolves model and reasoning effort independently from CLI flags, Bridge overrides, then native Codex defaults. It sends the resolved overrides on `thread/start` and verifies the start response. With no override for a field, Codex selects it natively. Use a single-line `--title` with no surrounding whitespace so Codex can store it exactly. If you omit the title, a new unnamed thread that has yet to be written to disk can receive the default title `New chat`. The bridge verifies any applied title along with the new UUID, workspace, and rollout through local readback, saves the binding, and opens the same thread URL in Desktop with `open -g`. Exit 0 and `activation: active` mean the Desktop writer was confirmed. Exit 3 with `bound_pending_activation` retains the binding to the same UUID. See [recovery](recovery.md) for pending activation and uncertain creation.
+
+The direct receipt's `settings.requested` contains the overrides sent to Codex, with null for native selection. `settings.effective` reflects the observed settings. `settings.source` records `cli`, `bridge_config`, or `codex_config` for each field and retains that source if Desktop readback differs. The existing top-level model, effort, warning, and mismatch fields keep their previous semantics.
 
 After binding and the activation attempt, a bounded read-only scan can add `workspace_has_active_sibling_turn` to `warnings` and include `active_sibling_projects`. Each entry contains `project`, `thread_id`, `active_turn_count`, `active_turn_id`, `active_turn_started_at`, `active_turn_trigger`, and `attach_command`. The list is sorted by project and capped at 16. The advisory preserves the creation status and exit code, so parallel chats and worktrees on the same root remain supported. The field appears only when the scan verifies at least one active sibling in the same Codex home and workspace.
 
@@ -101,7 +118,7 @@ For significant changes, approve the plan and reference its report in a separate
 
 ### Pin a workflow profile
 
-For a new round, the CLI uses `--profile NAME`, then the binding’s `default_profile`, then `default`. Set the project default with `bind --default-profile NAME`. The reserved `default` uses the standard mode prompts, and `pr-review-loop` provides a generic review workflow. Save custom profiles as UTF-8 Markdown under `$CODEX_DESKTOP_BRIDGE_HOME/profiles/NAME.md` in the selected runtime root. Files must have visible content and fit within 64 KiB.
+For a new round, the CLI uses `--profile NAME`, then the project default from `bind --default-profile NAME`, the Bridge default from `config set --default-profile NAME`, and finally the built-in `default`. Prepare receipts and dispatch previews report the selection through `profile_source`. The reserved `default` uses the standard mode prompts, and `pr-review-loop` provides a generic review workflow. Save custom profiles as UTF-8 Markdown under `$CODEX_DESKTOP_BRIDGE_HOME/profiles/NAME.md` in the selected runtime root. Files must have visible content and fit within 64 KiB.
 
 `prepare-round` or the first live dispatch pins the profile name, digest, and text in `round_meta.json`. The bridge validates the digest on dispatch and retries using this snapshot. A conflicting `--profile` is rejected. Older metadata uses `default` when no profile was recorded. In a non-default round, the dispatch message directs Codex to `profile.text`. The selected mode and the task’s authorized scope still govern execution. Use `--raw-message` only with an effective `default` profile and a mode that permits it.
 

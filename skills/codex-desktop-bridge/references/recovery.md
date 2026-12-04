@@ -46,6 +46,12 @@ Run `bridge reconcile --project PROJECT --json` to audit the project's receipts 
 
 A receipt mismatch reports the original and observed statuses. Keep the original evidence and inspect the exact turn in Desktop. `watch --reverify-report` refuses to upgrade contradicted receipts. If a project is busy or a rollout is unverifiable, reconcile exits `1` and reports the affected item. A mismatch alone exits `0` and remains in the JSON audit output.
 
+## Recover defaults or catalog discovery
+
+`config show --json` returns Bridge defaults even when the Codex defaults probe is unavailable. With `models --json`, check `status` and `reason`. If the catalog succeeds but the config read fails, the receipt includes the model rows, null Codex defaults, and a warning. A rejected Bridge configuration requires correcting its permissions, contents, or referenced workflow profile.
+
+If `config set --sync-codex-config` returns `status: partial`, check the receipt's `bridge_defaults`, `codex_config_synced`, and `detail`. Bridge published the requested overrides. Resolve the reported file, directory, or durability problem and retry with `config set --sync-codex-config`. A sync-only retry uses the stored Bridge values. When the receipt includes `codex_config_published: true`, the replacement became visible before a directory durability error.
+
 ## Recover a direct Desktop operation
 
 Require archive exit `0` and verify the receipt reports `archived` for the intended chat before creating a replacement. Any shell sequence that joins archive and new-task must use fail-fast gating with `&&` or `set -e` and check the archive receipt before new-task.

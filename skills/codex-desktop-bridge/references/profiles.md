@@ -6,7 +6,7 @@ A workflow profile has two layers. An optional one-line directive appears direct
 
 Save the file at `$CODEX_DESKTOP_BRIDGE_HOME/profiles/<name>.md` in the selected Bridge runtime. Use a regular, non-symlink UTF-8 file with visible content and a maximum size of 64 KiB. Set its permissions to mode `0600` with `chmod 600 "$CODEX_DESKTOP_BRIDGE_HOME/profiles/team-review.md"`.
 
-For a new round, Bridge selects the explicit `--profile NAME` from `prepare-round` or `dispatch`, then the project default set with `bind --default-profile NAME`, then the built-in `default`. Preparing a round or dispatching an unprepared round pins the name, exact UTF-8 text, and SHA-256 in `round_meta.json`. Later dispatches use that snapshot and reject a conflicting `--profile`. Edits to the source file apply to future rounds.
+For a new round, Bridge selects the explicit `--profile NAME` from `prepare-round` or `dispatch`, then the project default set with `bind --default-profile NAME`, the Bridge-wide default set with `config set --default-profile NAME`, and finally the built-in `default`. Preparing a round or dispatching an unprepared round pins the name, exact UTF-8 text, and SHA-256 in `round_meta.json`. Later dispatches use that snapshot and reject a conflicting `--profile`. Edits to the source file apply to future rounds. Prepare receipts and JSON dispatch previews retain the `profile` snapshot and report `profile_source` separately. For prepared rounds, expect `pinned` or `legacy`.
 
 ## Write the directive
 

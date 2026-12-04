@@ -108,12 +108,21 @@ class TestCliJsonFlags(unittest.TestCase):
                         self.assertEqual(payloads[0], payloads[1])
 
     def test_every_subcommand_declares_json_flag(self) -> None:
-        parser = bridge.build_parser()
-        subparsers = next(action for action in parser._actions if isinstance(action, argparse._SubParsersAction))
-        for command, subparser in subparsers.choices.items():
-            with self.subTest(command=command):
-                options = {option for action in subparser._actions for option in action.option_strings}
+        def assert_json_flag(parser: argparse.ArgumentParser, path: tuple[str, ...]) -> None:
+            subparsers = next(
+                (action for action in parser._actions if isinstance(action, argparse._SubParsersAction)),
+                None,
+            )
+            if subparsers is not None:
+                for command, subparser in subparsers.choices.items():
+                    assert_json_flag(subparser, (*path, command))
+                return
+
+            with self.subTest(command=" ".join(path)):
+                options = {option for action in parser._actions for option in action.option_strings}
                 self.assertIn("--json", options)
+
+        assert_json_flag(bridge.build_parser(), ())
 
 
 class TestRound2P1EventAndFingerprintFixes(unittest.TestCase):
