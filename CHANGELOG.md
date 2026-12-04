@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.3.1
+
+- Report verified active-turn details and an attach command when direct archive rejects an open turn. Live status and dispatch rejections now include `active_turn_trigger` when available.
+- Add a warn-only advisory for active chats bound to the same workspace during direct creation. Parallel chats and worktrees remain supported.
+- Require a fresh status check after turn-level errors or aborts and a verified archive receipt before creating a replacement chat.
+- After `turn_aborted` (exit `4`) with `active_turn_count == 0`, pause retries and chat replacement until the user confirms.
+
 ## v2.3.0
 
 - Diagnose compressed and paginated rollout storage. `paginated_with_plaintext` remains observable when the bound plaintext and `UserMessage` correlation are verified. Refuse dispatch, standalone watch, and archive when the required history cannot be proved, including conflicting catalog and bound paths for paginated threads.

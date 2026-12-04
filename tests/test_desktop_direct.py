@@ -533,6 +533,19 @@ class DesktopDirectTests(unittest.TestCase):
             self.assertEqual(result.rc, 0, (result.json, result.error))
         return child
 
+    def add_workspace_sibling(self, project, *events, **overrides):
+        thread = overrides.get("thread_id", str(uuid.uuid4()))
+        rollout = self.codex / "sessions" / f"rollout-sibling-{project}.jsonl"
+        rollout.parent.mkdir(parents=True, exist_ok=True)
+        rollout.write_text(json.dumps({"type": "session_meta", "payload": {"id": thread}}) + "\n")
+        self.append_archive_events(rollout, *events)
+        slot = self.runtime / "projects" / project / "state.json"
+        slot.parent.mkdir(parents=True, exist_ok=True)
+        state = {"project": project, "bound": True, "thread_id": thread, "codex_home": str(self.codex),
+                 "repo_path": str(self.workspace), "rollout_path": str(rollout)}
+        slot.write_text(json.dumps({**state, **overrides}))
+        return slot, rollout, thread
+
     def test_create_exact_jsonl_readback_then_open(self):
         self.options.update(stderr_flood=True)
 
@@ -1119,6 +1132,206 @@ class DesktopDirectTests(unittest.TestCase):
         result = self.receipt(self.new(), 3, "bound_pending_activation", "launch_failed")
         self.assertEqual(result["state_file"], str(self.slot))
         self.assertTrue(self.state()["bound"])
+
+    def test_direct_warns_for_active_workspace_siblings_after_releasing_locks(self):
+        start = self.archive_event
+        timestamp = "2026-01-01T02:03:04Z"
+        resume = {**start("turn_started", "open", turn_attribution={"turn_trigger": "remote_ios"}),
+                  "timestamp": timestamp}
+        zslot, _, zthread = self.add_workspace_sibling(
+            "z-sibling", start("task_started", "one"), start("task_started", "two"), start("turn_aborted"),
+        )
+        project = "a team's task"
+        aslot, arollout, athread = self.add_workspace_sibling(project, resume)
+        self.change("ALTER TABLE threads ADD COLUMN history_mode TEXT")
+        self.change("INSERT INTO threads (id, rollout_path, archived, history_mode) VALUES (?, ?, 0, 'paginated')",
+                    (athread, str(arollout)))
+        before = {slot: slot.read_bytes() for slot in (aslot, zslot)}
+
+        def corrupt_state_after_binding():
+            slot, _, _ = self.add_workspace_sibling("00-corrupt", resume)
+            slot.write_text("not JSON")
+
+        self.open_hook = corrupt_state_after_binding
+        scan = bridge._active_workspace_siblings
+        snapshot = bridge.open_ro_sqlite_snapshot
+        opens = []
+
+        def advisory(root, name, home, *args):
+            self.assertIsNone(bridge._RELAY_LOCK_DEADLINE.get())
+            with bridge._namespace_lock(root, nonblocking=True), bridge.state_lock(root, name, nonblocking=True):
+                pass
+            with mock.patch.object(bridge, "open_ro_sqlite_snapshot", wraps=snapshot) as opened:
+                siblings = scan(root, name, home, *args)
+            opens.extend(call.args[0] for call in opened.call_args_list)
+            return siblings
+
+        with mock.patch.object(bridge, "_active_workspace_siblings", side_effect=advisory):
+            result = self.receipt(self.new(), 0, "bound")
+        self.assertEqual(result["warnings"], ["workspace_has_active_sibling_turn"])
+        self.assertEqual(opens, [self.db])
+        self.assertEqual(result["active_sibling_projects"], [
+            {"project": project, "thread_id": athread, "active_turn_count": 1, "active_turn_id": "open",
+             "active_turn_started_at": timestamp, "active_turn_trigger": "remote_ios",
+             "attach_command": f"bridge.py watch --project {shlex.quote(project)} --attach-active --json"},
+            {"project": "z-sibling", "thread_id": zthread, "active_turn_count": 2, "active_turn_id": None,
+             "active_turn_started_at": None, "active_turn_trigger": None,
+             "attach_command": "bridge.py watch --project z-sibling --attach-active --json"},
+        ])
+        self.assertEqual(self.state()["thread_id"], result["thread_id"])
+        self.assertEqual({slot: slot.read_bytes() for slot in before}, before)
+
+    def test_pending_activation_also_warns_and_keeps_its_exit_status(self):
+        for json_output in (True, False):
+            with self.subTest(json_output=json_output):
+                self.make_fixture()
+                self.open_rc = 1
+                self.add_workspace_sibling(
+                    "other", self.archive_event("task_started", turn_attribution={"turn_trigger": "queue"}),
+                )
+                if json_output:
+                    result = self.receipt(self.new(), 3, "bound_pending_activation", "launch_failed")
+                    self.assertEqual(result["warnings"], ["workspace_has_active_sibling_turn"])
+                    sibling, = result["active_sibling_projects"]
+                    self.assertEqual(sibling["active_turn_count"], 1)
+                    self.assertIsNone(sibling["active_turn_id"])
+                    self.assertEqual(sibling["active_turn_trigger"], "queue")
+                    self.assertIn("open_chat", result["recovery"])
+                else:
+                    command = self.invoke("new-task", "--project", "target", "--cwd", str(self.workspace), "--direct")
+                    self.assertEqual(command.rc, 3)
+                    self.assertIn("Warning: workspace_has_active_sibling_turn", command.output)
+                self.assertTrue(self.state()["bound"])
+
+    def test_direct_workspace_advisory_is_sorted_and_capped(self):
+        for index in reversed(range(20)):
+            self.add_workspace_sibling(f"sibling-{index:02}", self.archive_event("task_started", "open"))
+        result = self.receipt(self.new(), 0, "bound")
+        self.assertEqual(result["warnings"], ["workspace_has_active_sibling_turn"])
+        self.assertEqual([sibling["project"] for sibling in result["active_sibling_projects"]],
+                         [f"sibling-{index:02}" for index in range(16)])
+
+    def test_direct_workspace_advisory_skips_unrelated_or_unverifiable_siblings(self):
+        start = self.archive_event("task_started", "open")
+        self.add_workspace_sibling("idle", start, self.archive_event("turn_complete", "open"))
+        _, original, archived = self.add_workspace_sibling("archived", start)
+        self.change("INSERT INTO threads (id, rollout_path, archived) VALUES (?, ?, 1)", (archived, str(original)))
+        self.add_workspace_sibling("other-root", start, repo_path=str(self.base / "different"))
+        self.add_workspace_sibling("other-home", start, codex_home=str(self.base / "other-home"))
+        self.add_workspace_sibling("invalid-id", start, thread_id="not-a-uuid")
+        _, compressed, _ = self.add_workspace_sibling("compressed", start)
+        compressed.rename(compressed.with_suffix(".jsonl.zst"))
+        _, missing, _ = self.add_workspace_sibling("missing-rollout", start)
+        missing.unlink()
+        _, symlink, _ = self.add_workspace_sibling("linked-rollout", start)
+        actual = symlink.rename(symlink.with_suffix(".fixture"))
+        symlink.symlink_to(actual)
+        _, truncated, _ = self.add_workspace_sibling("corrupt-rollout", start)
+        with truncated.open("a") as stream:
+            stream.write("{truncated}")
+        _, wrong_owner, _ = self.add_workspace_sibling("wrong-owner", start)
+        wrong_owner.write_text(original.read_text())
+        _, oversized, _ = self.add_workspace_sibling("oversized", start)
+        with oversized.open("ab") as stream:
+            stream.truncate(bridge._WORKSPACE_SIBLING_ROLLOUT_LIMIT + 1)
+        self.change("ALTER TABLE threads ADD COLUMN history_mode TEXT")
+        _, paginated, paginated_thread = self.add_workspace_sibling("paginated-only", start)
+        # An old plaintext descriptor is available, but the catalog points at a newer paginated store.
+        self.change("INSERT INTO threads (id, rollout_path, archived, history_mode) VALUES (?, ?, 0, 'paginated')",
+                    (paginated_thread, str(paginated.with_name("rollout-paginated-current.jsonl"))))
+        with self.connection() as db:
+            # Older or imported catalogs can lack a point index on the UUID.
+            db.executescript("""
+                CREATE TABLE unindexed_threads AS SELECT * FROM threads;
+                DROP TABLE threads;
+                ALTER TABLE unindexed_threads RENAME TO threads;
+            """)
+
+        def malformed_after_bind():
+            # Introduce bad state after the independent binding-uniqueness check.
+            corrupt, _, _ = self.add_workspace_sibling("corrupt-state", start)
+            corrupt.write_text('{"bound":true,')
+            linked, _, _ = self.add_workspace_sibling("linked-state", start)
+            actual = linked.rename(linked.with_suffix(".fixture"))
+            linked.symlink_to(actual)
+            missing_state, _, _ = self.add_workspace_sibling("missing-state", start)
+            missing_state.unlink()
+            self.add_workspace_sibling("same-thread", start, thread_id=self.options["id"].upper())
+
+        self.open_hook = malformed_after_bind
+        result = self.receipt(self.new(), 0, "bound")
+        self.assertEqual(result["warnings"], [])
+        self.assertNotIn("active_sibling_projects", result)
+
+    def test_direct_workspace_advisory_skips_incomplete_archive_lookup(self):
+        _, rollout, thread = self.add_workspace_sibling("archived", self.archive_event("task_started", "open"))
+        with self.connection() as db:
+            db.executescript("""
+                CREATE TABLE unindexed_threads AS SELECT * FROM threads;
+                DROP TABLE threads;
+                ALTER TABLE unindexed_threads RENAME TO threads;
+            """)
+            db.executemany("INSERT INTO threads (id, archived) VALUES (?, 0)", ((f"fixture-{i}",) for i in range(3000)))
+            db.execute("INSERT INTO threads (id, rollout_path, archived) VALUES (?, ?, 1)", (thread, str(rollout)))
+        result = self.receipt(self.new(), 0, "bound")
+        self.assertEqual(result["warnings"], [])
+        self.assertNotIn("active_sibling_projects", result)
+
+    def test_direct_workspace_advisory_skips_case_folded_archives_and_ambiguous_uuids(self):
+        for duplicate in (False, True):
+            with self.subTest(duplicate=duplicate):
+                self.make_fixture()
+                thread = "a" + str(uuid.uuid4())[1:]
+                _, rollout, _ = self.add_workspace_sibling(
+                    "sibling", self.archive_event("task_started", "open"), thread_id=thread,
+                )
+                self.change("INSERT INTO threads (id, rollout_path, archived) VALUES (?, ?, 1)",
+                            (thread.upper(), str(rollout)))
+                if duplicate:
+                    self.change("INSERT INTO threads (id, rollout_path, archived) VALUES (?, ?, 0)",
+                                (thread, str(rollout)))
+                result = self.receipt(self.new(), 0, "bound")
+                self.assertEqual(result["warnings"], [])
+                self.assertNotIn("active_sibling_projects", result)
+
+    def test_direct_workspace_advisory_skips_conflicting_and_rewritten_rollout_owners(self):
+        start = self.archive_event("task_started", "open")
+        _, mixed, _ = self.add_workspace_sibling("mixed", start)
+        self.append_archive_events(mixed, {"type": "session_meta", "payload": {"id": str(uuid.uuid4())}},
+                                   self.archive_event("task_started", "different-chat"))
+        _, rewritten, thread = self.add_workspace_sibling("rewritten", start)
+        actual_open = bridge._open_plaintext_rollout
+
+        @contextlib.contextmanager
+        def change_after_header_check(path, *args, **kwargs):
+            with actual_open(path, *args, **kwargs) as opened:
+                if path == rewritten:
+                    rewritten.write_bytes(rewritten.read_bytes().replace(thread.encode(), str(uuid.uuid4()).encode()))
+                yield opened
+
+        with mock.patch.object(bridge, "_open_plaintext_rollout", change_after_header_check):
+            result = self.receipt(self.new(), 0, "bound")
+        self.assertEqual(result["warnings"], [], result.get("active_sibling_projects"))
+        self.assertNotIn("active_sibling_projects", result)
+
+    def test_direct_workspace_advisory_rechecks_binding_after_rollout_scan(self):
+        slot, _, _ = self.add_workspace_sibling("sibling", self.archive_event("task_started", "open"))
+        scan = bridge._check_rollout_turns
+
+        def unbind_during_scan(*args, **kwargs):
+            history = scan(*args, **kwargs)
+            if kwargs.get("deadline") is not None:
+                state = json.loads(slot.read_text())
+                replacement = slot.with_suffix(".fixture")
+                replacement.write_text(json.dumps({**state, "bound": False, "thread_id": None, "rollout_path": None}))
+                os.replace(replacement, slot)
+            return history
+
+        with mock.patch.object(bridge, "_check_rollout_turns", side_effect=unbind_during_scan):
+            result = self.receipt(self.new(), 0, "bound")
+        self.assertIs(json.loads(slot.read_text())["bound"], False)
+        self.assertEqual(result["warnings"], [])
+        self.assertNotIn("active_sibling_projects", result)
 
     def test_activation_allows_unrelated_create_while_protecting_its_own_binding(self):
         first = self.options["id"]
@@ -1954,6 +2167,7 @@ class DesktopDirectTests(unittest.TestCase):
             ("aliased-start", [event("turn_started", "one"), event("task_complete", "one")], b"", None),
             ("aliased-completion", [event("task_started", "one"), event("turn_complete", "one")], b"", None),
             ("malformed-alias", [event("turn_started", [])], b"", "rollout_unverified"),
+            ("duplicate-open", [event("turn_started", "one"), event("task_started", "one")], b"", "rollout_unverified"),
             ("interleaved", [event("task_started", "one"), event("task_started", "two"),
                              event("task_complete", "one"), event("turn_aborted", "two")], b"", None),
             ("legacy", [event("task_started"), event("turn_aborted")], b"", None),
@@ -1970,6 +2184,9 @@ class DesktopDirectTests(unittest.TestCase):
             ("ambiguous", [event("task_started"), event("task_started", "one"),
                            event("turn_aborted"), event("task_complete", "one")], b"", "rollout_unverified"),
             ("malformed", [], b"{broken}\n", "rollout_unverified"),
+            ("duplicate-json", [], b'{"type":"event_msg","type":"event_msg","payload":{}}\n', "rollout_unverified"),
+            ("conflicting-owner", [{"type": "session_meta", "payload": {"id": "different-session"}},
+                                   event("task_started", "one")], b"", "rollout_unverified"),
             ("untyped-event", [], b'{"type":"event_msg","payload":{}}\n', "rollout_unverified"),
             ("truncated", [], b'{"type":"event_msg","payload":{}}', "rollout_unverified"),
             ("utf8", [], b"\xff\n", "rollout_unverified"),
@@ -1992,6 +2209,83 @@ class DesktopDirectTests(unittest.TestCase):
                         self.assertNotIn("request_id", result)
                         self.assertEqual(len(calls), previous)
                     self.assertEqual(self.slot.read_bytes(), initial)
+
+    def test_direct_archive_reports_latest_open_turn_and_attach_command(self):
+        self.create_for_archive()
+        self.writer = "active"
+        original = Path(self.get_field("rollout_path"))
+        prefix = original.read_bytes()
+        state = self.slot.read_bytes()
+        start = self.archive_event
+        timestamp = "2026-01-01T00:00:00.123Z"
+        attach = "bridge.py watch --project target --attach-active --json"
+        cases = (
+            ("remote_ios", {"turn_attribution": {"turn_trigger": "remote_ios"}}, "remote_ios"),
+            ("desktop", {"turn_attribution": {"turn_trigger": "desktop"}}, "desktop"),
+            ("queue", {"turn_attribution": {"turn_trigger": "queue"}}, "queue"),
+            ("absent", {}, None),
+            ("malformed-attribution", {"turn_attribution": ["remote_ios"]}, None),
+            ("lone-surrogate", {"turn_attribution": {"turn_trigger": "\ud800"}}, None),
+        )
+        before = len(self.events())
+        for name, attribution, trigger in cases:
+            with self.subTest(name=name):
+                original.write_bytes(prefix)
+                opening = {**start("turn_started", "resumed", **attribution), "timestamp": timestamp}
+                self.append_archive_events(
+                    original, start("task_started", "settled"), start("task_complete", "settled", error={"message": "Fixture"}),
+                    start("task_started", "older", started_at=1800000000), opening,
+                    start("task_started", "closed"), start("turn_complete", "closed"),
+                )
+                result = self.receipt(self.archive(), 1, "rejected", "turn_in_progress")
+                self.assertEqual(result["active_turn_id"], "resumed")
+                self.assertEqual(result["active_turn_count"], 2)
+                self.assertEqual(result["active_turn_started_at"], timestamp)
+                self.assertEqual(result["active_turn_trigger"], trigger)
+                self.assertEqual(result["attach_command"], attach)
+                self.assertIn(attach, result["detail"])
+                self.assertNotIn("request_id", result)
+                if trigger is not None:
+                    self.assertIn(f"trigger={trigger!r}", result["detail"])
+                if name == "remote_ios":
+                    plain = self.invoke("archive", "--project", "target", "--direct")
+                    self.assertEqual(plain.rc, 1)
+                    for fact in ("count=2", "resumed", timestamp, "remote_ios", attach):
+                        self.assertIn(fact, plain.output)
+
+        original.write_bytes(prefix)
+        self.append_archive_events(original, start("task_started", turn_attribution={"turn_trigger": "desktop"}))
+        result = self.receipt(self.archive(), 1, "rejected", "turn_in_progress")
+        self.assertEqual(result["active_turn_count"], 1)
+        self.assertIsNone(result["active_turn_id"])
+        self.assertIsNone(result["active_turn_started_at"])
+        self.assertEqual(result["active_turn_trigger"], "desktop")
+        self.assertEqual(result["attach_command"], attach)
+        live = self.invoke("status", "--project", "target", "--json")
+        self.assertEqual(live.rc, 0)
+        self.assertIs(live.json["direct_archive_eligible"], False)
+        self.assertEqual(live.json["direct_archive_block_reason"], "turn_in_progress")
+        self.assertEqual(live.json["active_turn_trigger"], "desktop")
+        self.assertEqual(self.slot.read_bytes(), state)
+        self.assertEqual(len(self.events()), before)
+
+    def test_direct_archive_attach_command_accepts_option_like_project_names(self):
+        self.create_for_archive()
+        self.writer = "active"
+        project = "-option"
+        state = {**self.state(), "project": project}
+        directory = self.slot.parent.rename(self.slot.parent.with_name(project))
+        self.slot = directory / self.slot.name
+        self.slot.write_text(json.dumps(state))
+        self.append_archive_events(Path(state["rollout_path"]), self.archive_event("task_started", "open"))
+        result = self.receipt(self.invoke("archive", f"--project={project}", "--direct", "--json"),
+                              1, "rejected", "turn_in_progress")
+        with mock.patch.object(bridge, "cmd_watch", return_value=0) as watch:
+            command = self.invoke(*shlex.split(result["attach_command"])[1:])
+        self.assertEqual(command.rc, 0, command.error)
+        args, = watch.call_args.args
+        self.assertEqual(args.project, project)
+        self.assertTrue(args.attach_active)
 
     def test_self_archive_rejects_symlink_and_missing_preflight_schema(self):
         self.create_for_archive()

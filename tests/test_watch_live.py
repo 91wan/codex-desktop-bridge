@@ -601,7 +601,7 @@ class SidebarBadgeTests(LiveWatchFixture):
             event("task_started", "interrupted", START),
             event("turn_aborted", "interrupted", END, reason="interrupted"),
             event("thread_settings_applied", None),
-            event("task_started", "resumed", END),
+            event("task_started", "resumed", END, turn_attribution={"turn_trigger": "desktop"}),
         )
         before = tree_image(self.base)
         for json_output in (False, True):
@@ -618,6 +618,7 @@ class SidebarBadgeTests(LiveWatchFixture):
                         "active_turn_count": 1,
                         "active_turn_id": "resumed",
                         "active_turn_started_at": END,
+                        "active_turn_trigger": "desktop",
                         "active_turns": ["resumed"],
                         "pending_null_abort_count": 0,
                         "attach_command": "bridge.py watch --project fixture --attach-active --json",

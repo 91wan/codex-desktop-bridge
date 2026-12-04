@@ -1534,6 +1534,46 @@ class TestResultTiming(unittest.TestCase):
         self.assertNotIn("\n", result["note"])
         self.assertLess(len(result["note"]), 320)
 
+    def test_manual_abort_note_requires_live_status_and_user_confirmation(self) -> None:
+        state = bridge.TurnWatchState(target_turn_id="ours")
+        bridge.process_rollout_object({
+            "type": "event_msg",
+            "payload": {"type": "turn_aborted", "turn_id": "ours", "reason": "interrupted"},
+        }, state)
+        result = self.summary(state)
+        self.assertEqual((result["status"], bridge._exit_code_for_result(result)), ("turn_aborted", 4))
+        self.assertEqual(result["abort_reason"], "interrupted")
+        for key in ("error_limit_kind", "error_code", "error_http_status", "error_message"):
+            self.assertIsNone(result[key])
+        for guidance in ("status --project PROJECT --json", "--attach-active", "active_turn_count is 0",
+                         "Pause automatic retries", "Report abort_reason", "workspace Git state",
+                         "wait for user confirmation"):
+            self.assertIn(guidance, result["note"])
+
+    def test_attributed_abort_note_preserves_error_guidance(self) -> None:
+        cases = (
+            ({"codexErrorInfo": "sessionBudgetExceeded"}, ("sessionBudgetExceeded", None, "session_budget"),
+             "Pause the automatic loop and check the session budget and usage."),
+            ({"code": "fixtureProviderError"}, ("fixtureProviderError", None, None),
+             "Confirm the cause and the original turn state in Desktop."),
+            ({"httpStatusCode": 429}, (None, 429, None),
+             "Check the service's limit and the original turn state before considering another dispatch."),
+            ({"httpStatusCode": 418}, (None, 418, None), "[HTTP 418]."),
+        )
+        for error, attribution, guidance in cases:
+            with self.subTest(error=error):
+                state = bridge.TurnWatchState(target_turn_id="ours")
+                bridge.process_rollout_object({"type": "event_msg", "payload": {
+                    "type": "turn_aborted", "turn_id": "ours", "reason": "interrupted",
+                    "error": {**error, "message": "Fixture provider response."},
+                }}, state)
+                result = self.summary(state)
+                self.assertEqual((result["status"], bridge._exit_code_for_result(result)), ("turn_aborted", 4))
+                self.assertEqual((result["error_code"], result["error_http_status"], result["error_limit_kind"]),
+                                 attribution)
+                self.assertIn(guidance, result["note"])
+                self.assertNotIn("possible manual stop", result["note"])
+
     def test_granular_error_variants_strict_http_and_redaction(self) -> None:
         cases = {
             "spend_limit": ("apiKeySpendLimitExceeded", "projectSpendLimitExceeded", "organizationSpendLimitExceeded", "spend_limit"),
@@ -1712,6 +1752,44 @@ class TestConcurrentRoundRecovery(unittest.TestCase):
         self.assertIn(result["error_message"], result["note"])
         self.assertIn("provider policy block", result["note"])
         self.assertIn("Verify the workspace state", result["note"])
+
+    def test_active_turn_trigger_in_status_live_dispatch_and_preview(self) -> None:
+        self.assertEqual(self.cli("prepare-round", "--round-id", "round-001", "--mode", "custom"), 0)
+        timestamp = "2026-01-01T00:01:00Z"
+        prefix = self.log.read_bytes()
+        for trigger, expected in (("remote_ios", "remote_ios"), ("\ud800", None)):
+            with self.subTest(trigger=trigger):
+                self.log.write_bytes(prefix)
+                self.append_events(
+                    self.event("task_started", "interrupted", turn_attribution={"turn_trigger": "queue"}),
+                    self.event("task_complete", "interrupted", error=self.POLICY_ERROR),
+                    {**self.event("turn_started", "resumed", turn_attribution={"turn_trigger": trigger}),
+                     "timestamp": timestamp},
+                )
+                for argv, code in ((("status", "--json"), 0),
+                                   (("dispatch", "--round-id", "round-001", "--json"), 1),
+                                   (("dispatch", "--round-id", "round-001", "--dry-run", "--json"), 1)):
+                    with self.subTest(command=argv), contextlib.redirect_stdout(io.StringIO()) as captured:
+                        self.assertEqual(self.cli(*argv), code)
+                        result = json.loads(captured.getvalue())
+                        self.assertEqual(result["active_turn_id"], "resumed")
+                        self.assertEqual(result["active_turn_count"], 1)
+                        self.assertEqual(result["active_turn_started_at"], timestamp)
+                        self.assertEqual(result["active_turn_trigger"], expected)
+                        if code:
+                            self.assertEqual(result["reason"], "active_turn_in_progress")
+                self.assertFalse((self.rdir / "dispatch.json").exists())
+
+    def test_rollout_turn_trigger_accepts_only_bounded_printable_strings(self) -> None:
+        for value in ("desktop", "queue", "remote_ios", "a" * 64, "手动"):
+            with self.subTest(value=value):
+                self.assertEqual(bridge._rollout_turn_trigger({"turn_attribution": {"turn_trigger": value}}), value)
+        for value in (None, 1, {}, [], "", " ", "a" * 65, "line\nfeed", "\x7f", "\ud800", "\u2028"):
+            with self.subTest(value=value):
+                self.assertIsNone(bridge._rollout_turn_trigger({"turn_attribution": {"turn_trigger": value}}))
+        for payload in ({}, {"turn_attribution": None}, {"turn_attribution": "desktop"}, {"turn_attribution": {}}):
+            with self.subTest(payload=payload):
+                self.assertIsNone(bridge._rollout_turn_trigger(payload))
 
     def test_blocking_dispatch_persists_task_error_with_report_and_timing(self) -> None:
         self.assertEqual(self.cli("prepare-round", "--round-id", "round-001", "--mode", "impl"), 0)

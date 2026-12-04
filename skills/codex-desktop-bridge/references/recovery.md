@@ -1,10 +1,8 @@
 # Recovery
 
-For future work sent manually from Codex Desktop, use `watch --project PROJECT`. If the turn already started, `status --project PROJECT --json` shows `active_turn_id`, `active_turn_started_at`, and `active_turn_count`. Run `watch --project PROJECT --attach-active --json` to follow the latest open turn from its start.
+For future work sent manually from Codex Desktop, use `watch --project PROJECT`. If the turn already started, `status --project PROJECT --json` shows `active_turn_id`, `active_turn_started_at`, `active_turn_count`, and `active_turn_trigger`. Run `watch --project PROJECT --attach-active --json` to follow the latest open turn from its start.
 
 After an interruption to a bridge dispatch, inspect `status --all`, then select the recorded round with `watch --project PROJECT --resume-inflight --round-id ROUND_ID`. This checks the original dispatch and preserves its correlation.
-
-After `turn_aborted` (exit `4`), run `status --project PROJECT --json` before retrying, especially after a Desktop restart or upgrade. If Desktop already resumed the turn or the user selected *Keep going*, use `watch --project PROJECT --attach-active --json` to follow it.
 
 Live `dispatch` and `dispatch --dry-run` refuse by default with exit `1` when the bound rollout has an active or unresolved open turn. With `--json`, the response includes reason `active_turn_in_progress`, `active_turn_*` fields, and the attach command. Use `--allow-queue-while-active` only to intentionally queue behind the existing turn.
 
@@ -15,7 +13,7 @@ From Antigravity, live waits show 🟢 in the sidebar. Success or explicit cance
 | `0` | Turn completed | Inspect delivery status, report, and evidence |
 | `2` | Queue item still present | Check the live Desktop chat and binding before acting on the queue |
 | `3` | Timeout | Inspect live progress and resume watching the existing round |
-| `4` | Turn interrupted | Check live project status and verify the current worktree before deciding whether to retry |
+| `4` | Turn interrupted | Check live status and follow a live turn. If `active_turn_count == 0`, pause retries and replacement, report `abort_reason` and the workspace Git state, and wait for user confirmation |
 | `5` | Queue consumed with no correlated turn | Inspect the Desktop chat and bridge status before deciding whether to retry |
 | `6` | Dispatch acceptance uncertain | Resume the existing round by ID and check for acknowledgement |
 | `7` | Design or review report missing or stale | Ask for the expected report and recheck that round with `--reverify-report` |
@@ -23,7 +21,11 @@ From Antigravity, live waits show 🟢 in the sidebar. Success or explicit cance
 
 ## Recover a turn-level error
 
-Use `status --project PROJECT --json` for the settled round's code, classification, and HTTP status. The local result receipt includes the native message and any redacted details. For an interrupted round, confirm the live turn and workspace state before taking another action. A retry is a separate decision.
+After `task_error` (exit `8`, including `cyber_policy`) or `turn_aborted` (exit `4`), always run `status --project PROJECT --json` before taking recovery action. If `active_turn_count > 0`, inspect `active_turn_trigger` and follow the live turn with `watch --project PROJECT --attach-active --json`.
+
+After `turn_aborted`, if live status shows `active_turn_count == 0`, treat it as a possible manual stop. Pause automatic retries, re-dispatch, archiving, and chat replacement. Report `abort_reason` and the current workspace Git state, then wait for user confirmation before proceeding.
+
+Use status for the settled round's code, classification, and HTTP status. The local result receipt includes the native message and any redacted details. Confirm the workspace state before deciding whether to retry.
 
 | Classification | What to verify |
 | --- | --- |
@@ -40,7 +42,13 @@ Resuming by round ID returns the first settled observation. If the user starts a
 
 ## Recover a direct Desktop operation
 
+Require archive exit `0` and verify the receipt reports `archived` for the intended chat before creating a replacement. Any shell sequence that joins archive and new-task must use fail-fast gating with `&&` or `set -e` and check the archive receipt before new-task.
+
+If direct archive returns `rejected` with `reason: turn_in_progress` (exit `1`), treat it as a live turn. The receipt supplies `active_turn_count`, `active_turn_id`, `active_turn_started_at`, `active_turn_trigger`, and `attach_command`. Use that command to follow the existing chat. A missing trigger is shown as `null`.
+
 If direct creation returns `bound_pending_activation` with exit 3, open the returned `codex://threads/…` URL in Desktop and use `status --project PROJECT --json` to confirm the writer is active. The binding already points to that chat. Do not rerun `new-task --direct`.
+
+With `workspace_has_active_sibling_turn`, consult `active_sibling_projects` for related bindings and their attach commands. The warning is advisory and preserves the creation status and exit code. Parallel chats and worktrees under the same workspace root remain supported.
 
 If direct startup returns `app_server_startup_failed`, check `doctor --json` for the selected CLI source, version, app-server capability and process cleanup. The short-lived server starts with the plugin feature disabled. Review configuration compatibility and confirm process cleanup before retrying. Use the receipt's native recovery path after an uncertain business request.
 

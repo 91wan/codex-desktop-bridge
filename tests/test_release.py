@@ -148,7 +148,7 @@ class ReleaseLayoutTests(unittest.TestCase):
             manifest["description"],
             "Orchestrate and review tasks in live Codex Desktop chats from Antigravity via codex queue and macOS kqueue.",
         )
-        self.assertEqual(manifest["version"], "2.3.0")
+        self.assertEqual(manifest["version"], "2.3.1")
         self.assertEqual(manifest["author"], {"name": "91wan", "url": "https://github.com/91wan"})
         self.assertEqual(manifest["homepage"], PROJECT_URL)
         self.assertEqual(manifest["repository"], PROJECT_URL)
@@ -328,8 +328,10 @@ class ReleaseLayoutTests(unittest.TestCase):
                     )
                     self.assertEqual(run.returncode, 0, run.stderr)
                 wheel, = wheels.glob("*.whl")
-                self.assertTrue(wheel.name.startswith("codex_desktop_bridge-2.3.0-"))
+                self.assertTrue(wheel.name.startswith("codex_desktop_bridge-2.3.1-"))
                 with zipfile.ZipFile(wheel) as archive:
+                    metadata, = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
+                    self.assertIn(f"Version: {manifest['version']}", archive.read(metadata).decode("utf-8").splitlines())
                     prefix = PACKAGE + "/templates/hooks/"
                     self.assertEqual({name for name in archive.namelist() if name.startswith(prefix)},
                                      {prefix + path.name for path in HOOK_FILES})
@@ -463,7 +465,7 @@ class InstallerTests(unittest.TestCase):
                         result = self.install()
                         self.assertEqual(result.returncode, 0, result.stderr)
                         data = json.loads((self.target / "plugin.json").read_bytes())
-                        self.assertEqual(data["version"], "2.3.0")
+                        self.assertEqual(data["version"], "2.3.1")
                         self.assertIs(data["disabled"], True)
                         self.assertEqual({p.relative_to(self.target) for p in self.target.rglob("*") if p.is_file()},
                                          PLUGIN_FILES)
@@ -473,10 +475,24 @@ class InstallerTests(unittest.TestCase):
                     self.assertEqual(removed.returncode, 0, removed.stderr)
                     self.assertFalse(self.target.exists())
 
+    def test_copy_upgrade_from_v230_with_full_hooks(self):
+        self.fixture_layout(self.target, "2.3.0", PLUGIN_FILES)
+        for path in (SKILL_PATH / "bridge.py", HOOK_DIR / "README.md"):
+            with (self.target / path).open("ab") as stream:
+                stream.write(b"\n# Prior fixture\n")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = json.loads((self.target / "plugin.json").read_bytes())
+        self.assertEqual(manifest["version"], "2.3.1")
+        self.assertIs(manifest["disabled"], True)
+        self.assertEqual({p.relative_to(self.target) for p in self.target.rglob("*") if p.is_file()}, PLUGIN_FILES)
+        for path in PLUGIN_FILES - {Path("plugin.json")}:
+            self.assertEqual((self.target / path).read_bytes(), (self.source / path).read_bytes())
+
     def test_malformed_and_mixed_copy_layouts_are_preserved(self):
         missing = HOOK_DIR / "guard.py"
         for version, files in (
-            ("2.3.0", PLUGIN_FILES - {missing}), ("2.3.1", HISTORICAL_PLUGIN_FILES),
+            ("2.3.0", PLUGIN_FILES - {missing}), ("2.3.1", HISTORICAL_PLUGIN_FILES), ("2.3.1", PLUGIN_FILES - {missing}),
             ("2.3.0", PLUGIN_FILES - {PROFILE_TEMPLATE}), ("2.2.6", PLUGIN_FILES),
             ("2.2.6", HISTORICAL_PLUGIN_FILES - {PROFILE_TEMPLATE}), ("2.2.7", HISTORICAL_PLUGIN_FILES),
             ("2.0.1", HISTORICAL_PLUGIN_FILES - {PROFILE_TEMPLATE}), ("2.3", PLUGIN_FILES),
@@ -555,7 +571,7 @@ class InstallerTests(unittest.TestCase):
         self.fixture_layout(old_source, "2.2.6", HISTORICAL_PLUGIN_FILES)
         denied = self.install("--source", str(old_source))
         self.assertNotEqual(denied.returncode, 0)
-        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.3.0")
+        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.3.1")
 
     def test_historical_installer_refuses_direct_copy_downgrade(self):
         previous = subprocess.run(["git", "show", f"{PREVIOUS_RELEASE}:scripts/install.sh"], cwd=ROOT, capture_output=True)
@@ -575,7 +591,7 @@ class InstallerTests(unittest.TestCase):
         blocked = downgrade()
         self.assertNotEqual(blocked.returncode, 0)
         self.assertIn("Unexpected or missing files", blocked.stderr)
-        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.3.0")
+        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.3.1")
         self.assertEqual(self.install("--uninstall").returncode, 0)
         installed = downgrade()
         self.assertEqual(installed.returncode, 0, installed.stderr)

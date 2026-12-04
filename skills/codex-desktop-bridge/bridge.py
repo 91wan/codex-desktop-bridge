@@ -50,6 +50,7 @@ import fcntl
 import functools
 import glob
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -83,7 +84,7 @@ try:
 except ImportError:  # Python 3.10
     tomllib = None
 
-BRIDGE_VERSION = "2.3.0"
+BRIDGE_VERSION = "2.3.1"
 SIDEBAR_BADGE_RUNNING = "🟢 "
 SIDEBAR_BADGE_ERROR = "🔴 "
 _SIDEBAR_REQUEST_TIMEOUT = 1.5
@@ -107,6 +108,10 @@ DIRECT_CLIENT_VERSION = "2.2.0"
 APP_SERVER_LINE_LIMIT = 1024 * 1024
 APP_SERVER_OUTPUT_LIMIT = 4 * APP_SERVER_LINE_LIMIT
 DIRECT_SETTINGS_ROLLOUT_LIMIT = 4 * 1024 * 1024
+_WORKSPACE_SIBLING_SCAN_LIMIT = 128
+_WORKSPACE_SIBLING_LIMIT = 16
+_WORKSPACE_SIBLING_BUDGET = 0.5
+_WORKSPACE_SIBLING_ROLLOUT_LIMIT = 16 * 1024 * 1024
 THREAD_HISTORY_DB = "thread_history_1.sqlite"
 ROLLOUT_STORAGE_FLAGS = ("background_paginated_rollout_migration", "local_thread_store_compression")
 TEMPLATES_DIR = PACKAGE_DIR / "templates"
@@ -1291,11 +1296,17 @@ def _conflicting_run_ownership(left: dict[str, Any], right: dict[str, Any]) -> b
                for field in ("run_token", "dispatch_seq"))
 
 
-def _read_project_state(pdir: Path, *, legacy: bool = False) -> dict[str, Any]:
+def _read_project_state(pdir: Path, *, legacy: bool = False, byte_limit: Optional[int] = None) -> dict[str, Any]:
     sfile = pdir / "state.json"
-    state = _read_runtime_json(sfile)
+    if byte_limit is None:
+        state = _read_runtime_json(sfile)
+    else:
+        raw = _read_bounded_regular_file(pdir.parent.parent, sfile, byte_limit, "Project state")
+        state = _strict_json(raw.decode("utf-8"))
     if state is None:
         raise FileNotFoundError(f"Project {pdir.name!r} has no state at {sfile}; run `bridge.py bind` first.")
+    if not isinstance(state, dict):
+        raise ValueError(f"Expected a JSON object: {sfile}")
     if "default_profile" in state:
         _validate_profile_name(state["default_profile"])
     project = state.get("project")
@@ -2188,6 +2199,14 @@ def _rollout_timestamp(iso_timestamp: Any, epoch: Any) -> Optional[str]:
         return None
 
 
+def _rollout_turn_trigger(payload: dict[str, Any]) -> Optional[str]:
+    attribution = payload.get("turn_attribution")
+    trigger = attribution.get("turn_trigger") if isinstance(attribution, dict) else None
+    if isinstance(trigger, str) and 0 < len(trigger) <= 64 and trigger.isprintable() and trigger.strip():
+        return trigger
+    return None
+
+
 def _strict_rollout_object(line: bytes) -> dict[str, Any]:
     obj = _strict_json(line.decode("utf-8"))
     if (not isinstance(obj, dict) or not isinstance(obj.get("type"), str) or not obj["type"]
@@ -2216,11 +2235,17 @@ def _followed_rollout_object(line: bytes, *, strict: bool) -> Any:
         return _UNREADABLE_ROLLOUT_RECORD
 
 
-def _rollout_turn_events(fd: int, limit: int, *, strict: bool = False) -> Iterator[tuple[int, dict[str, Any], str, bytes]]:
+def _rollout_turn_events(
+    fd: int, limit: int, *, strict: bool = False, deadline: Optional[float] = None,
+    expected_thread: Optional[str] = None,
+) -> Iterator[tuple[int, dict[str, Any], str, bytes]]:
     """Stream complete lifecycle events in a fixed prefix of an open rollout."""
+    strict = strict or expected_thread is not None
     splitter = ChunkLineSplitter()
     read_offset = line_offset = 0
     while read_offset < limit:
+        if deadline is not None:
+            _relay_wait_budget(deadline, 0.0)
         chunk = os.pread(fd, min(131072, limit - read_offset), read_offset)
         if not chunk:
             raise OSError("Rollout was truncated during the scan.")
@@ -2237,7 +2262,15 @@ def _rollout_turn_events(fd: int, limit: int, *, strict: bool = False) -> Iterat
                 if strict:
                     raise ValueError(f"Malformed rollout JSON at byte {offset}.") from exc
                 continue
-            if not isinstance(obj, dict) or obj.get("type") != "event_msg":
+            if not isinstance(obj, dict):
+                continue
+            kind = obj.get("type")
+            if expected_thread is not None and (
+                offset == 0 and kind != "session_meta"
+                or kind == "session_meta" and obj["payload"].get("id") != expected_thread
+            ):
+                raise ValueError("The rollout does not belong to the exact expected session.")
+            if kind != "event_msg":
                 continue
             payload = obj.get("payload")
             event = _rollout_event_type(payload.get("type")) if isinstance(payload, dict) else None
@@ -2328,7 +2361,7 @@ def _rollout_header(fd: int) -> Optional[dict[str, Any]]:
     line, sep, _ = raw.partition(b"\n")
     if sep:
         try:
-            kind, payload = _direct_rollout_record(line + sep)
+            kind, payload, _ = _direct_rollout_record(line + sep)
         except (ValueError, RecursionError):
             return None
         if kind == "session_meta":
@@ -2427,6 +2460,7 @@ class _OpenRolloutTurn:
     start_offset: int
     started_at: Optional[str]
     opening_sha256: str
+    turn_trigger: Optional[str] = None
 
 
 class _OpenRolloutHistory:
@@ -2468,6 +2502,7 @@ class _OpenRolloutHistory:
             self.active[key] = _OpenRolloutTurn(
                 turn_id, offset, _rollout_timestamp(obj.get("timestamp"), payload.get("started_at")),
                 hashlib.sha256(line).hexdigest() if line else "",
+                _rollout_turn_trigger(payload),
             )
         return key
 
@@ -2543,9 +2578,19 @@ class _OpenRolloutHistory:
         return closed
 
 
-def _scan_open_rollout_turns(fd: int, limit: int, *, strict: bool = False) -> _OpenRolloutHistory:
+def _scan_open_rollout_turns(
+    fd: int, limit: int, *, strict: bool = False, deadline: Optional[float] = None,
+    expected_thread: Optional[str] = None,
+) -> _OpenRolloutHistory:
     history = _OpenRolloutHistory()
-    for offset, obj, event, line in _rollout_turn_events(fd, limit, strict=strict):
+    for offset, obj, event, line in _rollout_turn_events(
+        fd, limit, strict=strict, deadline=deadline, expected_thread=expected_thread,
+    ):
+        if deadline is not None:
+            _relay_wait_budget(deadline, 0.0)
+            # An advisory scan also bounds the cost of matching ambiguous terminals.
+            if len(history.active) > 32:
+                raise ValueError("Too many concurrent turns for the advisory scan.")
         if event == "task_started":
             history.start(obj, offset, line)
         else:
@@ -5227,6 +5272,7 @@ class _RolloutFormatError(DesktopTaskError):
 class _CatalogHistory:
     mode: Optional[str]
     path: Optional[Path]
+    archived: bool = False
 
 
 @dataclass
@@ -5244,27 +5290,42 @@ class _RolloutCatalog:
         return self.history
 
 
-def _thread_history_from_snapshot(connection: sqlite3.Connection, thread: str) -> Optional[_CatalogHistory]:
-    # Do not let an unexpected schema turn a point lookup into a table scan.
+def _thread_history_from_snapshot(
+    connection: sqlite3.Connection, thread: str, *, require_archive_status: bool = False,
+) -> Optional[_CatalogHistory]:
+    # Bound each lookup, including the advisory's probe of smaller legacy tables.
     deadline = time.monotonic() + 0.02
     callbacks = iter(range(40))
     connection.set_progress_handler(lambda: int(next(callbacks, None) is None or time.monotonic() >= deadline), 100)
     try:
         columns = _table_columns(connection, "threads")
-        if "id" not in columns or not columns.intersection({"history_mode", "rollout_path"}):
+        fields = ("history_mode", "rollout_path")
+        if require_archive_status:
+            if not {"id", "archived"} <= columns:
+                raise ValueError("The catalog cannot verify sibling archive status.")
+            fields += ("archived",)
+        elif "id" not in columns or not columns.intersection(fields):
             return None
-        projection = ", ".join(name if name in columns else "NULL" for name in ("history_mode", "rollout_path"))
-        query = f"SELECT {projection} FROM threads WHERE id COLLATE BINARY = ? LIMIT 2"
-        plan = connection.execute("EXPLAIN QUERY PLAN " + query, (thread,)).fetchall()
-        if not any(detail.startswith("SEARCH threads USING ") and "(id=?)" in detail for *_, detail in plan):
-            return None
+        projection = ", ".join(name if name in columns else "NULL" for name in fields)
+        collation = "NOCASE" if require_archive_status else "BINARY"
+        query = f"SELECT {projection} FROM threads WHERE id COLLATE {collation} = ? LIMIT 2"
+        if not require_archive_status:
+            plan = connection.execute("EXPLAIN QUERY PLAN " + query, (thread,)).fetchall()
+            if not any(detail.startswith("SEARCH threads USING ") and "(id=?)" in detail for *_, detail in plan):
+                return None
         rows = connection.execute(query, (thread,)).fetchall()
+        if len(rows) > 1 and require_archive_status:
+            raise ValueError("The catalog contains duplicate sibling rows.")
         if len(rows) == 1:
-            mode, path = rows[0]
+            mode, path = rows[0][:2]
+            archived = rows[0][2] if require_archive_status else 0
+            if archived not in (0, 1):
+                raise ValueError("The catalog has an invalid sibling archive status.")
             known_mode = mode if mode in (None, "legacy", "paginated") else "unknown"
-            return _CatalogHistory(known_mode, Path(path) if _absolute_text_path(path) else None)
+            return _CatalogHistory(known_mode, Path(path) if _absolute_text_path(path) else None, archived == 1)
     except sqlite3.Error:
-        pass
+        if require_archive_status:
+            raise
     finally:
         connection.set_progress_handler(None, 0)
     return None
@@ -5404,6 +5465,22 @@ def _parse_relay_report(text: str, claim: dict[str, Any]) -> dict[str, Any]:
     return report
 
 
+def _read_bounded_regular_file(anchor: Path, path: Path, byte_limit: int, label: str) -> bytes:
+    with _desktop_parent_fd(anchor, path) as parent:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, "rb") as stream:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > byte_limit:
+                raise ValueError(f"Unsafe or oversized {label}.")
+            raw = stream.read(byte_limit + 1)
+            after = os.fstat(fd)
+            current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            if (len(raw) != before.st_size or len(raw) > byte_limit or after.st_nlink != 1 or current.st_nlink != 1
+                    or not (_file_identity(before) == _file_identity(after) == _file_identity(current))):
+                raise ValueError(f"{label} changed while reading.")
+    return raw
+
+
 def _read_relay_report_bytes(path: Path, claim: dict[str, Any]) -> bytes:
     parents = path.parent, path.parent.parent, path.parent.parent.parent
     if (len(path.parents) > 4 and parents[0].name == claim.get("launcher_round_id")
@@ -5412,19 +5489,7 @@ def _read_relay_report_bytes(path: Path, claim: dict[str, Any]) -> bytes:
         anchor = path.parents[4]
     else:
         anchor = path.parent
-    with _desktop_parent_fd(anchor, path) as parent:
-        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        with os.fdopen(fd, "rb") as stream:
-            before = os.fstat(fd)
-            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > RELAY_REPORT_LIMIT:
-                raise ValueError("Unsafe or oversized Desktop relay report.")
-            raw = stream.read(RELAY_REPORT_LIMIT + 1)
-            after = os.fstat(fd)
-            current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
-            if (len(raw) != before.st_size or len(raw) > RELAY_REPORT_LIMIT or after.st_nlink != 1 or current.st_nlink != 1
-                    or not (_file_identity(before) == _file_identity(after) == _file_identity(current))):
-                raise ValueError("Desktop relay report changed while reading.")
-    return raw
+    return _read_bounded_regular_file(anchor, path, RELAY_REPORT_LIMIT, "Desktop relay report")
 
 
 def _read_relay_report(path: Path, claim: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str]:
@@ -8388,17 +8453,17 @@ def _direct_rollout_identity(home: Path, path: Path) -> tuple[int, int, int, int
         return _file_identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False))
 
 
-def _direct_rollout_record(line: bytes) -> tuple[str, dict[str, Any]]:
+def _direct_rollout_record(line: bytes) -> tuple[str, dict[str, Any], Any]:
     if len(line) > APP_SERVER_LINE_LIMIT or not line.endswith(b"\n"):
         raise ValueError("Expected a bounded, newline-terminated rollout record.")
     item = _strict_json(line.decode("utf-8"))
     if not isinstance(item, dict) or not isinstance(item.get("type"), str) or not isinstance(item.get("payload"), dict):
         raise ValueError("Expected a typed rollout record.")
-    return item["type"], item["payload"]
+    return item["type"], item["payload"], item.get("timestamp")
 
 
 def _direct_session_meta(stream: BinaryIO, thread: str) -> None:
-    kind, payload = _direct_rollout_record(stream.readline(APP_SERVER_LINE_LIMIT + 1))
+    kind, payload, _ = _direct_rollout_record(stream.readline(APP_SERVER_LINE_LIMIT + 1))
     if kind != "session_meta" or payload.get("id") != thread:
         raise ValueError("The rollout does not start with the exact session UUID.")
 
@@ -8480,7 +8545,7 @@ def _direct_rollout_settings(
         offset = stream.tell()
         while offset < size:
             _direct_remaining(deadline)
-            kind, payload = _direct_rollout_record(stream.readline(min(APP_SERVER_LINE_LIMIT + 1, size - offset)))
+            kind, payload, _ = _direct_rollout_record(stream.readline(min(APP_SERVER_LINE_LIMIT + 1, size - offset)))
             if kind == "event_msg" and payload.get("type") == "thread_settings_applied":
                 applied = payload.get("thread_settings")
                 latest = applied if isinstance(applied, dict) else None
@@ -8945,7 +9010,9 @@ def _create_direct_chat(
     return expected_state
 
 
-def _close_self_archive_turn(open_turns: set[Optional[str]], event: str, turn: Any) -> Optional[str]:
+def _close_self_archive_turn(
+    open_turns: set[Optional[str]] | dict[Optional[str], tuple[Optional[str], Optional[str]]], event: str, turn: Any,
+) -> Optional[str]:
     if turn is None:
         if len(open_turns) != 1:
             raise ValueError("The Desktop terminal has no unique open turn.")
@@ -8955,22 +9022,32 @@ def _close_self_archive_turn(open_turns: set[Optional[str]], event: str, turn: A
         raise ValueError("Cannot identify the terminal Desktop turn.")
     if turn not in open_turns:
         raise ValueError("The Desktop terminal has no matching open turn.")
-    open_turns.remove(turn)
+    if isinstance(open_turns, set):
+        open_turns.remove(turn)
+    else:
+        del open_turns[turn]
     return turn
 
 
+def _active_turn_attach_command(project: str) -> str:
+    separator = "=" if project.startswith("-") else " "
+    return f"bridge.py watch --project{separator}{shlex.quote(project)} --attach-active --json"
+
+
 def _self_archive_rollout_snapshot(
-    home: Path, path: Path, catalog: _RolloutCatalog, deadline: float,
+    home: Path, path: Path, catalog: _RolloutCatalog, deadline: float, *, project: Optional[str] = None,
 ) -> tuple[int, int, int, int, int]:
     problem = DesktopTaskError("rollout_unverified", "The exact Desktop rollout could not prove a settled turn history.")
-    open_turns: set[Optional[str]] = set()
+    open_turns: dict[Optional[str], tuple[Optional[str], Optional[str]]] = {}
     try:
         with _open_direct_rollout(home, path, catalog.thread, catalog=catalog) as stream:
             identity = _file_identity(os.fstat(stream.fileno()))
             _direct_session_meta(stream, catalog.thread)
             while stream.tell() < identity[2]:
                 _direct_remaining(deadline)
-                kind, payload = _direct_rollout_record(stream.readline(APP_SERVER_LINE_LIMIT + 1))
+                kind, payload, timestamp = _direct_rollout_record(stream.readline(APP_SERVER_LINE_LIMIT + 1))
+                if kind == "session_meta" and payload.get("id") != catalog.thread:
+                    raise problem
                 if kind != "event_msg":
                     continue
                 event = payload.get("type")
@@ -8981,9 +9058,10 @@ def _self_archive_rollout_snapshot(
                     continue
                 turn = payload.get("turn_id")
                 if event == "task_started":
-                    if (turn is not None and (not isinstance(turn, str) or not turn)) or turn in open_turns:
+                    if (turn is not None and (not _is_direct_setting_text(turn) or not turn)) or turn in open_turns:
                         raise problem
-                    open_turns.add(turn)
+                    started_at = _rollout_timestamp(timestamp, payload.get("started_at"))
+                    open_turns[turn] = started_at, _rollout_turn_trigger(payload)
                 else:
                     _close_self_archive_turn(open_turns, event, turn)
             if (stream.tell() != identity[2] or identity != _file_identity(os.fstat(stream.fileno()))
@@ -8992,7 +9070,20 @@ def _self_archive_rollout_snapshot(
     except (OSError, ValueError, RecursionError) as exc:
         raise problem from exc
     if open_turns:
-        raise DesktopTaskError("turn_in_progress", "The Desktop rollout has an open turn.")
+        turn = next(reversed(open_turns))
+        started_at, trigger = open_turns[turn]
+        facts = [f"count={len(open_turns)}"]
+        for key, value in (("id", turn), ("started_at", started_at), ("trigger", trigger)):
+            if value is not None:
+                facts.append(f"{key}={value!r}")
+        detail = f"The Desktop rollout has an open turn ({', '.join(facts)})."
+        fields = {}
+        if project is not None:
+            attach = _active_turn_attach_command(project)
+            detail += f" Use `{attach}` to follow the existing turn."
+            fields["attach_command"] = attach
+        raise DesktopTaskError("turn_in_progress", detail, active_turn_count=len(open_turns), active_turn_id=turn,
+                               active_turn_started_at=started_at, active_turn_trigger=trigger, **fields)
     return identity
 
 
@@ -9075,7 +9166,7 @@ class _SelfArchiveTail:
             if len(line) <= APP_SERVER_LINE_LIMIT and not line.endswith(b"\n"):
                 return None  # A writer can still finish this record.
             end = offset + len(line)
-            kind, payload = _direct_rollout_record(line)
+            kind, payload, _ = _direct_rollout_record(line)
             digest.update(line)
             if self.snapshot is not None and offset < previous_end <= end:
                 if end != previous_end or digest.digest() != self.snapshot.digest:
@@ -9312,7 +9403,7 @@ def _archive_direct_chat(root: Path, project: str, home: Path, deadline: float, 
                 original = _rollout_in_sessions(home, row.path)
                 if original is None:
                     raise DesktopTaskError("rollout_unverified", "The catalog rollout is outside the active Desktop sessions.")
-                identity = _self_archive_rollout_snapshot(home, original, row.catalog, deadline)
+                identity = _self_archive_rollout_snapshot(home, original, row.catalog, deadline, project=project)
                 try:
                     queue_binary, _ = _discover_codex_binary()
                 except FileNotFoundError as exc:
@@ -9394,6 +9485,90 @@ def _direct_recovery(root: Path, home: Path, receipt: dict[str, Any], action: st
     return recovery
 
 
+def _active_workspace_siblings(
+    root: Path, project: str, home: Path, target_root: str, exclude_thread_id: str,
+) -> list[dict[str, Any]]:
+    deadline = time.monotonic() + _WORKSPACE_SIBLING_BUDGET
+    excluded = exclude_thread_id.lower()
+    siblings = []
+    snapshot = None
+    snapshot_attempted = False
+    with contextlib.ExitStack() as closer:
+        for pdir in _project_paths(root, None, limit=_WORKSPACE_SIBLING_SCAN_LIMIT):
+            if len(siblings) >= _WORKSPACE_SIBLING_LIMIT or time.monotonic() >= deadline:
+                break
+            if pdir.name == project:
+                continue
+            try:
+                _validate_identifier(pdir.name, "project name")
+                state = _read_project_state(pdir, byte_limit=APP_SERVER_LINE_LIMIT)
+                thread = state.get("thread_id")
+                if (state.get("bound") is not True or state["project"] == project
+                        or not _is_uuid(thread) or thread.lower() == excluded
+                        or _resolve_effective_codex_home(state.get("codex_home")) != home
+                        or _canonical_desktop_path(state.get("repo_path")) != target_root):
+                    continue
+                rollout = _rollout_in_sessions(home, state.get("rollout_path"))
+                if rollout is None:
+                    continue
+                if not snapshot_attempted:
+                    snapshot_attempted = True
+                    scope = _RELAY_LOCK_DEADLINE.set(deadline)
+                    try:
+                        snapshot = closer.enter_context(
+                            open_ro_sqlite_snapshot(home / "state_5.sqlite", byte_limit=32 * 1024 * 1024),
+                        )
+                    except SQLiteSnapshotError as exc:
+                        if exc.code != "missing":
+                            break
+                    except (DesktopTaskError, OSError, sqlite3.Error, ValueError):
+                        break
+                    finally:
+                        _RELAY_LOCK_DEADLINE.reset(scope)
+                catalog_history = None
+                if snapshot is not None:
+                    catalog_history = _thread_history_from_snapshot(snapshot, thread, require_archive_status=True)
+                if catalog_history and (catalog_history.archived or catalog_history.path is not None
+                                        and _rollout_in_sessions(home, str(catalog_history.path)) != rollout):
+                    continue
+                # Reuse the one snapshot even when none of its rows matched this thread.
+                catalog = _RolloutCatalog(home, thread, checked=True, history=catalog_history)
+                identity = _direct_rollout_identity(home, rollout)
+                with _open_plaintext_rollout(
+                    rollout, home, thread, require_header=True, require_current_path=True, catalog=catalog,
+                ) as (fd, size, storage):
+                    info = os.fstat(fd)
+                    if size > _WORKSPACE_SIBLING_ROLLOUT_LIMIT or identity != _file_identity(info) or info.st_nlink != 1:
+                        continue
+                    history = _check_rollout_turns(fd, size, storage, deadline=deadline, expected_thread=thread)
+                    if identity != _file_identity(os.fstat(fd)) or identity != _direct_rollout_identity(home, rollout):
+                        continue
+                pending_aborts = sum(obj["payload"]["type"] == "turn_aborted" for obj, _ in history.pending)
+                if not (history.count > 0 or pending_aborts):
+                    continue
+                latest = history.latest()
+                if latest and latest.turn_id is not None and not _is_direct_setting_text(latest.turn_id):
+                    continue
+                current = _read_project_state(pdir, byte_limit=APP_SERVER_LINE_LIMIT)
+                if any(current.get(key) != state.get(key) for key in (
+                    "bound", "thread_id", "codex_home", "repo_path", "rollout_path",
+                )):
+                    continue
+                _relay_wait_budget(deadline, 0.0)
+                siblings.append({
+                    "project": pdir.name,
+                    "thread_id": thread,
+                    "active_turn_id": latest.turn_id if latest else None,
+                    "active_turn_started_at": latest.started_at if latest else None,
+                    "active_turn_count": max(history.count, sum(isinstance(key, str) for key in history.active)),
+                    "active_turn_trigger": latest.turn_trigger if latest else None,
+                    "attach_command": _active_turn_attach_command(pdir.name),
+                })
+            except Exception:
+                continue  # Advisory only. A bad sibling must not hide other observations.
+    return siblings
+
+
 def _cmd_desktop_direct(args: argparse.Namespace, action: str) -> int:
     mode = "creation_mode" if action == "create" else "archive_mode"
     receipt: dict[str, Any] = {"status": "rejected", "project": args.project, mode: "direct"}
@@ -9456,6 +9631,13 @@ def _cmd_desktop_direct(args: argparse.Namespace, action: str) -> int:
     finally:
         if lock_scope is not None:
             _RELAY_LOCK_DEADLINE.reset(lock_scope)
+    if action == "create" and receipt["status"] in ("bound", "bound_pending_activation"):
+        # Publish the durable binding outcome even if the optional diagnostic is interrupted.
+        with contextlib.suppress(Exception, KeyboardInterrupt):
+            siblings = _active_workspace_siblings(root, args.project, home, target.root, receipt["thread_id"])
+            if siblings:
+                receipt["active_sibling_projects"] = siblings
+                _warn_direct(receipt, "workspace_has_active_sibling_turn")
     if receipt["status"] in ("bound_pending_activation", "recovery_required"):
         receipt["recovery"] = _direct_recovery(root, home, receipt, action)
     if args.json:
@@ -9684,6 +9866,7 @@ def _status_summary(state: dict[str, Any], codex_home_arg: Optional[str], *, liv
         "active_turn_id": latest_turn.turn_id if latest_turn else None,
         "active_turn_started_at": latest_turn.started_at if latest_turn else None,
         "active_turn_count": open_turn_count,
+        "active_turn_trigger": latest_turn.turn_trigger if latest_turn else None,
         "desktop_lock_state": lock_st,
         "desktop_lock_active": lock_st == "active" if live or lock_st in ("idle", "active") else None,
         "queue_db_available": q_ok if live else None,
@@ -9756,11 +9939,16 @@ def _status_egress(summary: dict[str, Any]) -> dict[str, Any]:
     return {**summary, "in_flight_rounds": rounds, "last_round": last}
 
 
-def _project_paths(root: Path, project: Optional[str]) -> list[Path]:
+def _project_paths(root: Path, project: Optional[str], *, limit: Optional[int] = None) -> list[Path]:
     if project is not None:
         return [project_dir(root, project)]
     directory = root / "projects"
-    return sorted(directory.iterdir()) if _check_path_type(directory, directory=True) else []
+    if not _check_path_type(directory, directory=True):
+        return []
+    if limit is None:
+        return sorted(directory.iterdir())
+    with _desktop_parent_fd(root, directory / "state.json") as parent, os.scandir(parent) as entries:
+        return sorted(directory / entry.name for entry in itertools.islice(entries, limit))
 
 
 def _check_round_identity(record: Optional[dict[str, Any]], project: str, round_id: str, path: Path) -> None:
@@ -10514,9 +10702,14 @@ class _RolloutBoundary:
     observation_idle: bool
 
 
-def _check_rollout_turns(fd: int, offset: int, storage: _PlaintextStorage, *, strict: bool = False) -> _OpenRolloutHistory:
+def _check_rollout_turns(
+    fd: int, offset: int, storage: _PlaintextStorage, *, strict: bool = False, deadline: Optional[float] = None,
+    expected_thread: Optional[str] = None,
+) -> _OpenRolloutHistory:
     try:
-        return _scan_open_rollout_turns(fd, offset, strict=strict or storage.compressed_twin)
+        return _scan_open_rollout_turns(
+            fd, offset, strict=strict or storage.compressed_twin, deadline=deadline, expected_thread=expected_thread,
+        )
     except (OSError, ValueError) as exc:
         if storage.compressed_twin:
             raise _RolloutFormatError("mixed_history") from exc
@@ -10844,7 +11037,7 @@ def _guard_dispatch_active_turn(
     latest = history.latest()
     turn_id = latest.turn_id if latest is not None else None
     started_at = latest.started_at if latest is not None else None
-    attach = f"bridge.py watch --project {shlex.quote(args.project)} --attach-active"
+    attach = _active_turn_attach_command(args.project)
     facts = [f"count={count}"]
     if turn_id is not None:
         facts.append(f"id={turn_id!r}")
@@ -10856,7 +11049,8 @@ def _guard_dispatch_active_turn(
         f"Use `{attach}` or pass --allow-queue-while-active to queue behind it.",
         project=args.project, thread_id=plan.thread_id, active_turn_count=count,
         active_turn_id=turn_id, active_turn_started_at=started_at, active_turns=active_turns,
-        pending_null_abort_count=pending_aborts, attach_command=f"{attach} --json",
+        active_turn_trigger=latest.turn_trigger if latest else None,
+        pending_null_abort_count=pending_aborts, attach_command=attach,
     )
 
 
@@ -11346,6 +11540,14 @@ def _turn_error_guidance(
         return " Check service capacity and the original turn state."
     if key in ("unauthorized", "model_not_found", "bad_request", "invalid_prompt", "sandbox_error") or http_status in (401, 403):
         return " Check the service configuration and authorization before resuming."
+    if status == "turn_aborted" and kind is None and code is None and http_status is None:
+        return (
+            " Run status --project PROJECT --json first. "
+            "If Desktop resumed the turn, follow it with --attach-active. "
+            "If active_turn_count is 0, treat it as a possible manual stop. "
+            "Pause automatic retries, re-dispatch, archiving, and chat replacement. "
+            "Report abort_reason and the current workspace Git state, then wait for user confirmation."
+        )
     return " Confirm the cause and the original turn state in Desktop." if status == "task_error" or code else ""
 
 

@@ -59,7 +59,7 @@ For development, run `bash scripts/install.sh --dev` from a checkout kept outsid
 
 A copy upgrade preserves the installed manifest’s `disabled` setting. A development link uses the linked checkout’s setting, and the installer reports a change when the values differ. Antigravity’s saved plugin preference takes precedence over the manifest.
 
-The v2.3.0 installer can upgrade verified v2.0.0–v2.2.6 copies. Before reinstalling v2.2.x over a v2.3.0 copy, use the v2.3.0 installer to verify and uninstall that copy. The [optional PreToolUse templates](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md) ship with v2.3.0 and require manual activation in Codex.
+The v2.3.1 installer can upgrade verified v2.0.0–v2.2.6 copies and v2.3.0 copies with the complete hook templates. To return to v2.2.x, verify and uninstall the v2.3.1 copy before installing the older version. The bundled hook templates require manual activation in Codex. [Optional PreToolUse templates](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md)
 
 With the plugin installed, check readiness.
 
@@ -89,6 +89,8 @@ Antigravity checks readiness, creates and binds the Desktop chat, dispatches Mar
     ```
 
     Use `--root PATH` to select a registered root in a Project with several roots, or `--cwd PATH` to select an existing directory. If you omit `--title` and Codex has yet to write the thread to disk, the bridge can apply the default title `New chat` to complete binding without a model turn. If the receipt says `bound_pending_activation`, open its existing chat URL and check `bridge status --project example-project --json`. Keep working with that chat.
+
+    Direct creation can return the advisory `workspace_has_active_sibling_turn` and a list of verified active bindings in `active_sibling_projects`. Each entry includes an attach command. Parallel chats and worktrees under one workspace root remain supported.
 
     When you request a model or Codex selects a reasoning effort, direct creation uses `thread/unsubscribe` and `thread/resume` to persist the settings before activation unless Codex already stored them. After activation, the bridge reads the catalog and rollout. Check the receipt's `model`, `reasoning_effort`, and `warnings` for the effective settings and any lost or unconfirmed selection. Warnings such as `desktop_reasoning_effort_mismatch` and `desktop_model_mismatch` accompany the observed values and the original selections in `requested_*`. A warning preserves the successful binding.
 
@@ -138,7 +140,8 @@ Antigravity checks readiness, creates and binds the Desktop chat, dispatches Mar
     bridge watch --project example-project --resume-inflight --round-id ROUND_ID
     ```
 
-    Live status reports `active_turn_id`, `active_turn_started_at`, and `active_turn_count`. After a `cyber_policy` error, verify workspace state and resolve the policy issue before any permitted continuation in Desktop. When that continuation is running, use `--attach-active`.
+    After `task_error` (exit `8`, including `cyber_policy`) or `turn_aborted` (exit `4`), check live status before an archive or new-task intended to replace the chat. If `active_turn_count > 0`, inspect `active_turn_trigger` and attach to the existing turn. Resolve any policy issue before continuing work in Desktop.
+    If live status shows `active_turn_count == 0` after `turn_aborted`, pause automatic retries and chat replacement until the user confirms how to proceed.
 
     While `dispatch` or `watch` waits from Antigravity, the sidebar title shows 🟢. Success or explicit cancellation clears the badge. Errors and timeouts show 🔴. Disable title updates with `--no-sidebar-badge` or `CODEX_BRIDGE_SIDEBAR_BADGE=0`.
 
@@ -149,6 +152,8 @@ Antigravity checks readiness, creates and binds the Desktop chat, dispatches Mar
     # Or use a separate launcher
     bridge archive --project example-project --via existing-launcher --json
     ```
+
+    Require exit `0` and verify that the archive receipt reports `archived` for the intended chat before creating a replacement. For a shell sequence, use `&&` or `set -e` and verify the receipt before new-task. If direct archive rejects with `turn_in_progress`, inspect the `active_turn_*` fields and follow its `attach_command` to observe the existing turn.
 
     Codex's native archive call can also archive chats spawned by the target. Before launch, the bridge checks for separate descendant bindings in the same runtime and Codex home. Desktop turn and queue checks are snapshots. Desktop or another CLI can start work between the final check and queue admission. Avoid sending anything else to the target from invocation until the outcome is known. During self-archive, leave spawned descendants unbound. Direct receipts identify the route in `archive_path` and include a `request_id` for self-archive. After `recovery_required`, the request may still execute. Do not resend or bind a descendant while the outcome is unknown. Once Desktop confirms the exact chat is archived and its writer is idle, rerun direct archive to clear its local binding. Use `--resume-relay` with the original selectors to recover a launcher archive. Use `unbind` to clear a settled binding by itself. Preview round archives with `gc` before applying them.
 
@@ -249,7 +254,7 @@ git clone https://github.com/91wan/codex-desktop-bridge.git "$plugins_dir/codex-
 
 复制升级会保留已安装清单中的 `disabled` 设置。开发链接使用所指向源码的设置，两者不同时安装器会提示。Antigravity 中已保存的插件设置优先于清单。
 
-v2.3.0 安装器可以升级经校验的 v2.0.0–v2.2.6 复制安装。若要从 v2.3.0 复制安装降级到 v2.2.x，先用 v2.3.0 安装器校验并卸载，再安装旧版。v2.3.0 随包提供[可选 `PreToolUse` 模板](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md)，需在 Codex 中手动启用。
+v2.3.1 安装器可以升级经校验的 v2.0.0–v2.2.6 复制安装，也可以升级包含完整 hook 模板的 v2.3.0 复制安装。若要退回 v2.2.x，先校验并卸载 v2.3.1，再安装旧版。随包模板需在 Codex 中手动启用。[可选 `PreToolUse` 模板](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md)
 
 安装后检查运行条件。
 
@@ -279,6 +284,8 @@ Antigravity 会检查就绪状态，创建并绑定 Desktop 聊天、派发 Mark
     ```
 
     项目有多个根目录时，用 `--root PATH` 选择已登记的根。也可以用 `--cwd PATH` 选择现有目录。省略 `--title` 且 Codex 尚未将聊天写入磁盘时，桥接可用默认标题 `New chat` 完成绑定，无需模型回合。若收到 `bound_pending_activation`，打开回执中的现有聊天链接，并运行 `bridge status --project example-project --json` 检查状态，后续沿用同一聊天。
+
+    直连创建可能附带 `workspace_has_active_sibling_turn` 提醒。`active_sibling_projects` 列出核实有活动轮次的关联绑定及跟踪命令。同一工作区根下仍支持多个聊天及 worktree 并行。
 
     指定模型或 Codex 选定推理档位时，direct 会先检查设置是否已持久化，必要时通过 `thread/unsubscribe` 和 `thread/resume` 在激活前保存。激活后，桥接会读回聊天目录库和 rollout。通过回执中的 `model`、`reasoning_effort` 和 `warnings` 核对实际设置。出现 `desktop_reasoning_effort_mismatch` 或 `desktop_model_mismatch` 时，回执会返回读到的值，并在 `requested_*` 中保留原选项。读回告警仍保留成功的绑定。
 
@@ -328,7 +335,8 @@ Antigravity 会检查就绪状态，创建并绑定 Desktop 聊天、派发 Mark
     bridge watch --project example-project --resume-inflight --round-id ROUND_ID
     ```
 
-    实时状态返回 `active_turn_id`、`active_turn_started_at` 和 `active_turn_count`。遇到 `cyber_policy` 错误时，先核对工作区并解决策略问题。获准在 Desktop 继续且新轮次已运行后，使用 `--attach-active`。
+    遇到 `task_error`（退出码 `8`，包括 `cyber_policy`）或 `turn_aborted`（退出码 `4`）后，若准备归档或新建来替换聊天，先查实时状态。若 `active_turn_count > 0`，查看 `active_turn_trigger` 并跟踪原聊天的活动轮次。在 Desktop 继续工作前，先处理策略问题。
+    若 `turn_aborted` 后的实时状态显示 `active_turn_count == 0`，暂停自动重试和替换聊天，等待用户确认。
 
     从 Antigravity 运行 `dispatch` 或 `watch` 并进入等待后，侧栏标题显示 🟢。成功或主动取消时清除徽标，出错或超时显示 🔴。可用 `--no-sidebar-badge` 或 `CODEX_BRIDGE_SIDEBAR_BADGE=0` 关闭标题更新。
 
@@ -339,6 +347,8 @@ Antigravity 会检查就绪状态，创建并绑定 Desktop 聊天、派发 Mark
     # 或用独立 launcher
     bridge archive --project example-project --via existing-launcher --json
     ```
+
+    创建替代聊天前，确认归档退出码为 `0`，且回执显示目标聊天为 `archived`。若用 shell 串联命令，需用 `&&` 或 `set -e` 在失败时停止，并在 new-task 前检查归档回执。若直连归档返回 `turn_in_progress`，查看 `active_turn_*` 字段并运行 `attach_command` 跟踪现有轮次。
 
     Codex 的原生归档请求可能一并归档目标派生的聊天。发送前，桥接会检查同一运行目录和 Codex 主目录中的派生聊天是否已有独立绑定。轮次和队列检查只反映检查时的状态。从最后一次检查到入队之间，仍可通过 Desktop 或其他 CLI 在目标聊天中启动任务。从发起自归档到结果明确前，请勿向目标聊天发送其他消息或任务。自归档执行期间请勿绑定这些派生聊天。直连回执中的 `archive_path` 标明所走路径，自归档会附带 `request_id`。若返回 `recovery_required`，排队的请求仍可能执行。结果未明时，请勿重发请求或绑定派生聊天。确认目标已归档且 writer 空闲后，可再次运行直连归档来解除本地绑定。Launcher 归档结果不明确时，沿用原选择参数并加 `--resume-relay`。只需解除已收尾项目的绑定时，可用 `unbind`。先用 `gc` 预览，再决定是否应用。
 
