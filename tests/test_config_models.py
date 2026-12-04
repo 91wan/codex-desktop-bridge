@@ -139,6 +139,21 @@ class ConfigModelsTests(unittest.TestCase):
     def records(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
+    def assert_catalog_project_isolation(self, override, cwd, tmpdir):
+        self.assertTrue(override.startswith("projects={") and override.endswith("}"), override)
+        raw_cwd = str(Path(tmpdir) / Path(cwd).name)
+        self.assertEqual(os.path.realpath(raw_cwd), cwd)
+        expected = {path: {"trust_level": "untrusted"} for path in (raw_cwd, cwd)}
+        if bridge.tomllib is not None:
+            self.assertEqual(bridge.tomllib.loads(override), {"projects": expected})
+        else:
+            # Python 3.10 has no tomllib. Compare the complete override to reject duplicates and extras.
+            entries = [
+                json.dumps(path, ensure_ascii=False).replace("\x7f", r"\u007f") + '={trust_level="untrusted"}'
+                for path in expected
+            ]
+            self.assertEqual(override, "projects={" + ",".join(entries) + "}")
+
     def seed_bridge(self, raw, mode=0o600):
         self.root.mkdir(exist_ok=True)
         self.config.write_bytes(raw)
@@ -451,7 +466,7 @@ class ConfigModelsTests(unittest.TestCase):
         args = launch["argv"]
         self.assertEqual(args[::2], ["-c", "-c", "-c", "-c", "app-server"])
         self.assertEqual(args[1:7:2], ["approval_policy=never", "features.plugins=false", "project_root_markers=[]"])
-        self.assertEqual(args[7], "projects={" + json.dumps(launch["cwd"]) + '={trust_level="untrusted"}}')
+        self.assert_catalog_project_isolation(args[7], launch["cwd"], tempfile.gettempdir())
         self.assertEqual(args[-1], "--stdio")
         self.assertEqual(launch["home"], str(self.home))
         self.assertEqual(launch["entries"], [])
@@ -469,6 +484,18 @@ class ConfigModelsTests(unittest.TestCase):
         self.assertEqual([m["id"] for m in visible], ["demo-model", "hidden-model", "other-model"])
         self.assertTrue(visible[1]["hidden"])
         self.assertTrue(all(r["params"]["includeHidden"] is True for r in self.records() if r.get("method") == "model/list"))
+
+    def test_models_isolates_symlinked_tmpdir(self):
+        self.server()
+        real_tmpdir = self.base / "real-tmp"
+        real_tmpdir.mkdir()
+        alias = self.base / "tmp-alias"
+        alias.symlink_to(real_tmpdir, target_is_directory=True)
+        with (mock.patch.dict(self.env, {"TMPDIR": str(alias)}),
+              mock.patch.object(tempfile, "tempdir", None)):
+            self.assertEqual(self.invoke("models")["status"], "ok")
+        launch, *_ = self.records()
+        self.assert_catalog_project_isolation(launch["argv"][7], launch["cwd"], alias)
 
     def test_override_syntax_for_canonical_and_alias_paths(self):
         alias = self.base / 'alias with "quote" and \\slash and 😀'
