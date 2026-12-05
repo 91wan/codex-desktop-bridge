@@ -387,22 +387,29 @@ class TestRound2P1EventAndFingerprintFixes(unittest.TestCase):
             follower = bridge.RolloutFollower(p, 0, tmp_path, "tid-noise")
             follower.open()
             st = bridge.TurnWatchState(run_token="proj:round-001:noise")
+            ready = threading.Event()
             stop_noise = threading.Event()
 
             def spam_token_count() -> None:
+                if not ready.wait(timeout=2.5):
+                    return
                 while not stop_noise.is_set():
                     with open(p, "ab") as f:
                         f.write((json.dumps({"type": "event_msg", "payload": {"type": "token_count"}}) + "\n").encode("utf-8"))
                         f.flush()
-                    time.sleep(0.05)
+                    stop_noise.wait(0.05)
 
-            th = threading.Thread(target=spam_token_count, daemon=True)
+            th = threading.Thread(target=spam_token_count)
             th.start()
             try:
-                status = follower.wait_for_terminal(st, timeout_sec=2.5, start_timeout_sec=0.3, queued_msg_id="msg-noise")
+                status = follower.wait_for_terminal(
+                    st, timeout_sec=2.5, start_timeout_sec=0.3,
+                    queued_msg_id="msg-noise", on_wait=ready.set,
+                )
             finally:
                 stop_noise.set()
-                th.join(timeout=1.0)
+                ready.set()
+                th.join()
                 follower.close()
             self.assertEqual(status, "queue_not_consumed")
 
@@ -416,23 +423,38 @@ class TestRound2P1EventAndFingerprintFixes(unittest.TestCase):
             follower = bridge.RolloutFollower(p, 0, tmp_path, "tid-gr")
             follower.open()
             st = bridge.TurnWatchState(run_token="proj:round-001:gr")
+            ready = threading.Event()
+            queue_seen_absent = threading.Event()
+            queue_states: list[str] = []
+
+            def probe_queue() -> tuple[str, str | None]:
+                state, msg_id = bridge.check_target_queue_state(tmp_path, "tid-gr", "msg-gr", st.run_token)
+                queue_states.append(state)
+                if state == "absent":
+                    queue_seen_absent.set()
+                return state, msg_id
 
             def insert_during_grace() -> None:
-                time.sleep(0.35)
-                _seed_queue_db(tmp_path, [("msg-gr", "tid-gr", "{}", 0)])
+                if ready.wait(timeout=5.0) and queue_seen_absent.wait(timeout=5.0):
+                    _seed_queue_db(tmp_path, [("msg-gr", "tid-gr", "{}", 0)])
 
-            threading.Thread(target=insert_during_grace, daemon=True).start()
+            writer = threading.Thread(target=insert_during_grace)
+            writer.start()
             try:
                 status = follower.wait_for_terminal(
                     st,
                     timeout_sec=5.0,
                     start_timeout_sec=0.2,
                     queued_msg_id="msg-gr",
-                    correlation_grace_sec=0.5,
+                    correlation_grace_sec=0.75,
+                    queue_probe=probe_queue,
+                    on_wait=ready.set,
                 )
             finally:
+                writer.join()
                 follower.close()
             self.assertEqual(status, "queue_not_consumed")
+            self.assertEqual(queue_states, ["absent", "present"])
 
     def test_p2_6_and_p2_7_single_huge_line_is_linear_and_non_object_json_does_not_crash(self) -> None:
         """P2-6 & P2-7: 16 MiB single JSONL line splits in O(N) (<0.5s) and non-object JSON lines (`[]`) are skipped."""
@@ -513,9 +535,13 @@ class TestRound2P1EventAndFingerprintFixes(unittest.TestCase):
             follower.open()
             token = "proj:round-001:busy123"
             st = bridge.TurnWatchState(run_token=token, active_turns=pre_active)
+            ready = threading.Event()
 
             def run_seq() -> None:
-                time.sleep(0.5)
+                if not ready.wait(timeout=5.0):
+                    return
+                # The prior turn must keep the watcher alive beyond the 0.25s start timeout.
+                time.sleep(0.65)
                 lines = [
                     json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "prior-turn"}}),
                     json.dumps({
@@ -533,10 +559,15 @@ class TestRound2P1EventAndFingerprintFixes(unittest.TestCase):
                     f.write(("\n".join(lines) + "\n").encode("utf-8"))
                     f.flush()
 
-            threading.Thread(target=run_seq, daemon=True).start()
+            writer = threading.Thread(target=run_seq)
+            writer.start()
             try:
-                status = follower.wait_for_terminal(st, timeout_sec=5.0, start_timeout_sec=0.25, queued_msg_id="msg-busy")
+                status = follower.wait_for_terminal(
+                    st, timeout_sec=5.0, start_timeout_sec=0.25,
+                    queued_msg_id="msg-busy", on_wait=ready.set,
+                )
             finally:
+                writer.join()
                 follower.close()
             self.assertEqual(status, "task_complete")
 
@@ -1368,18 +1399,21 @@ class TestRound3AdversarialFixes(unittest.TestCase):
             follower.open()
             tok = "p:round-001:batch99"
             st = bridge.TurnWatchState(run_token=tok)
+            ready = threading.Event()
 
             def write_sequence() -> None:
-                # At +0.20s write BOTH prior start and prior complete in ONE write (same drain batch)
-                time.sleep(0.20)
+                if not ready.wait(timeout=6.0):
+                    return
+                # At +0.90s, append both prior-turn events in one write so they share a drain batch.
+                time.sleep(0.90)
                 with open(p, "ab") as f:
                     f.write((
                         json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t-prior"}}) + "\n"
                         + json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t-prior"}}) + "\n"
                     ).encode("utf-8"))
                     f.flush()
-                # At +0.48s (< 0.20 + 0.40 = 0.60s, but > 0.40s from t=0!), target starts & finishes!
-                time.sleep(0.28)
+                # At +2.00s, the 1.55s initial deadline has passed and the refreshed deadline is at +2.45s.
+                time.sleep(1.10)
                 with open(p, "ab") as f:
                     f.write((
                         json.dumps({
@@ -1394,10 +1428,15 @@ class TestRound3AdversarialFixes(unittest.TestCase):
                     ).encode("utf-8"))
                     f.flush()
 
-            threading.Thread(target=write_sequence, daemon=True).start()
+            writer = threading.Thread(target=write_sequence)
+            writer.start()
             try:
-                status = follower.wait_for_terminal(st, timeout_sec=3.0, start_timeout_sec=0.40, queued_msg_id="msg-b")
+                status = follower.wait_for_terminal(
+                    st, timeout_sec=6.0, start_timeout_sec=1.55,
+                    queued_msg_id="msg-b", on_wait=ready.set,
+                )
             finally:
+                writer.join()
                 follower.close()
             self.assertEqual(status, "task_complete")
 
