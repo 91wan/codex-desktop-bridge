@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.5.0
+
+- Surface async and blocking Codex question cards in live status. Dispatch and watch pause with exit 9 and preserve the in-flight checkpoint.
+- Add answer-question with an optional trusted PostToolUse hook for active async turns and native queue fallback for verified idle turns.
+- Package both question hook templates while retaining copy upgrades from verified earlier releases.
+
 ## [2.4.0]
 
 - Add the Antigravity App side pane and full-page defaults panel with a bundled, offline-capable UI.

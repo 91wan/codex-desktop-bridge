@@ -160,6 +160,12 @@ Antigravity 会检查就绪状态，创建并绑定 Desktop 聊天、派发 Mark
     bridge gc --project example-project --older-than-days 30
     ```
 
+### v2.5.0 问题卡片
+
+`dispatch` 和 `watch` 发现正在观察的轮次有待回答的问题时，以退出码 `9` 暂停，侧栏显示 🟡，并保留在途轮次和检查点。用 `status --project PROJECT --json` 查看 `pending_questions`。
+
+异步问题可用 `answer-question --project PROJECT --call-id CALL_ID --answer TEXT --watch --json` 提交回答。启用并信任选配的 `PostToolUse` hook 后，可在当前轮次内交付回答。阻塞式问题请在 Codex Desktop 回答，再按回执中的命令继续观察。[可选问题回复 hook](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md#optional-posttooluse-question-reply)
+
 ### Antigravity 的 Codex 默认值面板
 
 使用 Antigravity App v2.34.0 或更高版本，在右侧面板的 Plugins 菜单打开 **Codex Defaults**，或在左侧栏的 Plugins 打开全页视图 **Codex Bridge**。在会话中调用 `open_codex_defaults` 也可打开右侧面板。选择模型、推理强度和工作流配置后，点击 **Save Defaults**。每次保存时，Codex TOML 同步选项都从未勾选状态开始。点击 **Reset Overrides** 并确认后，Bridge 会移除覆盖值，恢复使用 Codex 默认值及内置工作流配置。

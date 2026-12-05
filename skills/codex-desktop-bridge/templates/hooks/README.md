@@ -35,3 +35,12 @@ The app-server from Desktop's `codex-cli 0.173.0-alpha.4.1` was exercised with a
 | Additional trusted handler | It rewrote an approved MCP path after the guard ran. The tool received the rewritten path. |
 | Direct `mcpServer/tool/call` app-server request | The MCP marker was written without a PreToolUse dispatch. |
 | Structured Git and inline upload fixtures | The trusted Git fixture withheld its execution marker when the checked-out ref changed after hook approval. An inline text call reached its fixture. A call with a substituted attachment source was blocked before reaching it. |
+
+
+## Optional PostToolUse question reply
+
+Codex Desktop discovers user-level hooks from `~/.codex/hooks.json` in **Settings → Hooks**. Copy `question_reply.py` to an operator-controlled directory and merge the `PostToolUse` entry from `question-hooks.example.json` into the existing configuration. Replace the placeholders with canonical absolute paths for Python 3.10+ and the script. Keep the `-I` flag, async setting, and 600-second host timeout. Review and explicitly trust the definition in Desktop. Bridge installation leaves user hook configuration alone.
+
+The handler only serves `request_user_input_async` in a uniquely bound Bridge session. For a nondefault Bridge runtime, add `--bridges-dir` with the canonical runtime path to the hook command. It checks the binding, transcript, turn, call ID, and private reply files. It waits for up to 540 seconds by default and bounds `--wait-timeout` to 1–590 seconds. A manual Desktop reply, an ended turn, an invalidated transcript, or the timeout suppresses output. The acknowledgment records that the hook emitted an answer for Codex to drain. The matching developer message in the rollout confirms injection.
+
+Use `bridge.py answer-question --project PROJECT --call-id CALL_ID --answer TEXT --watch --json` to submit a reply. If the receipt says `active_turn_file_only`, check hook trust or answer directly in Desktop. Answer blocking questions in Desktop.

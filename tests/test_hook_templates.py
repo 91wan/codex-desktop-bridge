@@ -1,4 +1,4 @@
-"""Contract tests for the standalone, manually activated PreToolUse assets."""
+"""Contract tests for the standalone, manually activated Codex hook assets."""
 
 import copy
 import json
@@ -67,6 +67,7 @@ class HookTemplateTests(unittest.TestCase):
     def test_exact_assets_and_handler(self):
         self.assertEqual({file.name for file in ASSETS.iterdir()}, {
             "README.md", "hooks.example.json", "guard.py", "guard-policy.example.json",
+            "question_reply.py", "question-hooks.example.json",
         })
         self.assertEqual(json.loads((ASSETS / "hooks.example.json").read_bytes()), {
             "hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{
@@ -80,6 +81,14 @@ class HookTemplateTests(unittest.TestCase):
             "upload_tools": [], "deny_literals": [], "deny_regex": [],
         })
         self.check(2, b"read_only.tool")
+
+    def test_optional_async_question_hook_example(self):
+        self.assertEqual(json.loads((ASSETS / "question-hooks.example.json").read_bytes()), {
+            "hooks": {"PostToolUse": [{"matcher": "^request_user_input_async$", "hooks": [{
+                "type": "command", "command": "/absolute/python3 -I /absolute/question_reply.py",
+                "timeout": 600, "async": True,
+            }]}]},
+        })
 
     def test_read_only_requires_exact_tool_and_arguments(self):
         self.policy["read_tools"] = [

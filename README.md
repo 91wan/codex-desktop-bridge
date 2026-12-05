@@ -162,6 +162,12 @@ Antigravity checks readiness, creates and binds the Desktop chat, dispatches Mar
     bridge gc --project example-project --older-than-days 30
     ```
 
+### Question cards in v2.5.0
+
+Live `dispatch` and `watch` pause with exit `9` and a 🟡 sidebar badge when the watched turn has an unanswered question. The in-flight round and checkpoint remain available. Use `status --project PROJECT --json` to read `pending_questions`.
+
+Submit an async answer with `answer-question --project PROJECT --call-id CALL_ID --answer TEXT --watch --json`. A trusted optional `PostToolUse` hook can deliver the answer during the active turn. Answer blocking questions in Codex Desktop and use the receipt's watch command to resume. See the [optional question reply hook](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md#optional-posttooluse-question-reply).
+
 ### Codex Defaults panel in Antigravity
 
 In Antigravity App v2.34.0 or later, open **Codex Defaults** from the side panel Plugins menu or **Codex Bridge** from Plugins in the left sidebar. In a conversation, call `open_codex_defaults` to open the side pane. Change the model, reasoning effort, and workflow profile, then select **Save Defaults**. Each save starts with Codex TOML sync unchecked. Confirm **Reset Overrides** to remove the Bridge values and fall back to Codex and the built-in workflow profile.
@@ -391,6 +397,12 @@ Antigravity 会检查就绪状态，创建并绑定 Desktop 聊天、派发 Mark
     bridge unbind --project example-project
     bridge gc --project example-project --older-than-days 30
     ```
+
+### v2.5.0 问题卡片
+
+`dispatch` 和 `watch` 发现正在观察的轮次有待回答的问题时，以退出码 `9` 暂停，侧栏显示 🟡，并保留在途轮次和检查点。用 `status --project PROJECT --json` 查看 `pending_questions`。
+
+异步问题可用 `answer-question --project PROJECT --call-id CALL_ID --answer TEXT --watch --json` 提交回答。启用并信任选配的 `PostToolUse` hook 后，可在当前轮次内交付回答。阻塞式问题请在 Codex Desktop 回答，再按回执中的命令继续观察。[可选问题回复 hook](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md#optional-posttooluse-question-reply)
 
 ### Antigravity 的 Codex 默认值面板
 

@@ -27,6 +27,7 @@ MANIFEST_PATH = Path("plugin.json")
 FIRST_HOOK_VERSION = (2, 3, 0)
 FIRST_PROFILES_REF_VERSION = (2, 3, 2)
 FIRST_MCP_APP_VERSION = (2, 4, 0)
+FIRST_QUESTION_HOOK_VERSION = (2, 5, 0)
 MCP_DIR = Path("mcp")
 MCP_CONFIG = Path("mcp_config.json")
 HISTORICAL_VERSIONS = {(2, 0, 0), (2, 0, 1), (2, 1, 0), *((2, 2, patch) for patch in range(7))}
@@ -60,6 +61,8 @@ PAYLOAD = {
                     "hooks.example.json": None,
                     "guard.py": None,
                     "guard-policy.example.json": None,
+                    "question_reply.py": None,
+                    "question-hooks.example.json": None,
                 },
             },
         },
@@ -124,6 +127,9 @@ def read_tree(fd, allowed, path, *, exact, version):
             allowed = {name: subtree for name, subtree in allowed.items() if name != PROFILES_REF.name}
         elif guides != {PROFILES_REF.name}:
             raise ValueError("Expected the workflow profiles guide at its exact payload path")
+    if path == HOOK_PATH and version < FIRST_QUESTION_HOOK_VERSION:
+        question_files = {"question_reply.py", "question-hooks.example.json"}
+        allowed = {name: subtree for name, subtree in allowed.items() if name not in question_files}
     if (exact or path == HOOK_PATH) and set(os.listdir(fd)) != set(allowed):
         raise ValueError(f"Unexpected or missing files at {path}")
     for name, subtree in allowed.items():
@@ -141,6 +147,13 @@ def read_tree(fd, allowed, path, *, exact, version):
                     raise ValueError("The MCP server configuration requires a nonempty mcpServers object")
             if child.parent == MCP_DIR and not data.decode("utf-8").strip():
                 raise ValueError(f"The MCP App file at {child} is empty")
+            if child.parent == HOOK_PATH and version >= FIRST_QUESTION_HOOK_VERSION:
+                if not data.decode("utf-8").strip():
+                    raise ValueError(f"The hook template at {child} is empty")
+                if name == "question-hooks.example.json":
+                    config = json.loads(data, object_pairs_hook=unique_object, parse_constant=reject_json_constant)
+                    if not isinstance(config, dict) or not isinstance(config.get("hooks"), dict):
+                        raise ValueError("The question hook template requires a hooks object")
             yield child, data
         else:
             with open_directory(name, fd) as child_fd:

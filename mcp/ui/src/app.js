@@ -2,7 +2,7 @@ import {
   App, applyDocumentTheme, applyHostStyleVariables, applyHostFonts,
 } from "@modelcontextprotocol/ext-apps/app-with-deps";
 
-const app = new App({ name: "Codex Bridge Defaults", version: "2.4.0" });
+const app = new App({ name: "Codex Bridge Defaults", version: "2.5.0" });
 const byId = (id) => document.getElementById(id);
 const fieldNames = ["model", "thinking", "default_profile"];
 const sources = {

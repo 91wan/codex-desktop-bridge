@@ -32,7 +32,7 @@ SKILL_PATH = Path("skills") / BRAND
 TEMPLATES = {"design_task.md", "impl_task.md", "review_task.md", "report_template.md"}
 PROFILE_TEMPLATE = SKILL_PATH / "templates" / "profiles" / "pr-review-loop.md"
 HOOK_DIR = SKILL_PATH / "templates" / "hooks"
-HOOK_FILES = {HOOK_DIR / name for name in ("README.md", "hooks.example.json", "guard.py", "guard-policy.example.json")}
+GUARD_FILES = {HOOK_DIR / name for name in ("README.md", "hooks.example.json", "guard.py", "guard-policy.example.json")}
 HISTORICAL_PLUGIN_FILES = {
     Path("plugin.json"), Path("assets/logo.svg"), Path("LICENSE"),
     Path("README.md"), Path("README.zh-CN.md"), SKILL_PATH / "SKILL.md",
@@ -42,10 +42,13 @@ HISTORICAL_PLUGIN_FILES = {
     PROFILE_TEMPLATE,
 }
 PROFILES_GUIDE = SKILL_PATH / "references" / "profiles.md"
-HOOK_PLUGIN_FILES = HISTORICAL_PLUGIN_FILES | HOOK_FILES
+QUESTION_HOOK_FILES = {HOOK_DIR / name for name in ("question_reply.py", "question-hooks.example.json")}
+HOOK_FILES = GUARD_FILES | QUESTION_HOOK_FILES
+HOOK_PLUGIN_FILES = HISTORICAL_PLUGIN_FILES | GUARD_FILES
 PROFILE_PLUGIN_FILES = HOOK_PLUGIN_FILES | {PROFILES_GUIDE}
 MCP_FILES = {Path("mcp_config.json"), Path("mcp/server.py"), Path("mcp/app.html")}
-PLUGIN_FILES = PROFILE_PLUGIN_FILES | MCP_FILES
+MCP_PLUGIN_FILES = PROFILE_PLUGIN_FILES | MCP_FILES
+PLUGIN_FILES = MCP_PLUGIN_FILES | QUESTION_HOOK_FILES
 HISTORICAL_LAYOUTS = [("2.0.0", HISTORICAL_PLUGIN_FILES - {PROFILE_TEMPLATE})] + [
     (version, HISTORICAL_PLUGIN_FILES) for version in (
         "2.0.0", "2.0.1", "2.1.0", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.2.4", "2.2.5", "2.2.6",
@@ -163,7 +166,7 @@ class ReleaseLayoutTests(unittest.TestCase):
             manifest["description"],
             "Orchestrate and review tasks in live Codex Desktop chats from Antigravity via codex queue and macOS kqueue.",
         )
-        self.assertEqual(manifest["version"], "2.4.0")
+        self.assertEqual(manifest["version"], "2.5.0")
         self.assertEqual(manifest["author"], {"name": "91wan", "url": "https://github.com/91wan"})
         self.assertEqual(manifest["homepage"], PROJECT_URL)
         self.assertEqual(manifest["repository"], PROJECT_URL)
@@ -357,7 +360,7 @@ class ReleaseLayoutTests(unittest.TestCase):
                     )
                     self.assertEqual(run.returncode, 0, run.stderr)
                 wheel, = wheels.glob("*.whl")
-                self.assertTrue(wheel.name.startswith("codex_desktop_bridge-2.4.0-"))
+                self.assertTrue(wheel.name.startswith("codex_desktop_bridge-2.5.0-"))
                 with zipfile.ZipFile(wheel) as archive:
                     metadata, = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
                     self.assertIn(f"Version: {manifest['version']}", archive.read(metadata).decode("utf-8").splitlines())
@@ -500,7 +503,7 @@ class InstallerTests(unittest.TestCase):
                         result = self.install()
                         self.assertEqual(result.returncode, 0, result.stderr)
                         data = json.loads((self.target / "plugin.json").read_bytes())
-                        self.assertEqual(data["version"], "2.4.0")
+                        self.assertEqual(data["version"], "2.5.0")
                         self.assertIs(data["disabled"], True)
                         self.assertEqual({p.relative_to(self.target) for p in self.target.rglob("*") if p.is_file()},
                                          PLUGIN_FILES)
@@ -522,12 +525,33 @@ class InstallerTests(unittest.TestCase):
                 self.assert_copy_upgrade_with_full_hooks(version, PROFILE_PLUGIN_FILES)
                 shutil.rmtree(self.target)
 
+    def test_copy_upgrade_from_v240_with_mcp_app(self):
+        self.assert_copy_upgrade_with_full_hooks("2.4.0", MCP_PLUGIN_FILES)
+
+    def test_question_hook_layout_rejects_mixed_or_malformed_copies(self):
+        for version, files, malformed in (
+            ("2.3.3", PROFILE_PLUGIN_FILES | QUESTION_HOOK_FILES, None),
+            ("2.4.0", PLUGIN_FILES, None),
+            ("2.5.0", PLUGIN_FILES - {HOOK_DIR / "question_reply.py"}, None),
+            ("2.5.0", PLUGIN_FILES, (HOOK_DIR / "question_reply.py", b"")),
+            ("2.5.0", PLUGIN_FILES, (HOOK_DIR / "question-hooks.example.json", b"invalid JSON")),
+        ):
+            with self.subTest(version=version, malformed=malformed):
+                self.fixture_layout(self.target, version, files)
+                if malformed is not None:
+                    relative, data = malformed
+                    (self.target / relative).write_bytes(data)
+                self.assertNotEqual(self.install().returncode, 0)
+                self.assertNotEqual(self.install("--uninstall").returncode, 0)
+                self.assertTrue(self.target.is_dir())
+                shutil.rmtree(self.target)
+
     def assert_copy_upgrade_with_full_hooks(self, version, fixture_files=HOOK_PLUGIN_FILES):
         self.fixture_layout(self.target, version, fixture_files)
         self.assertEqual((self.target / PROFILES_GUIDE).exists(), PROFILES_GUIDE in fixture_files)
         installed_bridge = self.target / SKILL_PATH / "bridge.py"
         prior = f'BRIDGE_VERSION = "{version}"'.encode()
-        installed_bridge.write_bytes(installed_bridge.read_bytes().replace(b'BRIDGE_VERSION = "2.4.0"', prior))
+        installed_bridge.write_bytes(installed_bridge.read_bytes().replace(b'BRIDGE_VERSION = "2.5.0"', prior))
         self.assertIn(prior, installed_bridge.read_bytes())
         older_assets = [SKILL_PATH / "bridge.py", HOOK_DIR / "README.md"]
         if PROFILES_GUIDE in fixture_files:
@@ -538,7 +562,7 @@ class InstallerTests(unittest.TestCase):
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
         manifest = json.loads((self.target / "plugin.json").read_bytes())
-        self.assertEqual(manifest["version"], "2.4.0")
+        self.assertEqual(manifest["version"], "2.5.0")
         self.assertIs(manifest["disabled"], True)
         self.assertEqual({p.relative_to(self.target) for p in self.target.rglob("*") if p.is_file()}, PLUGIN_FILES)
         for path in PLUGIN_FILES - {Path("plugin.json")}:
@@ -655,7 +679,7 @@ class InstallerTests(unittest.TestCase):
                 if os.path.lexists(path):
                     path.unlink()
                 path.write_bytes(original)
-                self.fixture_layout(self.target, "2.4.0", PLUGIN_FILES)
+                self.fixture_layout(self.target, "2.5.0", PLUGIN_FILES)
                 replace(self.target / relative, malformed)
                 self.assertNotEqual(self.install().returncode, 0)
                 self.assertNotEqual(self.install("--uninstall").returncode, 0)
@@ -738,7 +762,7 @@ class InstallerTests(unittest.TestCase):
         self.fixture_layout(old_source, "2.2.6", HISTORICAL_PLUGIN_FILES)
         denied = self.install("--source", str(old_source))
         self.assertNotEqual(denied.returncode, 0)
-        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.4.0")
+        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.5.0")
 
     def test_historical_installer_refuses_direct_copy_downgrade(self):
         previous = subprocess.run(["git", "show", f"{PREVIOUS_RELEASE}:scripts/install.sh"], cwd=ROOT, capture_output=True)
@@ -758,7 +782,7 @@ class InstallerTests(unittest.TestCase):
         blocked = downgrade()
         self.assertNotEqual(blocked.returncode, 0)
         self.assertIn("Unexpected or missing files", blocked.stderr)
-        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.4.0")
+        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.5.0")
         self.assertEqual(self.install("--uninstall").returncode, 0)
         installed = downgrade()
         self.assertEqual(installed.returncode, 0, installed.stderr)

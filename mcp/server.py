@@ -13,7 +13,7 @@ import time
 import unicodedata
 
 
-VERSION = "2.4.0"
+VERSION = "2.5.0"
 APP_DIR = Path(__file__).resolve().parent
 BRIDGE_PY = APP_DIR.parent / "skills" / "codex-desktop-bridge" / "bridge.py"
 LINE_LIMIT = 1024 * 1024

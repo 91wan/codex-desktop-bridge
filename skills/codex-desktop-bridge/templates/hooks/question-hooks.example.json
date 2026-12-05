@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "^request_user_input_async$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/python3 -I /absolute/question_reply.py",
+            "timeout": 600,
+            "async": true
+          }
+        ]
+      }
+    ]
+  }
+}

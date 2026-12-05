@@ -3670,8 +3670,8 @@ class TestReconcile(unittest.TestCase):
             + b"k" * 512 + br'\u0061":1}}' + b"\n",
             "structural budget": b'{' + tool + b',"extra":[' + b"0," * (bridge.APP_SERVER_LINE_LIMIT // 2)
             + b"0]}\n",
-            "nesting budget": head + tool + b',"extra":' + b"[" * bridge._ROLLOUT_AUDIT_DEPTH_LIMIT + b"]"
-            * bridge._ROLLOUT_AUDIT_DEPTH_LIMIT + b"}\n",
+            "nesting budget": head + tool + b',"extra":' + b"[" * bridge._question_wire()._ROLLOUT_AUDIT_DEPTH_LIMIT + b"]"
+            * bridge._question_wire()._ROLLOUT_AUDIT_DEPTH_LIMIT + b"}\n",
             "injected constant": head + tool + b',"other":NaN}\n',
             "invalid escape": b'{"padding":"' + long + br'\u12w4",' + tool + b"}\n",
             "invalid UTF-8": b'{"padding":"' + long + b'\xff",' + tool + b"}\n",
