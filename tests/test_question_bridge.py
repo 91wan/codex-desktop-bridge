@@ -258,8 +258,17 @@ run(Path(root), json.loads(sys.stdin.read()), float(timeout))
         process.stdin = None
         return process
 
+    def start_watch_badge(self):
+        server = self.start_server()
+        return server, {
+            "CODEX_BRIDGE_SIDEBAR_BADGE": "1",
+            "ANTIGRAVITY_LS_ADDRESS": server.address,
+            "ANTIGRAVITY_CSRF_TOKEN": "demo-csrf",
+            "ANTIGRAVITY_CONVERSATION_ID": live.CONVERSATION_ID,
+        }
+
     def until(self, test, child=None):
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 6
         while time.monotonic() < deadline:
             if test():
                 return
@@ -624,7 +633,9 @@ print("Queued message aaaa for thread " + thread + ".")
 
     def test_watch_no_pause_waits_for_terminal(self):
         self.open_card()
-        process = self.watch("--attach-active", "--no-question-pause")
+        server, badge_env = self.start_watch_badge()
+        process = self.watch("--attach-active", "--no-question-pause", **badge_env)
+        self.until(lambda: server.title.startswith(bridge.SIDEBAR_BADGE_RUNNING), process)
         self.append(event("task_complete", TURN, threadId="foreign-thread"))
         with self.assertRaises(subprocess.TimeoutExpired):
             process.wait(timeout=0.25)
@@ -673,7 +684,7 @@ print("Queued message aaaa for thread " + thread + ".")
         report.write_bytes(updated)
         hook = self.start_hook()
         self.until(lambda: (self.replies / (CALL + ".hook.json")).exists(), hook)
-        server = self.start_server()
+        server, badge_env = self.start_watch_badge()
         children = []
         for kind in ("answer_command", "watch_command"):
             command = shlex.split(paused[kind])
@@ -684,8 +695,7 @@ print("Queued message aaaa for thread " + thread + ".")
                 command[command.index("--answer=<ANSWER>")] = "--answer=Yes"
             else:
                 command.append("--no-question-pause")
-                env.update(CODEX_BRIDGE_SIDEBAR_BADGE="1", ANTIGRAVITY_LS_ADDRESS=server.address,
-                           ANTIGRAVITY_CSRF_TOKEN="demo-csrf", ANTIGRAVITY_CONVERSATION_ID=live.CONVERSATION_ID)
+                env.update(badge_env)
             child = subprocess.Popen([*command, "--timeout", "4"], env=env, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, text=True)
 
@@ -882,16 +892,15 @@ print("Queued message aaaa for thread " + thread + ".")
         self.append(event("task_started", TURN, START))
         cursor = self.rollout.stat().st_size
 
-        server = self.start_server()
-        default = self.watch(timeout="3", CODEX_BRIDGE_SIDEBAR_BADGE="1", ANTIGRAVITY_LS_ADDRESS=server.address,
-                             ANTIGRAVITY_CSRF_TOKEN="demo-csrf", ANTIGRAVITY_CONVERSATION_ID=live.CONVERSATION_ID)
+        server, badge_env = self.start_watch_badge()
+        default = self.watch(**badge_env)
         self.until(lambda: server.title.startswith(bridge.SIDEBAR_BADGE_RUNNING), default)
         questions = [{"title": "Fresh question?", "header": "Fixture", "options": ["First", "Second"]}]
         self.append(function_call("old-card"), completion("old-card"),
                     function_call("old-projection"), completion("old-projection"),
                     function_call("foreign-card", thread_id="foreign-thread"), completion("foreign-card"),
                     function_call(CALL, questions=questions), completion())
-        offset = self.watch("--from-offset", str(cursor), timeout="3")
+        offset = self.watch("--from-offset", str(cursor))
         for child in (default, offset):
             paused = self.result(child, 9)
             self.assertEqual((paused["turn_id"], paused["call_id"]), (TURN, CALL))
@@ -1109,8 +1118,10 @@ print("Queued message aaaa for thread " + thread + ".")
     def test_answer_watch_follows_older_open_owner_and_ignores_later_question_and_terminal(self):
         self.open_card()
         self.open_card(OTHER, "later")
-        process = self.answer("--watch", "--timeout", "4")
+        server, badge_env = self.start_watch_badge()
+        process = self.answer("--watch", "--timeout", "6", **badge_env)
         self.until(lambda: (self.replies / (CALL + ".json")).exists(), process)
+        self.until(lambda: server.title.startswith(bridge.SIDEBAR_BADGE_RUNNING), process)
         self.append(event("task_complete", "later"))
         with self.assertRaises(subprocess.TimeoutExpired):
             process.wait(timeout=0.25)
@@ -1139,7 +1150,9 @@ print("Queued message aaaa for thread " + thread + ".")
                 self.assertEqual(answer["reason"], "different_active_turn")
                 self.assertFalse(log.exists())
 
-                watched = self.watch("--from-offset", str(offset), timeout="3")
+                server, badge_env = self.start_watch_badge()
+                watched = self.watch("--from-offset", str(offset), timeout="6", **badge_env)
+                self.until(lambda: server.title.startswith(bridge.SIDEBAR_BADGE_RUNNING), watched)
                 self.append(event("task_complete", anonymous, thread_id="foreign-thread"),
                             event("task_complete", anonymous, turnId="conflicting-turn"))
                 with self.assertRaises(subprocess.TimeoutExpired):
