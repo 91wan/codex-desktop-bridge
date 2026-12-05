@@ -1,0 +1,130 @@
+:root {
+  color-scheme: light dark;
+  --panel: var(--color-background-secondary, light-dark(#f5f7fa, #1c222b));
+  --inset: var(--color-background-tertiary, light-dark(#eef1f6, #262e3b));
+  --text: var(--color-text-primary, light-dark(#18212e, #eef2f8));
+  --muted: var(--color-text-secondary, light-dark(#4b596a, #aebacc));
+  --border: var(--color-border-primary, light-dark(#c2cad6, #475365));
+  --subtle: var(--color-border-secondary, light-dark(#dbe1e9, #364153));
+  --ring: var(--color-ring-primary, light-dark(#2255af, #9dbbff));
+  --success: var(--color-text-success, light-dark(#17613e, #92dab4));
+  --warning: var(--color-text-warning, light-dark(#744b02, #f0cd8b));
+  --danger: var(--color-text-danger, light-dark(#9d2b32, #ffabae));
+  --radius: var(--border-radius-md, 8px);
+  --small-radius: var(--border-radius-sm, 5px);
+  font: 14px/1.45 var(--font-sans, system-ui, sans-serif);
+  color: var(--text);
+  background: var(--color-background-primary, light-dark(#fff, #151a22));
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+[hidden] { display: none !important; }
+main {
+  max-width: 720px;
+  margin-inline: auto;
+  padding: clamp(14px, 4vw, 32px);
+}
+.panel-header, .actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.panel-header { justify-content: space-between; margin-bottom: 16px; }
+h1 { margin: 0; font-size: clamp(22px, 4vw, 27px); letter-spacing: -.025em; }
+h2 { margin: 0; font-size: 18px; }
+.pill, .badge {
+  display: inline-block;
+  border: 1px solid var(--subtle);
+  border-radius: 999px;
+  background: var(--panel);
+  padding: 2px 8px;
+  margin: 0;
+  font-size: .82rem;
+  color: var(--muted);
+}
+.pill[data-live="true"] { color: var(--success); }
+.pill[data-live="false"] { color: var(--warning); }
+.summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr));
+  margin: 0 0 18px;
+  padding: 2px 12px;
+  border: 1px solid var(--subtle);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+.summary > div { padding: 8px 4px; min-width: 0; }
+.summary dt { color: var(--muted); font-size: .82rem; }
+.summary dd { margin: 2px 0 0; overflow-wrap: anywhere; }
+.summary .value, .preview { font-family: var(--font-mono, ui-monospace, monospace); }
+.summary .badge { margin-inline-start: 6px; vertical-align: 1px; }
+fieldset { border: 0; padding: 0; margin: 0; min-inline-size: 0; }
+.field { margin-bottom: 15px; }
+.field label { display: block; font-weight: 620; }
+.hint { margin: 3px 0 6px; color: var(--muted); font-size: .88rem; }
+select, input[type="text"], button {
+  font: inherit;
+  color: var(--text);
+  border: 1px solid var(--border);
+  background: var(--panel);
+  border-radius: var(--small-radius);
+  min-height: 36px;
+}
+select, input[type="text"] { width: 100%; padding: 6px 9px; }
+.custom { margin-top: 8px; }
+.custom input { margin-top: 4px; }
+.check, .field .check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-weight: 400;
+  margin-top: 8px;
+}
+.check input { margin: 3px 0 0; width: 16px; height: 16px; flex: none; accent-color: var(--ring); }
+.preview {
+  margin: 6px 0 0;
+  padding: 7px 9px;
+  color: var(--muted);
+  background: var(--panel);
+  border: 1px solid var(--subtle);
+  border-radius: var(--small-radius);
+  font-size: .85rem;
+  overflow-wrap: anywhere;
+}
+.sync {
+  padding: 10px 0 14px;
+  margin: 0 0 12px;
+  border-top: 1px solid var(--subtle);
+  border-bottom: 1px solid var(--subtle);
+}
+button { padding: 5px 10px; }
+button:enabled { cursor: pointer; }
+button:enabled:hover { background: var(--inset); }
+button.primary {
+  background: light-dark(#224ea2, #a9c3ff);
+  border-color: transparent;
+  color: light-dark(#fff, #11234a);
+  font-weight: 650;
+}
+button.primary:enabled:hover { background: light-dark(#1a3e84, #c2d3ff); }
+button.danger { color: var(--danger); }
+:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+:disabled { opacity: .65; }
+.share { margin-top: 10px; }
+.banner, #warnings { margin: 0 0 12px; overflow-wrap: anywhere; }
+.banner:empty { margin: 0; }
+#status { color: var(--success); }
+#error { color: var(--danger); white-space: pre-wrap; }
+#recovery { color: var(--warning); white-space: pre-wrap; }
+#warnings { color: var(--warning); padding-inline-start: 20px; }
+progress { display: block; margin: 0 0 12px; width: 100%; height: 5px; }
+dialog {
+  width: min(380px, calc(100% - 28px));
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+  color: var(--text);
+  padding: 18px;
+}
+dialog::backdrop { background: rgb(0 0 0 / 45%); }

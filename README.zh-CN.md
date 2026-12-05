@@ -160,18 +160,38 @@ Antigravity 会检查就绪状态，创建并绑定 Desktop 聊天、派发 Mark
     bridge gc --project example-project --older-than-days 30
     ```
 
+### Antigravity 的 Codex 默认值面板
+
+使用 Antigravity App v2.34.0 或更高版本，在右侧面板的 Plugins 菜单打开 **Codex Defaults**，或在左侧栏的 Plugins 打开全页视图 **Codex Bridge**。在会话中调用 `open_codex_defaults` 也可打开右侧面板。选择模型、推理强度和工作流配置后，点击 **Save Defaults**。每次保存时，Codex TOML 同步选项都从未勾选状态开始。点击 **Reset Overrides** 并确认后，Bridge 会移除覆盖值，恢复使用 Codex 默认值及内置工作流配置。
+
+Antigravity App 对会话模型隐藏仅供面板调用的工具。刷新、保存和重置直接调用 Bridge，无需消耗模型轮次。宿主支持时，**Share Summary with Chat** 可将当前生效默认值的来源加入会话。Antigravity CLI 将同一 MCP 服务器的工具作为纯文本工具使用，忽略仅供面板使用的可见性标记，且不显示可视化面板。[Antigravity MCP Apps 官方文档](https://antigravity.google/docs/mcp-apps/)
+
+面板将每次 Bridge 子进程的标准输出限制在 512 KiB。配置列表响应超限时，面板显示警告，其他默认值仍可用。模型目录响应超限时，面板会提示无法核实默认值。工具结果达到 1 MiB 时会返回简短错误，可先刷新再继续修改。
+
+已打包面板运行时需要 Python 3.10+ 和宿主内的浏览视图。Node.js 仅用于重建单文件 HTML。在仓库根目录运行以下命令。
+
+```bash
+npm ci --prefix mcp/ui
+node mcp/ui/build.mjs
+node mcp/ui/build.mjs --check
+```
+
 ### 启动默认值与模型列表
 
 ```bash
 codex-desktop-bridge config show --json
 codex-desktop-bridge models --json
+codex-desktop-bridge profiles --json
 codex-desktop-bridge config set --model MODEL --thinking EFFORT
 codex-desktop-bridge config unset --thinking
+codex-desktop-bridge config set --model MODEL --unset thinking
 ```
 
 直接创建聊天时，模型和推理强度分别按命令行参数、Bridge 默认值、Codex 默认值的顺序确定。JSON 回执提供请求值、实测值和来源。需要写回所选 Codex 主目录的 TOML 顶层默认值时，给 `config set` 加 `--sync-codex-config`。模型目录在临时工作目录中执行只读查询。Codex 启动时可能在所选账户目录中初始化自己的文件。
 
 ### 工作流配置与派发预览
+
+`bridge.py profiles --json` 列出内置和自定义工作流配置、校验结果及可选的单行指令。回执会省略配置正文。发现过程统计目录中的所有条目，包括非 Markdown 文件。遇到第 4,097 个目录条目或第 257 个 Markdown 候选时，立即停止，仅返回内置配置并给出警告。自定义条目的序列化体积超过 256 KiB 时也采用同样的处理方式。配置文件存在性检查单独验证文件及其结构。配置命令仍可读取、更换或清除已选用的自定义配置。
 
 新轮次依次采用 `--profile NAME`、`bind --default-profile NAME` 设置的项目默认值、`config set --default-profile NAME` 设置的 Bridge 全局默认值及内置默认值。已准备的轮次继续使用已固定的配置。内置 `default` 沿用标准模式指令，`pr-review-loop` 提供隔离工作树、独立审查和测试证据的流程。自定义配置用 UTF-8 Markdown 编写，最大 64 KiB，保存在所选运行目录的 `$CODEX_DESKTOP_BRIDGE_HOME/profiles/NAME.md`。
 

@@ -1,0 +1,10 @@
+{
+  "name": "codex-desktop-bridge-ui",
+  "version": "2.4.0",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "2.0.4",
+    "esbuild": "0.25.4"
+  }
+}

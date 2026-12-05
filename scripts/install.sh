@@ -26,6 +26,9 @@ HOOK_PATH = TEMPLATE_PATH / "hooks"
 MANIFEST_PATH = Path("plugin.json")
 FIRST_HOOK_VERSION = (2, 3, 0)
 FIRST_PROFILES_REF_VERSION = (2, 3, 2)
+FIRST_MCP_APP_VERSION = (2, 4, 0)
+MCP_DIR = Path("mcp")
+MCP_CONFIG = Path("mcp_config.json")
 HISTORICAL_VERSIONS = {(2, 0, 0), (2, 0, 1), (2, 1, 0), *((2, 2, patch) for patch in range(7))}
 MANIFEST_KEYS = {
     "name", "displayName", "description", "version", "author", "homepage",
@@ -38,6 +41,8 @@ PAYLOAD = {
     "README.md": None,
     "README.zh-CN.md": None,
     "assets": {"logo.svg": None},
+    "mcp_config.json": None,
+    "mcp": {"server.py": None, "app.html": None},
     "skills": {
         NAME: {
             "SKILL.md": None,
@@ -87,6 +92,22 @@ def file_snapshot(fd, name):
 
 
 def read_tree(fd, allowed, path, *, exact, version):
+    if path == Path():
+        mcp_names = {MCP_CONFIG.name, MCP_DIR.name}
+        present = {name for name in os.listdir(fd) if name.casefold() in mcp_names}
+        if version < FIRST_MCP_APP_VERSION:
+            if present:
+                raise ValueError("Earlier package contains an unexpected MCP App layout")
+            allowed = {name: subtree for name, subtree in allowed.items() if name not in mcp_names}
+        elif present != mcp_names:
+            raise ValueError("Expected the MCP App at its exact payload paths")
+    if path == MCP_DIR:
+        # Development sources can include UI build inputs. Copies contain only the payload.
+        entries = set(os.listdir(fd))
+        if not exact:
+            entries.discard("ui")
+        if entries != set(allowed):
+            raise ValueError(f"Unexpected or missing MCP App files at {path}")
     if path == TEMPLATE_PATH and version < FIRST_HOOK_VERSION:
         entries = set(os.listdir(fd))
         if "hooks" in entries:
@@ -113,6 +134,13 @@ def read_tree(fd, allowed, path, *, exact, version):
             data, _ = file_snapshot(fd, name)
             if child == PROFILES_REF and not data.decode("utf-8").strip():
                 raise ValueError("The workflow profiles guide is empty")
+            if child == MCP_CONFIG:
+                config = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object,
+                                    parse_constant=reject_json_constant)
+                if not isinstance(config, dict) or not isinstance(config.get("mcpServers"), dict) or not config["mcpServers"]:
+                    raise ValueError("The MCP server configuration requires a nonempty mcpServers object")
+            if child.parent == MCP_DIR and not data.decode("utf-8").strip():
+                raise ValueError(f"The MCP App file at {child} is empty")
             yield child, data
         else:
             with open_directory(name, fd) as child_fd:
@@ -124,6 +152,10 @@ def unique_object(pairs):
     if len(result) != len(pairs):
         raise ValueError("Package manifest contains a duplicate field")
     return result
+
+
+def reject_json_constant(value):
+    raise ValueError(f"Invalid JSON constant: {value}")
 
 
 def parse_manifest(data, *, allow_previous):
@@ -322,6 +354,7 @@ def main():
                             output = replacement / path
                             output.parent.mkdir(parents=True, exist_ok=True)
                             output.write_bytes(data)
+                        read_package(NAME, stage_fd, exact=True)
                     check_target(plugins, parent_fd, original, installed)
                     rename_entry(stage_fd, NAME, parent_fd, NAME, swap=original is not None)
         if setting_notice is not None:

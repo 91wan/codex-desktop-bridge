@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.4.0]
+
+- Add the Antigravity App side pane and full-page defaults panel with a bundled, offline-capable UI.
+- Add read-only profile discovery with validation and optional inline directives. Oversized directories return built-in profiles with a warning.
+- Cap Bridge subprocess output and MCP tool result size for the Antigravity panel.
+- Allow a single Bridge config update to set and remove overrides together, with optional Codex TOML sync.
+- Upgrade verified older plugin copies to the MCP App layout.
+
 ## v2.3.3
 
 - Add external Bridge defaults for the direct launch model, reasoning effort, and workflow profile. Direct chat receipts report the requested overrides, observed settings, and source for each field.

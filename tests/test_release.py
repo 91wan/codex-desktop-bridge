@@ -43,7 +43,9 @@ HISTORICAL_PLUGIN_FILES = {
 }
 PROFILES_GUIDE = SKILL_PATH / "references" / "profiles.md"
 HOOK_PLUGIN_FILES = HISTORICAL_PLUGIN_FILES | HOOK_FILES
-PLUGIN_FILES = HOOK_PLUGIN_FILES | {PROFILES_GUIDE}
+PROFILE_PLUGIN_FILES = HOOK_PLUGIN_FILES | {PROFILES_GUIDE}
+MCP_FILES = {Path("mcp_config.json"), Path("mcp/server.py"), Path("mcp/app.html")}
+PLUGIN_FILES = PROFILE_PLUGIN_FILES | MCP_FILES
 HISTORICAL_LAYOUTS = [("2.0.0", HISTORICAL_PLUGIN_FILES - {PROFILE_TEMPLATE})] + [
     (version, HISTORICAL_PLUGIN_FILES) for version in (
         "2.0.0", "2.0.1", "2.1.0", "2.2.0", "2.2.1", "2.2.2", "2.2.3", "2.2.4", "2.2.5", "2.2.6",
@@ -66,6 +68,7 @@ SECRET = re.compile(
 SYNTHETIC_UUID = re.compile(
     r"(?:([1-9])\1{7}-\1{4}-\1{4}-\1{4}-\1{12}|00000000-0000-4000-8000-[0-9]{12})"
 )
+SDK_UUID_SENTINELS = {"-".join(ch * length for length in (8, 4, 4, 4, 12)) for ch in "0f"}
 PRIVATE_ROUND_TEXT = re.compile(
     r"\b(?:" + "|".join(re.escape(name) for name in (
         "s" + "ol", "as" + "tra", "squ" + "ad.md", "lean-pr-" + "loop",
@@ -95,7 +98,8 @@ def _text_findings(path, text):
             yield line_no, "SQLite artifact reference"
         for match in UUID.finditer(line):
             in_fixture = path == "tests/test_bridge.py" and SYNTHETIC_UUID.fullmatch(match.group())
-            if not in_fixture:
+            in_bundle = path == "mcp/app.html" and match.group() in SDK_UUID_SENTINELS
+            if not (in_fixture or in_bundle):
                 yield line_no, "session identifier"
 
 
@@ -159,7 +163,7 @@ class ReleaseLayoutTests(unittest.TestCase):
             manifest["description"],
             "Orchestrate and review tasks in live Codex Desktop chats from Antigravity via codex queue and macOS kqueue.",
         )
-        self.assertEqual(manifest["version"], "2.3.3")
+        self.assertEqual(manifest["version"], "2.4.0")
         self.assertEqual(manifest["author"], {"name": "91wan", "url": "https://github.com/91wan"})
         self.assertEqual(manifest["homepage"], PROJECT_URL)
         self.assertEqual(manifest["repository"], PROJECT_URL)
@@ -271,6 +275,11 @@ class ReleaseLayoutTests(unittest.TestCase):
             with self.subTest(rule=reason):
                 self.assertIn((1, reason), list(_text_findings("README.md", value)))
         self.assertEqual(list(_text_findings("tests/test_bridge.py", examples[4][0])), [])
+        self.assertIn((1, "session identifier"), list(_text_findings("mcp/app.html", examples[4][0])))
+        for sentinel in SDK_UUID_SENTINELS:
+            self.assertEqual(list(_text_findings("mcp/app.html", sentinel)), [])
+            for path in ("README.md", "mcp/ui/src/app.js", "other/mcp/app.html"):
+                self.assertEqual(list(_text_findings(path, sentinel)), [(1, "session identifier")])
         self.assertEqual(list(_text_findings(".gitignore", LEGACY_DIRECTORY)), [])
         self.assertEqual(list(_text_findings("README.md", STATE_DB)), [])
         self.assertTrue(list(_path_findings("data/" + STATE_DB)))
@@ -348,7 +357,7 @@ class ReleaseLayoutTests(unittest.TestCase):
                     )
                     self.assertEqual(run.returncode, 0, run.stderr)
                 wheel, = wheels.glob("*.whl")
-                self.assertTrue(wheel.name.startswith("codex_desktop_bridge-2.3.3-"))
+                self.assertTrue(wheel.name.startswith("codex_desktop_bridge-2.4.0-"))
                 with zipfile.ZipFile(wheel) as archive:
                     metadata, = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
                     self.assertIn(f"Version: {manifest['version']}", archive.read(metadata).decode("utf-8").splitlines())
@@ -377,6 +386,7 @@ class ReleaseLayoutTests(unittest.TestCase):
             self.assertIn("doctor", command_result.stdout)
             self.assertIn("config", command_result.stdout)
             self.assertIn("models", command_result.stdout)
+            self.assertIn("profiles", command_result.stdout)
             installed = site / PACKAGE
             self.assertEqual((installed / "bridge.py").read_bytes(), (PACKAGE_DIR / "bridge.py").read_bytes())
             self.assertEqual({path.name for path in (installed / "templates").glob("*.md")}, TEMPLATES)
@@ -431,7 +441,7 @@ class InstallerTests(unittest.TestCase):
     def test_default_install_copies_only_allowlisted_payload_and_leaves_legacy_skill(self):
         legacy = self.home / ".gemini" / "config" / "skills" / "codex-bridge"
         extras = (
-            ".git/marker", LEGACY_DIRECTORY + "fixture", "tests/fixture.py",
+            ".git/marker", LEGACY_DIRECTORY + "fixture", "tests/fixture.py", "mcp/ui/src/app.js",
             "assets/.DS_Store", "assets/private." + "sqlite",
             (SKILL_PATH / "__pycache__" / "fixture.pyc").as_posix(),
         )
@@ -490,7 +500,7 @@ class InstallerTests(unittest.TestCase):
                         result = self.install()
                         self.assertEqual(result.returncode, 0, result.stderr)
                         data = json.loads((self.target / "plugin.json").read_bytes())
-                        self.assertEqual(data["version"], "2.3.3")
+                        self.assertEqual(data["version"], "2.4.0")
                         self.assertIs(data["disabled"], True)
                         self.assertEqual({p.relative_to(self.target) for p in self.target.rglob("*") if p.is_file()},
                                          PLUGIN_FILES)
@@ -506,15 +516,18 @@ class InstallerTests(unittest.TestCase):
     def test_copy_upgrade_from_v231_with_full_hooks(self):
         self.assert_copy_upgrade_with_full_hooks("2.3.1")
 
-    def test_copy_upgrade_from_v232_with_profiles_guide(self):
-        self.assert_copy_upgrade_with_full_hooks("2.3.2", PLUGIN_FILES)
+    def test_copy_upgrade_from_v232_and_v233_with_profiles_guide(self):
+        for version in ("2.3.2", "2.3.3"):
+            with self.subTest(version=version):
+                self.assert_copy_upgrade_with_full_hooks(version, PROFILE_PLUGIN_FILES)
+                shutil.rmtree(self.target)
 
     def assert_copy_upgrade_with_full_hooks(self, version, fixture_files=HOOK_PLUGIN_FILES):
         self.fixture_layout(self.target, version, fixture_files)
         self.assertEqual((self.target / PROFILES_GUIDE).exists(), PROFILES_GUIDE in fixture_files)
         installed_bridge = self.target / SKILL_PATH / "bridge.py"
         prior = f'BRIDGE_VERSION = "{version}"'.encode()
-        installed_bridge.write_bytes(installed_bridge.read_bytes().replace(b'BRIDGE_VERSION = "2.3.3"', prior))
+        installed_bridge.write_bytes(installed_bridge.read_bytes().replace(b'BRIDGE_VERSION = "2.4.0"', prior))
         self.assertIn(prior, installed_bridge.read_bytes())
         older_assets = [SKILL_PATH / "bridge.py", HOOK_DIR / "README.md"]
         if PROFILES_GUIDE in fixture_files:
@@ -525,7 +538,7 @@ class InstallerTests(unittest.TestCase):
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
         manifest = json.loads((self.target / "plugin.json").read_bytes())
-        self.assertEqual(manifest["version"], "2.3.3")
+        self.assertEqual(manifest["version"], "2.4.0")
         self.assertIs(manifest["disabled"], True)
         self.assertEqual({p.relative_to(self.target) for p in self.target.rglob("*") if p.is_file()}, PLUGIN_FILES)
         for path in PLUGIN_FILES - {Path("plugin.json")}:
@@ -602,6 +615,63 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual((self.target / "plugin.json").read_bytes(), installed_manifest)
             self.assertFalse((self.target / PROFILES_GUIDE).exists())
 
+    def test_older_layouts_reject_current_mcp_paths_and_case_aliases(self):
+        for version, files, name in (
+            ("2.2.6", HISTORICAL_PLUGIN_FILES, "mcp_config.json"),
+            ("2.3.0", HOOK_PLUGIN_FILES, "MCP"),
+            ("2.3.2", PROFILE_PLUGIN_FILES, "MCP_CONFIG.JSON"),
+            ("2.3.3", PROFILE_PLUGIN_FILES, "mcp"),
+        ):
+            with self.subTest(version=version, name=name):
+                self.fixture_layout(self.target, version, files)
+                (self.target / name).write_text("unexpected fixture")
+                self.assertIn("unexpected MCP App layout", self.install().stderr)
+                checkout = self.base / "old development source"
+                self.target.rename(checkout)
+                self.target.symlink_to(checkout, target_is_directory=True)
+                self.assertIn("unexpected MCP App layout", self.install("--uninstall").stderr)
+                self.assertTrue(self.target.is_symlink())
+                self.target.unlink()
+                shutil.rmtree(checkout)
+
+    def test_current_layout_rejects_malformed_mcp_payload(self):
+        def replace(path, value):
+            path.unlink()
+            if isinstance(value, bytes):
+                path.write_bytes(value)
+            elif isinstance(value, Path):
+                path.symlink_to(value)
+
+        for relative, malformed in (
+            ("mcp_config.json", b"not JSON"), ("mcp_config.json", b'{"mcpServers": {}}'),
+            ("mcp/server.py", b" "), ("mcp/app.html", None), ("mcp/app.html", self.source / "README.md"),
+        ):
+            with self.subTest(file=relative, value=malformed):
+                path = self.source / relative
+                original = path.read_bytes()
+                replace(path, malformed)
+                self.assertNotEqual(self.install().returncode, 0)
+                self.assertFalse(self.target.exists())
+                if os.path.lexists(path):
+                    path.unlink()
+                path.write_bytes(original)
+                self.fixture_layout(self.target, "2.4.0", PLUGIN_FILES)
+                replace(self.target / relative, malformed)
+                self.assertNotEqual(self.install().returncode, 0)
+                self.assertNotEqual(self.install("--uninstall").returncode, 0)
+                self.assertTrue(self.target.is_dir())
+                shutil.rmtree(self.target)
+
+    def test_copied_mcp_directory_rejects_source_and_cache_extras(self):
+        self.assertEqual(self.install().returncode, 0)
+        for name in ("ui", "__pycache__"):
+            with self.subTest(name=name):
+                extra = self.target / "mcp" / name
+                extra.mkdir()
+                self.assertIn("Unexpected or missing", self.install().stderr)
+                self.assertIn("Unexpected or missing", self.install("--uninstall").stderr)
+                extra.rmdir()
+
     def test_installer_rechecks_manifest_identity_during_validation_and_before_replacement(self):
         script = ROOT / "scripts" / "install.sh"
         definitions = script.read_text(encoding="utf-8").split("<<'PY'\n", 1)[1].rsplit("\ntry:\n    main()", 1)[0]
@@ -668,7 +738,7 @@ class InstallerTests(unittest.TestCase):
         self.fixture_layout(old_source, "2.2.6", HISTORICAL_PLUGIN_FILES)
         denied = self.install("--source", str(old_source))
         self.assertNotEqual(denied.returncode, 0)
-        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.3.3")
+        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.4.0")
 
     def test_historical_installer_refuses_direct_copy_downgrade(self):
         previous = subprocess.run(["git", "show", f"{PREVIOUS_RELEASE}:scripts/install.sh"], cwd=ROOT, capture_output=True)
@@ -688,7 +758,7 @@ class InstallerTests(unittest.TestCase):
         blocked = downgrade()
         self.assertNotEqual(blocked.returncode, 0)
         self.assertIn("Unexpected or missing files", blocked.stderr)
-        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.3.3")
+        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.4.0")
         self.assertEqual(self.install("--uninstall").returncode, 0)
         installed = downgrade()
         self.assertEqual(installed.returncode, 0, installed.stderr)

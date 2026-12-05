@@ -85,7 +85,7 @@ try:
 except ImportError:  # Python 3.10
     tomllib = None
 
-BRIDGE_VERSION = "2.3.3"
+BRIDGE_VERSION = "2.4.0"
 SIDEBAR_BADGE_RUNNING = "🟢 "
 SIDEBAR_BADGE_ERROR = "🔴 "
 _SIDEBAR_REQUEST_TIMEOUT = 1.5
@@ -963,6 +963,9 @@ def _identifier_key(value: str) -> str:
 
 
 PROFILE_LIMIT = 65536
+PROFILE_DISCOVERY_ENTRY_LIMIT = 4096
+PROFILE_DISCOVERY_CANDIDATE_LIMIT = 256
+PROFILE_DISCOVERY_JSON_LIMIT = 256 * 1024
 PROFILE_INLINE_DIRECTIVE_LIMIT = 400
 _LEGACY_PROFILE_INLINE_DIRECTIVE_LIMIT = 512
 DEFAULT_PROFILE = "default"
@@ -1052,26 +1055,32 @@ def _load_profile(root: Path, name: str) -> tuple[dict[str, str], Optional[str]]
                 closer.callback(os.close, root_fd)
                 directory = os.open("profiles", dir_flags, dir_fd=root_fd)
             closer.callback(os.close, directory)
-            if name not in BUILTIN_PROFILES and any(
-                entry != filename and _identifier_key(entry) == _identifier_key(filename) for entry in os.listdir(directory)
-            ):
-                raise ValueError(f"Profile {name!r} has a case or Unicode alias collision.")
-            info = os.stat(filename, dir_fd=directory, follow_symlinks=False)
-            if not stat.S_ISREG(info.st_mode):
-                raise ValueError(f"Profile {name!r} must be a regular non-symlink Markdown file.")
-            if info.st_size > PROFILE_LIMIT:
-                raise ValueError(f"Profile {name!r} exceeds {PROFILE_LIMIT} bytes.")
-            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-            with os.fdopen(fd, "rb") as stream:
-                before = _file_identity(info)
-                if before != _file_identity(os.fstat(fd)):
-                    raise ValueError(f"Profile {name!r} changed while opening it.")
-                data = stream.read(PROFILE_LIMIT + 1)
-                after = os.stat(filename, dir_fd=directory, follow_symlinks=False)
-                if before != _file_identity(after) or before != _file_identity(os.fstat(fd)):
-                    raise ValueError(f"Profile {name!r} changed while reading it.")
+            if name not in BUILTIN_PROFILES:
+                # A configured profile remains readable and repairable in directories too large to list.
+                key = _identifier_key(filename)
+                with os.scandir(directory) as entries:
+                    if any(entry.name != filename and _identifier_key(entry.name) == key for entry in entries):
+                        raise ValueError(f"Profile {name!r} has a case or Unicode alias collision.")
+            return _read_profile_at(directory, filename, name)
     except OSError as exc:
         raise ValueError(f"Profile {name!r} could not be read safely: {exc.strerror or 'unavailable'}.") from exc
+
+
+def _read_profile_at(directory: int, filename: str, name: str) -> tuple[dict[str, str], Optional[str]]:
+    info = os.stat(filename, dir_fd=directory, follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"Profile {name!r} must be a regular non-symlink Markdown file.")
+    if info.st_size > PROFILE_LIMIT:
+        raise ValueError(f"Profile {name!r} exceeds {PROFILE_LIMIT} bytes.")
+    fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        before = _file_identity(info)
+        if before != _file_identity(os.fstat(fd)):
+            raise ValueError(f"Profile {name!r} changed while opening it.")
+        data = stream.read(PROFILE_LIMIT + 1)
+        after = os.stat(filename, dir_fd=directory, follow_symlinks=False)
+        if before != _file_identity(after) or before != _file_identity(os.fstat(fd)):
+            raise ValueError(f"Profile {name!r} changed while reading it.")
     pin = _profile_pin(name, data)
     return pin, _extract_profile_inline_directive(pin["text"])
 
@@ -1228,7 +1237,9 @@ def _assert_external_root(root: Path, *, repo: Optional[str] = None, codex_home:
         raise ValueError(f"Runtime root must be outside the bound repository: {repo}")
 
 
-def _resolve_runtime_root(explicit: Optional[str], codex_home: Optional[str], *, migration: bool) -> Path:
+def _resolve_runtime_root(
+    explicit: Optional[str], codex_home: Optional[str], *, migration: bool, discover_profiles: bool = False,
+) -> Path:
     raw = explicit if explicit is not None else (
         os.environ.get("CODEX_DESKTOP_BRIDGE_HOME") or os.environ.get("CODEX_BRIDGE_HOME") or DEFAULT_BRIDGES_DIR
     )
@@ -1236,7 +1247,8 @@ def _resolve_runtime_root(explicit: Optional[str], codex_home: Optional[str], *,
     _assert_external_root(root, codex_home=codex_home)
     projects = root / "projects"
     _check_path_type(projects, directory=True)
-    _check_path_type(root / "profiles", directory=True)
+    if not discover_profiles:
+        _check_path_type(root / "profiles", directory=True)
     if explicit is None and not migration:
         legacy = _checkout_legacy_dir()
         if legacy is not None and not _has_project_state(projects):
@@ -6503,12 +6515,15 @@ def _validate_launch_overrides(settings: dict[str, Any]) -> None:
             raise ValueError("thinking must be an ASCII effort ID of at most 64 characters.")
 
 
-def _validate_bridge_config(root: Path, config: Any) -> None:
+def _validate_bridge_config(root: Path, config: Any, *, resolve_profile: bool = True) -> None:
     if not isinstance(config, dict) or config.keys() - set(_BRIDGE_CONFIG_FIELDS):
         raise ValueError("Bridge config.json must be an object containing only model, thinking and default_profile.")
     _validate_launch_overrides(config)
     if "default_profile" in config:
-        _load_profile(root, config["default_profile"])
+        if resolve_profile:
+            _load_profile(root, config["default_profile"])
+        else:
+            _validate_profile_name(config["default_profile"])
 
 
 @contextlib.contextmanager
@@ -6567,7 +6582,9 @@ def _read_config_file(
     return raw, original
 
 
-def _read_bridge_config_at(root: Path, directory: int) -> tuple[dict[str, Any], Optional[os.stat_result]]:
+def _read_bridge_config_at(
+    root: Path, directory: int, *, resolve_profile: bool = True,
+) -> tuple[dict[str, Any], Optional[os.stat_result]]:
     raw, info = _read_config_file(directory, "config.json", _BRIDGE_CONFIG_LIMIT, mode=0o600)
     if info is None:
         _check_config_directory(root / "config.json", directory)
@@ -6576,19 +6593,116 @@ def _read_bridge_config_at(root: Path, directory: int) -> tuple[dict[str, Any], 
         config = _strict_json(raw.decode("utf-8"))
     except (ValueError, RecursionError) as exc:
         raise ValueError("Bridge config.json contains invalid JSON.") from exc
-    _validate_bridge_config(root, config)
+    _validate_bridge_config(root, config, resolve_profile=resolve_profile)
     _check_config_directory(root / "config.json", directory)
     return config, info
 
 
-def _read_bridge_config(root: Path) -> Optional[dict[str, Any]]:
+def _read_bridge_config(root: Path, *, resolve_profile: bool = True) -> Optional[dict[str, Any]]:
     with contextlib.ExitStack() as closer:
         try:
             directory = closer.enter_context(_config_directory(root / "config.json"))
         except FileNotFoundError:
             return None
-        config, info = _read_bridge_config_at(root, directory)
+        config, info = _read_bridge_config_at(root, directory, resolve_profile=resolve_profile)
         return config if info is not None else None
+
+
+def _profile_entry(
+    name: str, source: str, load: Callable[[], tuple[dict[str, str], Optional[str]]],
+) -> dict[str, Any]:
+    row = {"name": name, "source": source, "valid": False, "inline_directive": None, "error": None}
+    try:
+        _, row["inline_directive"] = load()
+    except OSError as exc:
+        row["error"] = f"Could not read profile safely: {exc.strerror or 'unavailable'}."
+    except ValueError as exc:
+        row["error"] = str(exc)
+    else:
+        row["valid"] = True
+    return row
+
+
+class _ProfileDiscoveryLimit(ValueError):
+    pass
+
+
+def _discover_custom_profiles(root: Path) -> list[dict[str, Any]]:
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with _config_directory(root / "profiles") as parent:
+        directory = os.open("profiles", directory_flags, dir_fd=parent)
+        try:
+            filenames = []
+            keys: dict[str, int] = {}
+            with os.scandir(directory) as entries:
+                for inspected, entry in enumerate(entries, 1):
+                    if inspected > PROFILE_DISCOVERY_ENTRY_LIMIT:
+                        raise _ProfileDiscoveryLimit(f"more than {PROFILE_DISCOVERY_ENTRY_LIMIT} directory entries")
+                    filename = entry.name
+                    if not filename.casefold().endswith(".md"):
+                        continue
+                    if len(filenames) == PROFILE_DISCOVERY_CANDIDATE_LIMIT:
+                        raise _ProfileDiscoveryLimit(f"more than {PROFILE_DISCOVERY_CANDIDATE_LIMIT} Markdown candidates")
+                    filenames.append(filename)
+                    key = _identifier_key(filename)
+                    keys[key] = keys.get(key, 0) + 1
+
+            def load(filename: str, name: str) -> tuple[dict[str, str], Optional[str]]:
+                _validate_profile_name(name)
+                if name in BUILTIN_PROFILES:
+                    raise ValueError("Custom profile shadows a built-in name.")
+                if keys[_identifier_key(filename)] > 1:
+                    raise ValueError("Profile has a case or Unicode alias collision.")
+                if not filename.endswith(".md"):
+                    raise ValueError("Profile extension must be spelled .md.")
+                return _read_profile_at(directory, filename, name)
+
+            profiles = []
+            remaining = PROFILE_DISCOVERY_JSON_LIMIT
+            for filename in sorted(filenames):
+                name = filename[:-3]
+                row = _profile_entry(name, "custom", lambda: load(filename, name))
+                encoded = json.dumps(row, indent=2)
+                # Account for nesting inside the receipt's profiles array, the comma and the newline.
+                remaining -= len(encoded) + 4 * (encoded.count("\n") + 1) + 2
+                if remaining < 0:
+                    raise _ProfileDiscoveryLimit(f"custom rows exceed {PROFILE_DISCOVERY_JSON_LIMIT // 1024} KiB of JSON")
+                profiles.append(row)
+            return profiles
+        finally:
+            os.close(directory)
+
+
+def cmd_profiles(args: argparse.Namespace) -> int:
+    root = _resolve_runtime_root(args.bridges_dir, args.codex_home, migration=False, discover_profiles=True)
+    config = root / "config.json"
+    warnings = []
+    profiles = [_profile_entry(name, "builtin", lambda: _load_profile(root, name)) for name in sorted(BUILTIN_PROFILES)]
+    try:
+        profiles.extend(_discover_custom_profiles(root))
+    except _ProfileDiscoveryLimit as exc:
+        warnings.append(f"Custom profiles omitted because {exc}.")
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        warnings.append(f"Could not list profiles safely: {exc.strerror or 'unavailable'}.")
+    try:
+        # Presence needs a safe file and valid schema, not a second profile directory scan.
+        exists = _read_bridge_config(root, resolve_profile=False) is not None
+    except (OSError, RuntimeError, ValueError) as exc:
+        exists = os.path.lexists(config)
+        warnings.append(f"Could not read Bridge defaults: {exc}")
+    receipt = {"profiles_dir": str(root / "profiles"), "config_path": str(config),
+               "config_exists": exists, "profiles": profiles, "warnings": warnings}
+    if args.json:
+        print(json.dumps(receipt, indent=2))
+    else:
+        for profile in profiles:
+            detail = profile["error"] or profile["source"]
+            print(f"{profile['name']!r}  [{detail}]")
+        for warning in warnings:
+            print(f"Warning: {warning}", file=sys.stderr)
+    return 0
 
 
 @contextlib.contextmanager
@@ -6695,15 +6809,16 @@ def _update_bridge_config(args: argparse.Namespace, receipt: dict[str, Any]) -> 
     path = root / "config.json"
     setting = args.config_action == "set"
     options = {key: getattr(args, key) for key in _BRIDGE_CONFIG_FIELDS}
-    changes = {key: value for key, value in options.items() if value is not None} if setting else {
-        key: value for key, value in options.items() if value
-    }
+    changes = {key: value for key, value in options.items() if value is not None} if setting else {}
+    removals = set(args.unset or ()) if setting else {key for key, value in options.items() if value}
     sync = setting and args.sync_codex_config
-    if not changes and not sync:
+    if not changes and not removals and not sync:
         raise ValueError("Specify --model, --thinking or --default-profile.")
+    if removals.intersection(changes):
+        raise ValueError("Cannot set and unset the same Bridge override.")
     if setting:
         _validate_bridge_config(root, changes)
-    elif not root.exists():
+    if not root.exists() and not (setting and (changes or sync)):
         return
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     directory_chain: list[int] = []
@@ -6715,7 +6830,10 @@ def _update_bridge_config(args: argparse.Namespace, receipt: dict[str, Any]) -> 
         _check_config_directory(path, directory, directory_chain=directory_chain)
         current, info = _read_bridge_config_at(root, directory)
         receipt.update(exists=info is not None, bridge_defaults=_bridge_defaults(current))
-        updated = current | changes if setting else {key: value for key, value in current.items() if key not in changes}
+        updated = {key: value for key, value in current.items() if key not in removals}
+        if setting:
+            updated.update(changes)
+            _validate_bridge_config(root, updated)
         codex_path = None
         if sync:
             codex_settings = {toml_key: updated[key] for key, toml_key in _CODEX_CONFIG_KEYS.items() if key in updated}
@@ -13462,6 +13580,8 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("--model", metavar="MODEL")
             command.add_argument("--thinking", metavar="EFFORT")
             command.add_argument("--default-profile", metavar="NAME")
+            command.add_argument("--unset", action="append", choices=_BRIDGE_CONFIG_FIELDS, metavar="FIELD",
+                                 help="Remove this override in the same update (repeatable)")
             command.add_argument("--sync-codex-config", action="store_true")
         elif action == "unset":
             for name in ("model", "thinking", "default-profile"):
@@ -13472,6 +13592,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_models.add_argument("--include-hidden", action="store_true")
     p_models.add_argument("--json", action="store_true")
     p_models.set_defaults(func=cmd_models)
+
+    p_profiles = sub.add_parser("profiles", help="List built-in and custom workflow profiles")
+    p_profiles.add_argument("--bridges-dir", default=argparse.SUPPRESS, metavar="DIR")
+    p_profiles.add_argument("--codex-home", default=argparse.SUPPRESS, metavar="DIR")
+    p_profiles.add_argument("--json", action="store_true")
+    p_profiles.set_defaults(func=cmd_profiles)
 
     p_list = sub.add_parser("list", help="List recent Codex sessions (read-only)")
     p_list.add_argument("--cwd", help="Filter by workspace path")
@@ -13642,7 +13768,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        if args.command not in ("doctor", "projects", "new-task", "archive", "models") and (args.command != "list" or args.bridges_dir is not None):
+        if args.command not in ("doctor", "projects", "new-task", "archive", "models", "profiles") and (args.command != "list" or args.bridges_dir is not None):
             args.bridges_dir = _resolve_runtime_root(
                 args.bridges_dir, args.codex_home, migration=args.command in ("migrate", "list"),
             )
