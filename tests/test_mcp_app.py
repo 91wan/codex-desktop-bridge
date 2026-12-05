@@ -150,7 +150,7 @@ class McpAppTests(unittest.TestCase):
         self.assertEqual(len(replies), 9)
         initialize = replies[0]["result"]
         self.assertEqual(initialize["protocolVersion"], "2026-01-01")
-        self.assertEqual(initialize["serverInfo"], {"name": "codex-desktop-bridge-defaults", "version": "2.6.0"})
+        self.assertEqual(initialize["serverInfo"], {"name": "codex-desktop-bridge-defaults", "version": "2.6.1"})
         self.assertEqual(initialize["capabilities"], {
             "tools": {}, "resources": {}, "extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": [MIME]}},
         })

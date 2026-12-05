@@ -31,3 +31,18 @@ test("durations remain concise and automatic reminders are translated", () => {
     assert.equal(formatDuration("zh-CN", seconds), expected);
   }
 });
+
+test("summary terms are compact and separate from the full form and share labels", async () => {
+  const template = await readFile(new URL("../src/index.html", import.meta.url), "utf8");
+  const fields = ["model", "thinking", "default_profile", "watch_timeout_sec"];
+  const headings = [...template.matchAll(/<dt data-text="summary_(\w+)">([^<]+)<\/dt><dd id="effective-\1">/g)];
+  assert.deepEqual(headings.map(([, field]) => field), fields);
+  assert.deepEqual(headings.map(([, , label]) => label), ["Model", "Effort", "Profile", "Timeout"]);
+  assert.deepEqual(fields.map((field) => messages.en["summary_" + field]), ["Model", "Effort", "Profile", "Timeout"]);
+  const chinese = messages["zh-CN"];
+  assert.deepEqual(fields.map((field) => chinese["summary_" + field]), ["模型", "推理强度", "工作流", "监控超时"]);
+  assert.equal(messages.en.default_profile, "Workflow profile");
+  assert.equal(chinese.default_profile, "工作流配置");
+  assert.equal(messages.en.profileLabel, "Default workflow profile");
+  assert.equal(chinese.profileLabel, "默认工作流配置");
+});

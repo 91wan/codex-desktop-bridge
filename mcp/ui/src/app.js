@@ -4,7 +4,7 @@ import {
 
 import { formatDuration, resolveLocale, translate } from "./i18n.js";
 
-const app = new App({ name: "Codex Bridge Defaults", version: "2.6.0" });
+const app = new App({ name: "Codex Bridge Defaults", version: "2.6.1" });
 const byId = (id) => document.getElementById(id);
 const codexFields = ["model", "thinking"];
 const launchIds = {
@@ -184,22 +184,38 @@ function renderPresetLabels() {
 
 function renderEffective() {
   const catalog = byId("catalog");
-  if (!snapshot) {
-    catalog.textContent = t(busy ? "connecting" : "offline");
-    return;
+  const live = snapshot?.catalog.status === "ok";
+  const status = t(!snapshot && busy ? "connecting" : live ? "live" : "offline");
+  const cliVersion = live ? snapshot.catalog.cli_version : null;
+  const version = /^v?\d+\.\d+/.exec(cliVersion ?? "")?.[0].replace(/^v/, "");
+  const catalogLabel = version ? status + " " + cliVersion : status;
+  catalog.title = catalogLabel;
+  catalog.setAttribute("aria-label", catalogLabel);
+  if (version) {
+    const pillVersion = document.createElement("span");
+    pillVersion.className = "pill-version";
+    pillVersion.textContent = version;
+    pillVersion.title = catalogLabel;
+    pillVersion.setAttribute("aria-label", catalogLabel);
+    catalog.replaceChildren(status + " ", pillVersion);
+  } else {
+    catalog.textContent = status;
   }
-  const live = snapshot.catalog.status === "ok";
+  if (!snapshot) return;
   catalog.dataset.live = String(live);
-  const version = /^v?\d+\.\d+/.exec(snapshot.catalog.cli_version ?? "")?.[0].replace(/^v/, "");
-  catalog.textContent = live ? t("live") + (version ? " · " + version : "") : t("offline");
   for (const field of summaryFields) {
     const value = document.createElement("span");
     value.className = "value";
     const effective = snapshot.effective_defaults[field];
     value.textContent = field === "watch_timeout_sec" ? formatDuration(locale, effective) : effective ?? "—";
     const badge = document.createElement("span");
+    const source = snapshot.sources[field];
+    const fullSource = t(source);
     badge.className = "badge";
-    badge.textContent = t(snapshot.sources[field]);
+    badge.textContent = t("short_" + source);
+    badge.title = fullSource;
+    badge.setAttribute("role", "note");
+    badge.setAttribute("aria-label", fullSource);
     const children = [value, badge];
     const reminder = snapshot.effective_defaults.notify_interval_sec;
     if (field === "watch_timeout_sec" && reminder !== null) {

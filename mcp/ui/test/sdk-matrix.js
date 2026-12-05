@@ -107,7 +107,7 @@ async function fixture(label, offline = false) {
   });
   try {
     await client.connect(transport);
-    assert.equal(client.getServerVersion().version, "2.6.0");
+    assert.equal(client.getServerVersion().version, "2.6.1");
     const { contents } = await client.readResource({ uri });
     assert.equal(contents[0].text, generated);
     const call = async (params) => client.callTool(params);
@@ -157,8 +157,11 @@ async function openView(service, width, theme, hostLocale, run) {
       if (["warning", "error"].includes(message.type())) errors.push(message.text());
     });
     await context.route(/^(?:https?|wss?):/, async (route) => {
-      if (route.request().url() === hostUrl) return route.continue();
-      errors.push("Unexpected external request: " + route.request().url());
+      const request = route.request();
+      if (request.url() === hostUrl && request.isNavigationRequest() && request.frame() === page.mainFrame()) {
+        return route.continue();
+      }
+      errors.push("Unexpected request: " + request.url());
       await route.abort();
     });
     await page.exposeFunction("forwardTool", async (params) => {
@@ -170,7 +173,7 @@ async function openView(service, width, theme, hostLocale, run) {
     await page.goto(hostUrl);
     await page.addScriptTag({ content: host.outputFiles[0].text });
     await page.evaluate(({ html, name, theme, hostLocale, width }) => window.mountView(html, name, {
-      theme, locale: hostLocale, displayMode: width === 360 ? "inline" : "fullscreen",
+      theme, locale: hostLocale, displayMode: width === 760 ? "fullscreen" : "inline",
       styles: { variables: { "--border-radius-md": "8px" } },
     }), { html: service.html, name, theme, hostLocale, width });
     const frame = page.frameLocator("iframe");
@@ -183,6 +186,7 @@ async function openView(service, width, theme, hostLocale, run) {
       throw error;
     }
     assert.deepEqual(errors, [], "Browser errors in " + [width, theme, hostLocale].join("/"));
+    assert.deepEqual(await context.storageState({ indexedDB: true }), { cookies: [], origins: [] });
   });
 }
 
@@ -198,59 +202,117 @@ async function waitForResult(page, calls, name, expectedCount = 1) {
   throw new Error("No completed tool call: " + name);
 }
 
-async function assertLayout(frame, width, locale, theme) {
+async function assertLayout(frame, width, locale, theme, { compact = false, live = true } = {}) {
   const measured = await frame.locator("html").evaluate((html, locale) => {
-    const panel = html.querySelector("#panel");
-    const summary = html.querySelector(".summary");
-    const boxes = Array.from(summary.querySelectorAll("dd")).map((entry) => {
-      const bounds = entry.getBoundingClientRect();
-      return Array.from(entry.children).every((child, index) => {
-        const rect = child.getBoundingClientRect();
-        const previous = entry.children[index - 1]?.getBoundingClientRect();
-        return rect.left >= bounds.left && rect.right <= bounds.right + 1 && rect.height > 0 &&
-          (!previous || rect.top >= previous.bottom) && child.scrollWidth <= child.clientWidth;
-      });
+    const find = (selector) => html.querySelector(selector);
+    const rect = (element) => element.getBoundingClientRect();
+    const inside = (element, outer) => {
+      const bounds = rect(element);
+      return bounds.width > 0 && bounds.height > 0 && bounds.left >= outer.left - 0.5 &&
+        bounds.right <= outer.right + 0.5 && bounds.top >= outer.top - 0.5 &&
+        bounds.bottom <= outer.bottom + 0.5 && element.scrollWidth <= element.clientWidth;
+    };
+    const panel = find("#panel");
+    const summary = find(".summary");
+    const boxes = Array.from(summary.querySelectorAll("dd"), (entry) => {
+      const [value, badge, cadence] = Array.from(entry.children, rect);
+      const sameRow = value.top < badge.bottom && badge.top < value.bottom;
+      return {
+        field: entry.id,
+        badgeText: entry.children[1].textContent,
+        room: rect(entry).width,
+        valueWidth: value.width,
+        badgeWidth: badge.width,
+        valueTop: value.top,
+        badgeTop: badge.top,
+        sameRow,
+        contained: Array.from(entry.children).every((child) => inside(child, rect(entry))) &&
+          (sameRow ? badge.left >= value.right : badge.top >= value.bottom),
+        cadenceBelow: !cadence || cadence.top >= Math.max(value.bottom, badge.bottom),
+      };
     });
-    const sameRow = (selectors) => new Set(selectors.map((selector) =>
-      Math.round(html.querySelector(selector).getBoundingClientRect().top))).size === 1;
-    const named = (selector) => Boolean(html.querySelector(selector).getAttribute("aria-label"));
+    const sameRow = (elements) => new Set(elements.map((element) => Math.round(rect(element).top))).size === 1;
+    const watch = Array.from(html.querySelectorAll("#watch_timeout_sec-presets button"));
+    const header = find(".panel-header");
+    const headerControls = ["h1", "#catalog", ".language", "#refresh"].map(find);
+    const catalog = find("#catalog");
+    const version = find(".pill-version");
+    const footer = find("footer.actions");
+    const [reset, share, save] = ["#reset", "#share", "#save"].map(find);
+    const named = (selector) => Boolean(find(selector).getAttribute("aria-label"));
     return {
       lang: html.lang, width: html.clientWidth, scroll: Math.max(html.scrollWidth, panel.scrollWidth),
+      panelWidth: rect(panel).width, centered: Math.abs(rect(panel).left - (html.clientWidth - rect(panel).right)) < 0.5,
       columns: getComputedStyle(summary).gridTemplateColumns.split(" ").length,
       colorScheme: getComputedStyle(html).colorScheme,
-      boxes, footer: sameRow(["#reset", "#share", "#save"]),
+      boxes,
+      header: headerControls.every((element) => inside(element, rect(header)) &&
+        Math.abs((rect(element).top + rect(element).bottom) - (rect(header).top + rect(header).bottom)) < 1) &&
+        headerControls.every((element, i) => i === 0 || rect(element).left >= rect(headerControls[i - 1]).right - 0.5),
+      statusRole: catalog.getAttribute("role"),
+      catalogLabel: catalog.getAttribute("aria-label"), catalogTooltip: catalog.title,
+      version: version && { text: version.textContent, visible: rect(version).width > 0,
+        tooltip: version.title, label: version.getAttribute("aria-label") },
+      watchCount: watch.length, watchSingleRow: sameRow(watch),
+      watchContained: watch.every((button) => inside(button, rect(find("#watch_timeout_sec-presets")))),
+      footerContained: [reset, share, save].every((button) => inside(button, rect(footer))),
+      footerSecondaryRow: sameRow([reset, share]),
+      footerWrapped: rect(save).top >= Math.max(rect(reset).bottom, rect(share).bottom),
+      footerSingleRow: sameRow([reset, share, save]),
+      footerAligned: Math.abs(rect(reset).left - rect(footer).left) < 0.5 &&
+        Math.abs(rect(save).right - rect(footer).right) < 0.5,
       labels: ["#refresh", "#share", "#lang-zh", "#lang-en"].every(named),
-      refreshIconHidden: html.querySelector("#refresh svg").getAttribute("aria-hidden"),
-      pressed: html.querySelector(locale === "zh-CN" ? "#lang-zh" : "#lang-en").getAttribute("aria-pressed"),
-      directiveOpen: html.querySelector("details").open,
+      refreshIconHidden: find("#refresh svg").getAttribute("aria-hidden"),
+      pressed: find(locale === "zh-CN" ? "#lang-zh" : "#lang-en").getAttribute("aria-pressed"),
+      directiveOpen: find("details").open,
     };
   }, locale);
+  const detail = JSON.stringify(measured);
   assert.equal(measured.lang, locale);
-  assert.ok(measured.scroll <= measured.width && measured.width === width, JSON.stringify(measured));
-  assert.equal(measured.columns, width === 360 ? 2 : 4);
+  assert.ok(measured.scroll <= measured.width && measured.width === width, detail);
+  assert.equal(measured.panelWidth, Math.min(width, 460));
+  assert.ok(measured.centered, detail);
+  assert.equal(measured.columns, width - 28 <= 260 ? 1 : 2);
   assert.equal(measured.colorScheme, theme);
-  assert.deepEqual(measured.boxes, [true, true, true, true]);
-  assert.equal(measured.footer, true);
+  assert.equal(measured.boxes.length, 4);
+  assert.ok(measured.boxes.every((box) => box.contained && box.cadenceBelow && (!compact || box.sameRow)), detail);
+  assert.ok(measured.header, detail);
+  assert.equal(measured.statusRole, "status");
+  const label = live ? (locale === "zh-CN" ? "在线" : "Live") + " 0.174.1" : locale === "zh-CN" ? "离线" : "Offline";
+  assert.equal(measured.catalogLabel, label);
+  assert.equal(measured.catalogTooltip, label);
+  assert.deepEqual(measured.version,
+    live ? { text: "0.174", visible: width >= 378, tooltip: label, label } : null);
+  assert.equal(measured.watchCount, 5);
+  assert.ok(measured.watchContained, detail);
+  if (width >= 360) assert.ok(measured.watchSingleRow, detail);
+  assert.ok(measured.footerContained && measured.footerSecondaryRow && measured.footerAligned, detail);
+  if (width <= 320 && locale === "en") assert.ok(measured.footerWrapped, detail);
+  else assert.ok(measured.footerSingleRow, detail);
   assert.equal(measured.labels, true);
   assert.equal(measured.refreshIconHidden, "true");
   assert.equal(measured.pressed, "true");
   assert.equal(measured.directiveOpen, false);
+  return measured.boxes;
 }
 
 try {
   const live = await fixture("live");
   try {
-    const initial = { model: "demo-model", thinking: "demo-effort", default_profile: "team-review",
+    const initial = { model: "demo-model", thinking: null, default_profile: "team-review",
       watch_timeout_sec: 7200, notify_interval_sec: 1800 };
     assert.equal((await callTool(live, "app_update_defaults", initial)).isError, false);
     for (const theme of ["light", "dark"]) {
-      for (const width of [360, 760]) {
+      for (const width of [320, 360, 375, 378, 420, 760]) {
         for (const locale of ["zh-CN", "en"]) {
           const hostLocale = locale === "zh-CN" ? "en" : "zh-Hans";
           assert.equal((await callTool(live, "app_set_ui_locale", { ui_locale: locale })).isError, false);
           await openView(live, width, theme, hostLocale, async ({ page, frame }) => {
-            await assertLayout(frame, width, locale, theme);
-            assert.match(await frame.locator("#catalog").textContent(), /^(在线|Live) · 0\.174$/);
+            const boxes = await assertLayout(frame, width, locale, theme, { compact: true });
+            assert.deepEqual(await frame.locator(".summary dt").allTextContents(),
+              locale === "zh-CN" ? ["模型", "推理强度", "工作流", "监控超时"] : ["Model", "Effort", "Profile", "Timeout"]);
+            assert.equal(boxes[1].badgeText, "Codex");
+            if (width === 320 && theme === "dark") console.log("320px summary bounds", locale, JSON.stringify(boxes));
             assert.equal(await frame.locator('#model option[value="demo-model"]').textContent(),
               locale === "zh-CN" ? "DEMO-MODEL · 默认" : "DEMO-MODEL · Default");
             assert.equal(await frame.locator('#thinking option[value="demo-effort"]').textContent(), "demo-effort");
@@ -262,7 +324,36 @@ try {
       }
     }
 
+    const longModel = "m".repeat(128);
+    const longEffort = "e".repeat(64);
+    assert.equal((await callTool(live, "app_update_defaults", {
+      model: longModel, thinking: longEffort, watch_timeout_sec: 86399, notify_interval_sec: 14399,
+    })).isError, false);
+    for (const width of [288, 320]) {
+      await openView(live, width, "light", "en-US", async ({ frame }) => {
+        const boxes = await assertLayout(frame, width, "en", "light");
+        assert.equal(await frame.locator("#effective-model .value").textContent(), longModel);
+        assert.equal(await frame.locator("#effective-thinking .value").textContent(), longEffort);
+        assert.equal(await frame.locator(".cadence").textContent(), "Reminder 14399s");
+        assert.ok(boxes.slice(0, 2).every((box) => !box.sameRow));
+      });
+    }
+    assert.equal((await callTool(live, "app_update_defaults", initial)).isError, false);
+    console.log("PASS 288px single-column fallback and long values with cadence at 288px and 320px");
+
     await openView(live, 360, "dark", "en-US", async ({ page, frame, calls, shared }) => {
+      const watch = frame.locator("#watch_timeout_sec-presets button");
+      const watchBounds = () => watch.evaluateAll((buttons) => buttons.map((button) => {
+        const { x, y, width, height } = button.getBoundingClientRect();
+        return [x, y, width, height];
+      }));
+      const resting = await watchBounds();
+      await watch.first().press("Enter");
+      assert.equal(await watch.first().getAttribute("aria-pressed"), "true");
+      assert.deepEqual(await watchBounds(), resting);
+      await watch.nth(1).press("Enter");
+      assert.equal(await watch.nth(1).getAttribute("aria-pressed"), "true");
+      assert.deepEqual(await watchBounds(), resting);
       await frame.locator("#hidden-models").check();
       await waitForResult(page, calls, "app_get_defaults");
       await frame.locator('#model option[value="hidden-model"]').waitFor({ state: "attached" });
@@ -302,13 +393,15 @@ try {
       assert.equal(saved.arguments.notify_interval_sec, 75);
       assert.ok(!Object.hasOwn(saved.arguments, "ui_locale"));
       assert.deepEqual(await readConfig(live), { ...initial, model: "other-model", ui_locale: "zh-CN",
-        watch_timeout_sec: 14400, notify_interval_sec: 75 });
+        thinking: "demo-effort", watch_timeout_sec: 14400, notify_interval_sec: 75 });
       await frame.locator("#share").press("Enter");
       await frame.getByText("已将摘要分享到聊天。").waitFor();
-      assert.match(shared[0].content[0].text, /Codex Bridge 生效设置/);
-      assert.match(shared[0].content[0].text, /75s/);
+      assert.equal(shared[0].content[0].text, [
+        "Codex Bridge 生效设置。", "模型 · Bridge 覆盖", "推理强度 · Bridge 覆盖",
+        "工作流配置 · Bridge 覆盖", "监控超时 · 4h · Bridge 覆盖", "进度提醒 · 75s · Bridge 覆盖",
+      ].join("\n"));
     });
-    console.log("PASS native custom ID patterns, duration bounds, draft-preserving language toggle, explicit default timeout and summary share");
+    console.log("PASS pressed-state bounds, native custom ID patterns, duration bounds, draft-preserving language toggle, explicit default timeout and full summary share");
 
     await openView(live, 760, "light", "en-US", async ({ page, frame, calls }) => {
       await assertLayout(frame, 760, "zh-CN", "light");
@@ -336,7 +429,7 @@ try {
   const offline = await fixture("offline", true);
   try {
     await openView(offline, 360, "dark", "zh-TW", async ({ page, frame, calls }) => {
-      await assertLayout(frame, 360, "zh-CN", "dark");
+      await assertLayout(frame, 360, "zh-CN", "dark", { live: false });
       assert.equal(await frame.locator("#catalog").textContent(), "离线");
       await page.locator("iframe").screenshot({ path: join(screenshots, "offline-zh-CN.png") });
       await frame.locator("#lang-en").click();

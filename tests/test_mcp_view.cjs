@@ -14,9 +14,13 @@ class Element {
   constructor() {
     this.dataset = {};
     this.listeners = {};
-    this.textContent = "";
+    this.children = [];
     this.attributes = {};
   }
+  get textContent() {
+    return this.children.map((child) => typeof child === "string" ? child : child.textContent).join("");
+  }
+  set textContent(text) { this.replaceChildren(text); }
   addEventListener(event, listener) { this.listeners[event] = listener; }
   replaceChildren(...children) { this.children = children; }
   setAttribute(name, value) { this.attributes[name] = value; }
@@ -125,7 +129,7 @@ async function panel(replies, hostContext = {}, capabilities = {}) {
       id("confirm-reset").listeners.click();
       await settle();
     },
-    model: () => id("effective-model").children?.[0].textContent,
+    model: () => id("effective-model").children[0]?.textContent,
   };
 }
 
@@ -315,6 +319,54 @@ function withLocale(base, preference) {
     sources: { ...base.sources, ui_locale: preference === null ? "default" : "bridge_config" },
   };
 }
+
+test("compact provenance and catalog labels leave the shared summary intact", async () => {
+  for (const [locale, status, short, full, summary] of [
+    ["en", "Live", ["Override", "Codex", "Built-in", "Unset"],
+      ["Bridge override", "Codex default", "Built-in", "Unset"], [
+        "Codex Bridge effective defaults.", "Model · Bridge override", "Reasoning effort · Codex default",
+        "Workflow profile · Built-in", "Monitor timeout · 4h · Built-in", "Check-in reminder · Auto · Built-in",
+      ]],
+    ["zh-CN", "在线", ["覆盖", "Codex", "内置", "未设置"],
+      ["Bridge 覆盖", "Codex 默认", "内置", "未设置"], [
+        "Codex Bridge 生效设置。", "模型 · Bridge 覆盖", "推理强度 · Codex 默认",
+        "工作流配置 · 内置", "监控超时 · 4h · 内置", "进度提醒 · 自动 · 内置",
+      ]],
+  ]) {
+    const data = withLocale(verified(), locale);
+    data.codex_defaults.thinking = data.effective_defaults.thinking = "demo-effort";
+    data.sources.thinking = "codex_config";
+    data.catalog = { status: "ok", cli_version: "0.174.1" };
+    const offline = withLocale(verified(null), locale);
+    const view = await panel([read(offline)], {}, { updateModelContext: { text: {} } });
+    view.receive(read(data));
+    await view.fallback();
+    const catalog = view.id("catalog");
+    const [, version] = catalog.children;
+    assert.equal(catalog.textContent, status + " 0.174");
+    assert.equal(version.className, "pill-version");
+    for (const node of [catalog, version]) {
+      assert.equal(node.title, status + " 0.174.1");
+      assert.equal(node.attributes["aria-label"], node.title);
+    }
+    const assertBadge = (field, index) => {
+      const badge = view.id("effective-" + field).children[1];
+      assert.equal(badge.textContent, short[index]);
+      assert.equal(badge.title, full[index]);
+      assert.equal(badge.attributes["aria-label"], full[index]);
+    };
+    ["model", "thinking", "default_profile"].forEach(assertBadge);
+    await view.id("share").listeners.click();
+    assert.equal(view.shared[0].content[0].text, summary.join("\n"));
+
+    await view.id("refresh").listeners.click();
+    const offlineLabel = locale === "en" ? "Offline" : "离线";
+    assert.equal(catalog.textContent, offlineLabel);
+    assert.equal(catalog.title, offlineLabel);
+    assert.equal(catalog.attributes["aria-label"], offlineLabel);
+    assertBadge("model", 3);
+  }
+});
 
 function localeReceipt(preference, overrides = {}) {
   const { snapshot, ...data } = mutation("ok", withLocale(verified(), preference)).structuredContent;

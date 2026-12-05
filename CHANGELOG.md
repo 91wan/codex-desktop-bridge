@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.6.1
+
+- Center the defaults panel at a compact 460px maximum width and keep the effective defaults in a 2×2 grid with compact value and source rows. The grid falls back to one column at very narrow widths.
+- Keep the header on one row and let the footer wrap as needed at 320px. All five watch presets fit on one row from 360px through the full-page view.
+
 ## v2.6.0
 
 - Add Bridge-only total watch timeout and check-in reminder settings. Dispatch previews report the effective watch timeout and the recommended Antigravity notification interval.
