@@ -27,6 +27,7 @@ MANIFEST_PATH = Path("plugin.json")
 FIRST_HOOK_VERSION = (2, 3, 0)
 FIRST_PROFILES_REF_VERSION = (2, 3, 2)
 FIRST_MCP_APP_VERSION = (2, 4, 0)
+# Question hook files first shipped in v2.5.0. Keep this layout threshold across upgrades.
 FIRST_QUESTION_HOOK_VERSION = (2, 5, 0)
 MCP_DIR = Path("mcp")
 MCP_CONFIG = Path("mcp_config.json")

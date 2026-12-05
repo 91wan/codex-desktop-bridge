@@ -99,6 +99,11 @@ for line in sys.stdin:
 '''
 
 
+NEW_DEFAULTS = {"watch_timeout_sec": 14400, "notify_interval_sec": None, "ui_locale": "auto"}
+NEW_UNSET = dict.fromkeys(NEW_DEFAULTS)
+NEW_SOURCES = dict.fromkeys(NEW_DEFAULTS, "default")
+
+
 class ConfigModelsTests(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -163,12 +168,13 @@ class ConfigModelsTests(unittest.TestCase):
         result = self.invoke("config", "show")
         self.assertEqual(set(result), {
             "config_path", "exists", "bridge_defaults", "codex_defaults", "codex_probe", "effective_defaults", "sources",
+            "recommended_notification_timeout_sec",
         })
         self.assertFalse(self.root.exists())
         self.assertFalse(result["exists"])
         self.assertEqual(result["codex_probe"]["status"], "unavailable")
-        self.assertEqual(result["effective_defaults"], {"model": None, "thinking": None, "default_profile": "default"})
-        self.assertEqual(result["sources"], {"model": "none", "thinking": "none", "default_profile": "default"})
+        self.assertEqual(result["effective_defaults"], {"model": None, "thinking": None, "default_profile": "default", **NEW_DEFAULTS})
+        self.assertEqual(result["sources"], {"model": "none", "thinking": "none", "default_profile": "default", **NEW_SOURCES})
         loop = self.base / "loop"
         loop.symlink_to(loop)
         self.assertEqual(self.invoke("config", "show", home=loop)["codex_probe"]["status"], "unavailable")
@@ -176,7 +182,7 @@ class ConfigModelsTests(unittest.TestCase):
         self.invoke("config", "set", "--thinking", "alternate-effort")
         result = self.invoke("config", "show")
         self.assertEqual(result["codex_probe"], {"status": "ok", "reason": None})
-        self.assertEqual(result["sources"], {"model": "codex_config", "thinking": "bridge_config", "default_profile": "default"})
+        self.assertEqual(result["sources"], {"model": "codex_config", "thinking": "bridge_config", "default_profile": "default", **NEW_SOURCES})
         self.assertEqual(result["effective_defaults"]["thinking"], "alternate-effort")
         self.assertEqual([entry.get("method") for entry in self.records()[1:]], ["initialize", "initialized", "config/read"])
 
@@ -189,16 +195,107 @@ class ConfigModelsTests(unittest.TestCase):
             set_result = self.invoke("config", "set", "--model", "demo-model", "--thinking", "demo-effort",
                                      "--default-profile", "team-review")
             self.assertEqual(set_result, {
-                "status": "ok", "config_path": str(self.config), "exists": True,
-                "bridge_defaults": {"model": "demo-model", "thinking": "demo-effort", "default_profile": "team-review"},
+                "status": "ok", "config_path": str(self.config), "exists": True, "bridge_config_observed": True,
+                "bridge_defaults": {"model": "demo-model", "thinking": "demo-effort",
+                                    "default_profile": "team-review", **NEW_UNSET},
                 "codex_config_synced": False, "codex_config_path": None,
             })
             self.assertEqual(stat.S_IMODE(self.config.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE((self.root / ".config.lock").stat().st_mode), 0o600)
             unset_result = self.invoke("config", "unset", "--thinking", "--default-profile")
-        self.assertEqual(unset_result["bridge_defaults"], {"model": "demo-model", "thinking": None, "default_profile": None})
+        self.assertEqual(unset_result["bridge_defaults"], {"model": "demo-model", "thinking": None, "default_profile": None, **NEW_UNSET})
         self.assertEqual(json.loads(self.config.read_bytes()), {"model": "demo-model"})
         self.assertEqual(self.codex_config.read_bytes(), b'# preserved\nmodel="native-model"\n')
+
+    def test_monitor_and_language_legacy_defaults_set_unset_and_sync(self):
+        self.seed_bridge(b'{"model":"demo-model","thinking":"demo-effort","default_profile":"default"}')
+        self.codex_config.write_bytes(b'# preserved\n')
+        old = self.invoke("config", "show")
+        self.assertEqual({key: old["bridge_defaults"][key] for key in NEW_UNSET}, NEW_UNSET)
+        self.assertIsNone(old["recommended_notification_timeout_sec"])
+        self.assertEqual(self.invoke("config", "set", "--watch-timeout=60",
+                                     "--notify-interval=60", "--ui-locale=zh-CN")["status"], "ok")
+        changed = self.invoke("config", "set", "--watch-timeout=86400", "--notify-interval=14400",
+                              "--ui-locale=en", "--sync-codex-config")
+        self.assertIs(changed["codex_config_synced"], True)
+        self.assertEqual(self.codex_config.read_bytes(), b'# preserved\nmodel = "demo-model"\n'
+                                                        b'model_reasoning_effort = "demo-effort"\n')
+        result = self.invoke("config", "show")
+        self.assertEqual(result["recommended_notification_timeout_sec"], 14400)
+        self.assertEqual({key: result["effective_defaults"][key] for key in NEW_DEFAULTS},
+                         {"watch_timeout_sec": 86400, "notify_interval_sec": 14400, "ui_locale": "en"})
+        self.assertEqual({key: result["sources"][key] for key in NEW_SOURCES},
+                         dict.fromkeys(NEW_SOURCES, "bridge_config"))
+        self.assertEqual(self.invoke("config", "set", "--ui-locale=auto")["bridge_defaults"]["ui_locale"], "auto")
+        self.assertEqual(self.invoke("config", "unset", "--watch-timeout", "--notify-interval",
+                                     "--ui-locale")["bridge_defaults"], old["bridge_defaults"])
+        self.invoke("config", "set", "--ui-locale=en", "--unset=default_profile")
+        self.invoke("config", "set", "--unset=ui_locale")
+        self.assertEqual(json.loads(self.config.read_bytes()), {"model": "demo-model", "thinking": "demo-effort"})
+
+    def test_answer_watch_resolves_timeout_before_delivery(self):
+        arguments = ("answer-question", "--project", "demo-project", "--call-id", "demo-call", "--answer", "Continue")
+        for raw, flags, expected in (
+            (b'{}', (), 14400.0),
+            (b'{"watch_timeout_sec":7200}', (), 7200),
+            (b'{"watch_timeout_sec":7200}', ("--timeout=0.3",), 0.3),
+            (b'{"watch_timeout_sec":60.0}', ("--timeout=0.5",), 0.5),
+        ):
+            with self.subTest(raw=raw, flags=flags):
+                self.seed_bridge(raw)
+
+                def submit(*unused):
+                    # A concurrent override after delivery must not change this watch budget.
+                    self.config.write_bytes(b'{"watch_timeout_sec":60}')
+                    return 0, {"delivery_mode": "active_turn_hook"}, None, None
+
+                with (mock.patch.object(bridge, "_submit_question", side_effect=submit) as deliver,
+                      mock.patch.object(bridge, "cmd_watch", return_value=0) as watch):
+                    self.invoke(*arguments, "--watch", *flags)
+                    deliver.assert_called_once()
+                    watch.assert_called_once()
+                    self.assertEqual(watch.call_args.args[0].timeout, expected)
+        self.seed_bridge(b'{"watch_timeout_sec":60.0}')
+        with (mock.patch.object(bridge, "_submit_question", return_value=(0, {}, None, None)) as deliver,
+              mock.patch.object(bridge, "cmd_watch") as watch):
+            rejection = self.invoke(*arguments, "--watch", expected=1)
+            self.assertEqual(rejection["status"], "rejected")
+            deliver.assert_not_called()
+            watch.assert_not_called()
+            self.invoke(*arguments)
+            deliver.assert_called_once()
+
+    def test_invalid_monitor_and_locale_fields_and_conflicts(self):
+        for key, invalid in (
+            ("watch_timeout_sec", [True, 60.0, 59, 86401, "60", None]),
+            ("notify_interval_sec", [False, 60.0, 59, 14401, "60", None]),
+            ("ui_locale", [[], True, "zh", "EN", None]),
+        ):
+            for value in invalid:
+                with self.subTest(key=key, value=value):
+                    raw = json.dumps({key: value}).encode()
+                    self.seed_bridge(raw)
+                    self.invoke("config", "show", expected=1)
+                    self.assertEqual(self.config.read_bytes(), raw)
+        self.config.unlink()
+        for flag in ("--watch-timeout=59", "--watch-timeout=86401", "--notify-interval=59", "--notify-interval=14401"):
+            with self.subTest(flag=flag):
+                self.assertEqual(self.invoke("config", "set", flag, expected=1)["status"], "error")
+        for flag in ("--watch-timeout=60.0", "--notify-interval=true", "--ui-locale=fr"):
+            with self.subTest(flag=flag), self.assertRaises(SystemExit) as exc:
+                self.invoke("config", "set", flag)
+            self.assertEqual(exc.exception.code, 2)
+        conflicts = ("--watch-timeout=60", "--notify-interval=60", "--ui-locale=en")
+        for key, flag in zip(NEW_DEFAULTS, conflicts, strict=True):
+            self.assertEqual(self.invoke("config", "set", flag, "--unset=" + key, expected=1)["status"], "error")
+        self.assertFalse(self.config.exists())
+
+    def test_clearing_absent_config_records_observed_absence_without_creating_root(self):
+        result = self.invoke("config", "set", "--unset=ui_locale")
+        self.assertIs(result["bridge_config_observed"], True)
+        self.assertIs(result["exists"], False)
+        self.assertTrue(all(value is None for value in result["bridge_defaults"].values()))
+        self.assertFalse(self.root.exists())
 
     def test_invalid_configs_profiles_and_arguments_fail_closed(self):
         for raw, mode in (
@@ -395,12 +492,14 @@ class ConfigModelsTests(unittest.TestCase):
             _, warning = self.invoke("config", "unset", "--model", expected=1, as_json=False)
             self.assertIn("Repeat the same command", warning)
             self.assertNotIn("--sync-codex-config", warning)
-            published = (self.config.stat().st_ino, self.config.read_bytes())
-            self.assertEqual(json.loads(published[1]), {})
-            self.invoke("config", "unset", "--model", expected=1)
+            self.assertFalse(self.config.exists())
+            retry = self.invoke("config", "unset", "--model", expected=1)
+            self.assertEqual(retry["status"], "error")
+            self.assertIs(retry["exists"], False)
             fail = False
-            self.invoke("config", "unset", "--model")
-            self.assertEqual((self.config.stat().st_ino, self.config.read_bytes()), published)
+            confirmed = self.invoke("config", "unset", "--model")
+            self.assertIs(confirmed["exists"], False)
+            self.assertFalse(self.config.exists())
         self.assertFalse(self.codex_config.exists())
 
     def test_bridge_durability_detects_replaced_ancestor_of_same_runtime(self):
@@ -461,7 +560,7 @@ class ConfigModelsTests(unittest.TestCase):
         self.assertEqual(other["id"], "other-model")
         self.assertFalse(other["is_default"])
         self.assertEqual(result["effective_defaults"], {"model": "bridge-model", "thinking": "demo-effort",
-                                                        "default_profile": "default"})
+                                                        "default_profile": "default", **NEW_DEFAULTS})
         launch, *requests = self.records()
         args = launch["argv"]
         self.assertEqual(args[::2], ["-c", "-c", "-c", "-c", "app-server"])
@@ -550,7 +649,7 @@ class ConfigModelsTests(unittest.TestCase):
     def test_models_failures_have_complete_schema_and_exit_codes(self):
         expected_keys = {
             "status", "reason", "detail", "cli_source", "cli_version", "codex_home", "models", "codex_defaults",
-            "bridge_defaults", "effective_defaults", "warnings",
+            "bridge_defaults", "effective_defaults", "sources", "warnings",
         }
         for scenario, reason, pages in (
             ("missing", "cli_unavailable", 0), ("unsupported", "app_server_startup_failed", 0),

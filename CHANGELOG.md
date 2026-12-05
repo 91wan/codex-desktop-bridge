@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.6.0
+
+- Add Bridge-only total watch timeout and check-in reminder settings. Dispatch previews report the effective watch timeout and the recommended Antigravity notification interval.
+- Refresh the Antigravity panel with responsive defaults, concise model and effort choices, a collapsible workflow directive, and timeout presets with custom durations.
+- Add immediate English and Simplified Chinese language switching. Language persists in Bridge and survives resetting the five overrides.
+- Delete the empty Bridge config when its last value is cleared and support durability retries for that deletion.
+
 ## v2.5.0
 
 - Surface async and blocking Codex question cards in live status. Dispatch and watch pause with exit 9 and preserve the in-flight checkpoint.

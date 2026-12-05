@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import re
 import selectors
 import shlex
 from pathlib import Path
@@ -13,14 +14,24 @@ import time
 import unicodedata
 
 
-VERSION = "2.5.0"
+VERSION = "2.6.0"
 APP_DIR = Path(__file__).resolve().parent
 BRIDGE_PY = APP_DIR.parent / "skills" / "codex-desktop-bridge" / "bridge.py"
 LINE_LIMIT = 1024 * 1024
 CLI_STDOUT_LIMIT = 512 * 1024
 TOOL_RESULT_LIMIT = 1024 * 1024
 RESOURCE_LIMIT = 10 * 1024 * 1024
-FIELDS = ("model", "thinking", "default_profile")
+CODEX_FIELDS = ("model", "thinking")
+MONITOR_BOUNDS = {"watch_timeout_sec": (60, 86400), "notify_interval_sec": (60, 14400)}
+OVERRIDE_FIELDS = (*CODEX_FIELDS, "default_profile", *MONITOR_BOUNDS)
+ALL_FIELDS = (*OVERRIDE_FIELDS, "ui_locale")
+BRIDGE_ONLY_DEFAULTS = {"default_profile": "default", "watch_timeout_sec": 14400,
+                        "notify_interval_sec": None, "ui_locale": "auto"}
+LOCALES = ("auto", "zh-CN", "en", None)
+CONFIG_FLAGS = {"watch_timeout_sec": "--watch-timeout", "notify_interval_sec": "--notify-interval"}
+BUILTIN_PROFILES = ("default", "pr-review-loop")
+LAUNCH_IDS = {"model": re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"),
+              "thinking": re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")}
 RESOURCE = {
     "uri": "ui://codex-desktop-bridge/defaults.html",
     "name": "Codex Bridge Defaults Panel",
@@ -34,11 +45,12 @@ UPDATE_OPTIONS = {key: {"type": "boolean", "default": False}
                   for key in ("sync_codex_config", "reset_all", "include_hidden")}
 
 
-def tool(name, description, properties, meta):
+def tool(name, description, properties, meta, *, required=()):
     return {
         "name": name,
         "description": description,
-        "inputSchema": {"type": "object", "properties": properties, "additionalProperties": False},
+        "inputSchema": {"type": "object", "properties": properties, "additionalProperties": False,
+                        **({"required": list(required)} if required else {})},
         "_meta": meta,
     }
 
@@ -58,10 +70,16 @@ TOOLS = [
         "timeout": {"type": "number", "minimum": 1, "maximum": 30},
     }, APP_ONLY),
     tool("app_update_defaults", "Save or reset Bridge defaults. Sync to Codex only when explicitly requested.", {
-        **{key: {"type": ["string", "null"]} for key in FIELDS}, **UPDATE_OPTIONS,
+        **{key: {"type": ["string", "null"]} for key in (*CODEX_FIELDS, "default_profile")},
+        **{key: {"type": ["integer", "null"], "minimum": bounds[0], "maximum": bounds[1]}
+           for key, bounds in MONITOR_BOUNDS.items()},
+        **UPDATE_OPTIONS,
     }, APP_ONLY),
+    tool("app_set_ui_locale", "Store the panel language preference.", {
+        "ui_locale": {"type": ["string", "null"], "enum": list(LOCALES)},
+    }, APP_ONLY, required=("ui_locale",)),
 ]
-TOOL_SCHEMAS = {entry["name"]: entry["inputSchema"]["properties"] for entry in TOOLS}
+TOOL_SCHEMAS = {entry["name"]: entry["inputSchema"] for entry in TOOLS}
 
 
 class InvalidParams(ValueError):
@@ -130,7 +148,7 @@ def bridge_json(*args, timeout=5):
             if process.poll() is None:
                 process.kill()
     try:
-        receipt = json.loads(output)
+        receipt = json.loads(output, object_pairs_hook=unique_object, parse_constant=invalid_constant)
     except (ValueError, RecursionError):
         raise BridgeCommandError("The Bridge command returned no usable receipt.") from None
     if not isinstance(receipt, dict):
@@ -138,20 +156,39 @@ def bridge_json(*args, timeout=5):
     return receipt, code
 
 
-def has_defaults(value, fields):
-    return isinstance(value, dict) and value.keys() == set(fields) and all(
-        item is None or isinstance(item, str) and item for item in value.values()
-    )
+def valid_field(key, value, *, stored=False):
+    if value is None:
+        return True
+    if key in MONITOR_BOUNDS:
+        minimum, maximum = MONITOR_BOUNDS[key]
+        return type(value) is int and minimum <= value <= maximum
+    if key == "ui_locale":
+        return value in LOCALES
+    if not isinstance(value, str) or not value:
+        return False
+    if key == "default_profile":
+        normalized = unicodedata.normalize("NFC", unicodedata.normalize("NFC", value).casefold())
+        return (value == value.strip() and not value.startswith(".") and not value.endswith(".")
+                and "/" not in value and "\\" not in value
+                and not any(unicodedata.category(char) in ("Cc", "Cf", "Cs") for char in value)
+                and (normalized not in BUILTIN_PROFILES or value in BUILTIN_PROFILES))
+    return not stored or LAUNCH_IDS[key].fullmatch(value) is not None
+
+
+def has_defaults(value, fields, *, stored=False):
+    return (isinstance(value, dict) and value.keys() == set(fields)
+            and all(valid_field(key, item, stored=stored) for key, item in value.items()))
 
 
 def resolve_defaults(bridge, codex):
-    effective = {key: bridge[key] if bridge[key] is not None else codex[key] for key in FIELDS[:2]}
-    effective["default_profile"] = bridge["default_profile"] or "default"
+    effective = {key: bridge[key] if bridge[key] is not None else codex[key] for key in CODEX_FIELDS}
     sources = {
         key: "bridge_config" if bridge[key] is not None else "codex_config" if codex[key] is not None else "unset"
-        for key in FIELDS[:2]
+        for key in CODEX_FIELDS
     }
-    sources["default_profile"] = "bridge_config" if bridge["default_profile"] is not None else "default"
+    for key, default in BRIDGE_ONLY_DEFAULTS.items():
+        effective[key] = bridge[key] if bridge[key] is not None else default
+        sources[key] = "bridge_config" if bridge[key] is not None else "default"
     return effective, sources
 
 
@@ -168,15 +205,15 @@ def defaults_snapshot(include_hidden=False, timeout=5):
             raise BridgeCommandError("The model catalog returned no usable receipt.")
         if models.get("reason") == "invalid_bridge_config":
             raise BridgeCommandError(models.get("detail") or "Bridge defaults could not be read.")
-        if not (has_defaults(models.get("bridge_defaults"), FIELDS)
-                and has_defaults(models.get("codex_defaults"), FIELDS[:2])
+        if not (has_defaults(models.get("bridge_defaults"), ALL_FIELDS, stored=True)
+                and has_defaults(models.get("codex_defaults"), CODEX_FIELDS)
                 and isinstance(models.get("models"), list)
                 and isinstance(models.get("warnings"), list)
                 and all(isinstance(warning, str) for warning in models["warnings"])):
             raise BridgeCommandError("The model catalog returned no usable defaults receipt.")
         effective, sources = resolve_defaults(models["bridge_defaults"], models["codex_defaults"])
         native_sources = {key: "none" if source == "unset" else source for key, source in sources.items()}
-        if models.get("effective_defaults") != effective or (
+        if not has_defaults(models.get("effective_defaults"), ALL_FIELDS) or models["effective_defaults"] != effective or (
             "sources" in models and models["sources"] not in (sources, native_sources)
         ):
             raise BridgeCommandError("The model catalog returned contradictory defaults.")
@@ -220,18 +257,19 @@ def result(message, data, *, error=False):
 
 def validate_tool_args(name, args):
     schema = TOOL_SCHEMAS.get(name)
-    if schema is None or not isinstance(args, dict) or args.keys() - schema.keys():
+    if (schema is None or not isinstance(args, dict) or args.keys() - schema["properties"].keys()
+            or set(schema.get("required", ())) - args.keys()):
         raise InvalidParams("Expected a known tool and its documented arguments.")
     for key, value in args.items():
-        kind = schema[key]["type"]
+        kind = schema["properties"][key]["type"]
         if kind == "boolean":
             valid = type(value) is bool
         elif kind == "number":
             valid = type(value) in (float, int) and 1 <= value <= 30
+        elif kind == ["string", "null"] and key != "ui_locale" and value == "":
+            valid = True  # Keep accepting the original clearing syntax for string overrides.
         else:
-            valid = value is None or isinstance(value, str) and not any(
-                unicodedata.category(char) in ("Cc", "Cf", "Cs", "Zl", "Zp") for char in value
-            )
+            valid = valid_field(key, value, stored=True)
         if not valid:
             raise InvalidParams(f"Invalid value for {key}.")
 
@@ -256,16 +294,18 @@ def valid_update_receipt(receipt, code, expected, sync):
     codex_published = receipt.get("codex_config_published", False)
     synced = receipt.get("codex_config_synced", False)
     codex_path = receipt.get("codex_config_path")
-    if (not has_defaults(bridge, FIELDS) or type(receipt.get("exists")) is not bool
+    if (receipt.get("bridge_config_observed") is not True
+            or not has_defaults(bridge, ALL_FIELDS, stored=True) or type(receipt.get("exists")) is not bool
             or not config_path(receipt.get("config_path"), "config.json")
-            or not receipt["exists"] and (bridge_published or any(bridge.values()))
+            or not receipt["exists"] and any(value is not None for value in bridge.values())
+            or status != "error" and receipt["exists"] and all(value is None for value in bridge.values())
             or bridge_published != (status == "partial")
             or bridge_published and not expected
             or synced != (sync and status == "ok")
             or codex_published and (not sync or status == "ok")
             or codex_path is not None and (not sync or not config_path(codex_path, "config.toml"))
             or (synced or codex_published or sync and bridge_published)
-            and (codex_path is None or not any(bridge[key] for key in FIELDS[:2]))
+            and (codex_path is None or not any(bridge[key] for key in CODEX_FIELDS))
             or status != "ok" and not isinstance(receipt.get("detail"), str)):
         return False
     return (status == "error" and not codex_published
@@ -288,26 +328,30 @@ def retry_commands(receipt, command, sync):
     return retry
 
 
+def config_flag(key):
+    return CONFIG_FLAGS.get(key, "--" + key.replace("_", "-"))
+
+
 def update_defaults(args):
-    fields = {key: args[key] for key in FIELDS if key in args}
+    fields = {key: args[key] for key in OVERRIDE_FIELDS if key in args}
     sync = args.get("sync_codex_config", False)
     reset = args.get("reset_all", False)
     if reset and (fields or sync) or not (reset or fields or sync):
         raise InvalidParams("Supply overrides, explicit sync, or reset by itself.")
 
     if reset:
-        command = ["config", "unset", *("--" + key.replace("_", "-") for key in FIELDS)]
+        command = ["config", "unset", *(config_flag(key) for key in OVERRIDE_FIELDS)]
     else:
         command = ["config", "set"]
         for key, value in fields.items():
             if value is None or value == "":
                 command.append(f"--unset={key}")
             else:
-                command.append(f"--{key.replace('_', '-')}={value}")
+                command.append(f"{config_flag(key)}={value}")
         if sync:
             command.append("--sync-codex-config")
 
-    expected = dict.fromkeys(FIELDS) if reset else {key: value or None for key, value in fields.items()}
+    expected = dict.fromkeys(OVERRIDE_FIELDS) if reset else {key: value or None for key, value in fields.items()}
     recovery = None
     receipt_verified = False
     retries = {}
@@ -349,6 +393,33 @@ def update_defaults(args):
     }, error=status != "ok")
 
 
+def set_ui_locale(locale):
+    flag = "--unset=ui_locale" if locale is None else f"--ui-locale={locale}"
+    command = ["config", "set", flag]
+    retries = {}
+    recovery = None
+    try:
+        receipt, code = bridge_json(*command)
+        if not valid_update_receipt(receipt, code, {"ui_locale": locale}, False):
+            raise BridgeCommandError("The Bridge language update returned no usable receipt.")
+    except BridgeCommandError as exc:
+        receipt = {"status": "error", "detail": str(exc)}
+        verified = False
+    else:
+        verified = True
+        retries = retry_commands(receipt, command, False)
+        if receipt["status"] == "partial":
+            recovery = "Repeat the same language update to confirm durability."
+    status = receipt["status"]
+    stored = receipt["bridge_defaults"]["ui_locale"] if verified else None
+    return result("Panel language saved." if status == "ok" else "The panel language update could not be confirmed.", {
+        "status": status, "receipt": receipt, "receipt_verified": verified,
+        "recovery": recovery, "retry_commands": retries, "ui_locale": stored,
+        "effective_ui_locale": (stored or "auto") if verified else None,
+        "source": ("default" if stored is None else "bridge_config") if verified else None,
+    }, error=status != "ok")
+
+
 def call_tool(params):
     name = params.get("name")
     if not isinstance(name, str):
@@ -357,12 +428,14 @@ def call_tool(params):
     validate_tool_args(name, args)
     if name == "app_update_defaults":
         return update_defaults(args)
+    if name == "app_set_ui_locale":
+        return set_ui_locale(args["ui_locale"])
     snapshot = defaults_snapshot(args.get("include_hidden", False), args.get("timeout", 5))
     if snapshot["defaults_status"] == "unavailable":
         return result("Codex Bridge defaults are unavailable. Try refreshing.", snapshot, error=True)
     labels = {"bridge_config": "Bridge override", "codex_config": "Codex default",
               "default": "built-in", "unset": "unset"}
-    model, effort, profile = (labels[snapshot["sources"][field]] for field in FIELDS)
+    model, effort, profile = (labels[snapshot["sources"][field]] for field in (*CODEX_FIELDS, "default_profile"))
     catalog = "Live model catalog." if snapshot["catalog"]["status"] == "ok" else "Model catalog unavailable."
     return result(f"Codex Bridge defaults. Model {model}, effort {effort}, profile {profile}. {catalog}", snapshot)
 

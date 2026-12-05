@@ -5,7 +5,9 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-const source = fs.readFileSync(path.join(__dirname, "../mcp/ui/src/app.js"), "utf8");
+const sourceDir = path.join(__dirname, "../mcp/ui/src");
+const source = fs.readFileSync(path.join(sourceDir, "app.js"), "utf8");
+const translations = fs.readFileSync(path.join(sourceDir, "i18n.js"), "utf8");
 const settle = () => new Promise(setImmediate);
 
 class Element {
@@ -13,20 +15,25 @@ class Element {
     this.dataset = {};
     this.listeners = {};
     this.textContent = "";
+    this.attributes = {};
   }
   addEventListener(event, listener) { this.listeners[event] = listener; }
   replaceChildren(...children) { this.children = children; }
-  setAttribute() {}
+  setAttribute(name, value) { this.attributes[name] = value; }
+  focus() {}
+  close(value = "") { this.returnValue = value; this.listeners.close(); }
 }
 
 function verified(model = "demo-model") {
-  const bridge = { model, thinking: null, default_profile: null };
+  const bridge = { model, thinking: null, default_profile: null, watch_timeout_sec: null,
+    notify_interval_sec: null, ui_locale: null };
   return {
     defaults_status: "verified",
     bridge_defaults: bridge,
     codex_defaults: { model: null, thinking: null },
-    effective_defaults: { ...bridge, default_profile: "default" },
-    sources: { model: "bridge_config", thinking: "unset", default_profile: "default" },
+    effective_defaults: { ...bridge, default_profile: "default", watch_timeout_sec: 14400, ui_locale: "auto" },
+    sources: { model: model === null ? "unset" : "bridge_config", thinking: "unset", default_profile: "default",
+      watch_timeout_sec: "default", notify_interval_sec: "default", ui_locale: "default" },
     catalog: { status: "unavailable" },
     models: [],
     profiles: [],
@@ -47,26 +54,31 @@ const mutation = (status, snapshot, receipt = {}, isError = status !== "ok", rec
   isError,
   structuredContent: {
     status, snapshot, recovery, receipt_verified: true, retry_commands,
-    receipt: { status, exists: true, bridge_defaults: snapshot.bridge_defaults ?? verified().bridge_defaults,
-      config_path: bridgePath, ...receipt },
+    receipt: { status, exists: true, bridge_config_observed: true,
+      bridge_defaults: snapshot.bridge_defaults ?? verified().bridge_defaults, config_path: bridgePath, ...receipt },
   },
 });
 
-async function panel(replies) {
+async function panel(replies, hostContext = {}, capabilities = {}) {
   const callbacks = {};
   const nodes = new Map();
   const calls = [];
   const sent = [];
   const timers = [];
+  const shared = [];
+  const documentElement = {};
   function id(key) {
     if (!nodes.has(key)) nodes.set(key, new Element());
+    if (key === "refresh") nodes.get(key).dataset.label = "refresh";
+    if (key === "share") nodes.get(key).dataset.label = "shareChat";
     return nodes.get(key);
   }
   class App {
     addEventListener(event, listener) { callbacks[event] = listener; }
     async connect() {}
-    getHostContext() { return {}; }
-    getHostCapabilities() { return {}; }
+    getHostContext() { return hostContext; }
+    getHostCapabilities() { return capabilities; }
+    async updateModelContext(data) { shared.push(data); }
     async callServerTool({ name, arguments: args }) {
       calls.push(name);
       sent.push(JSON.parse(JSON.stringify(args)));
@@ -76,8 +88,11 @@ async function panel(replies) {
   }
 
   const context = vm.createContext({
-    document: { getElementById: id, createElement: () => new Element() },
-    Option: class { constructor(label, value) { this.value = value; } },
+    document: {
+      documentElement, getElementById: id, createElement: () => new Element(),
+      querySelectorAll: (selector) => selector === "[data-label]" ? [id("refresh"), id("share")] : [],
+    },
+    Option: class { constructor(label, value) { this.textContent = label; this.value = value; } },
     setTimeout: (callback) => timers.push(callback),
   });
   const names = ["App", "applyDocumentTheme", "applyHostStyleVariables", "applyHostFonts"];
@@ -85,11 +100,12 @@ async function panel(replies) {
     for (const name of names) this.setExport(name, name === "App" ? App : () => {});
   }, { context });
   const module = new vm.SourceTextModule(source, { context });
-  await module.link(() => sdk);
+  const i18n = new vm.SourceTextModule(translations, { context });
+  await module.link((specifier) => specifier === "./i18n.js" ? i18n : sdk);
   await module.evaluate();
   await settle();
   return {
-    calls, id, sent,
+    calls, id, sent, shared, documentElement, callbacks,
     receive: callbacks.toolresult,
     async fallback() {
       for (const callback of timers.splice(0)) callback();
@@ -97,17 +113,16 @@ async function panel(replies) {
     },
     async save(sync = true, model) {
       if (model) {
-        id("model").value = "value:" + model;
+        id("model").value = model;
         id("model").listeners.change();
       }
       id("sync").checked = sync;
       id("sync").listeners.change();
-      id("defaults").listeners.submit({ preventDefault() {} });
+      id("save").listeners.click();
       await settle();
     },
     async reset() {
-      id("reset-dialog").returnValue = "reset";
-      id("reset-dialog").listeners.close();
+      id("confirm-reset").listeners.click();
       await settle();
     },
     model: () => id("effective-model").children?.[0].textContent,
@@ -290,4 +305,339 @@ test("a Bridge-only save preserves Codex recovery until an explicit sync succeed
   await view.save();
   assert.equal(view.id("recovery").hidden, true);
   assert.deepEqual(view.sent.slice(1).map((args) => args.sync_codex_config), [true, false, true]);
+});
+
+function withLocale(base, preference) {
+  return {
+    ...base,
+    bridge_defaults: { ...base.bridge_defaults, ui_locale: preference },
+    effective_defaults: { ...base.effective_defaults, ui_locale: preference ?? "auto" },
+    sources: { ...base.sources, ui_locale: preference === null ? "default" : "bridge_config" },
+  };
+}
+
+function localeReceipt(preference, overrides = {}) {
+  const { snapshot, ...data } = mutation("ok", withLocale(verified(), preference)).structuredContent;
+  return { isError: false, structuredContent: {
+    ...data, ui_locale: preference, effective_ui_locale: preference, source: "bridge_config", ...overrides,
+  } };
+}
+
+function deferred() {
+  let finish;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  return { finish, pending };
+}
+
+function type(view, field, value) {
+  const input = view.id("custom-" + field);
+  input.value = value;
+  input.listeners.input({ target: input });
+}
+
+test("custom ID patterns accept the Bridge grammar under the HTML v flag", async () => {
+  const view = await panel([read()]);
+  await view.fallback();
+  for (const [field, max] of [["model", 128], ["thinking", 64]]) {
+    const pattern = new RegExp(view.id("custom-" + field).pattern, "v");
+    for (const valid of ["a", "0", "Demo-1._alpha", "a".repeat(max)]) {
+      assert.equal(pattern.test(valid), true, field + " should accept " + valid);
+    }
+    for (const invalid of ["", "-demo", ".demo", "_demo", "bad id", "a/b", "aé", "a\n", "a".repeat(max + 1)]) {
+      assert.equal(pattern.test(invalid), false, field + " should reject " + invalid);
+    }
+  }
+});
+
+test("model labels use exact IDs and concise tags, and efforts omit descriptions", async () => {
+  const data = verified();
+  data.models = [{
+    id: "demo-model", display_name: "DEMO-MODEL", is_default: true, hidden: true,
+    supported_reasoning_efforts: [{ value: "demo-effort", description: "Verbose fixture description" }],
+  }];
+  const view = await panel([read(data), localeReceipt("zh-CN")]);
+  await view.fallback();
+  const option = (field) => view.id(field).children[1];
+  assert.equal(option("model").value, "demo-model");
+  assert.equal(option("model").textContent, "DEMO-MODEL · Default · Hidden");
+  assert.equal(option("thinking").textContent, "demo-effort");
+  view.id("lang-zh").listeners.click();
+  await settle();
+  assert.equal(option("model").textContent, "DEMO-MODEL · 默认 · 隐藏");
+  assert.equal(option("thinking").textContent, "demo-effort");
+  assert.equal(view.id("refresh").attributes["aria-label"], "刷新默认设置");
+});
+
+test("unlisted model and effort overrides keep their exact option labels and values across a language change", async () => {
+  const data = verified("other-model");
+  data.bridge_defaults.thinking = data.effective_defaults.thinking = "demo-effort";
+  data.sources.thinking = "bridge_config";
+  data.models = [{
+    id: "demo-model", display_name: "Demo Model", is_default: true, hidden: false,
+    supported_reasoning_efforts: [{ value: "low", description: "Fixture description" }],
+  }];
+  const view = await panel([read(data), localeReceipt("zh-CN")], { locale: "en-US" });
+  await view.fallback();
+
+  const choices = () => ["model", "thinking"].map((field) => {
+    const select = view.id(field);
+    const selected = select.children.find((option) => option.value === select.value);
+    return [selected.value, selected.textContent, selected.disabled];
+  });
+  const expected = [["other-model", "other-model", false], ["demo-effort", "demo-effort", false]];
+  assert.equal(view.documentElement.lang, "en");
+  assert.deepEqual(choices(), expected);
+  view.id("lang-zh").listeners.click();
+  await settle();
+  assert.equal(view.documentElement.lang, "zh-CN");
+  assert.deepEqual(choices(), expected);
+  assert.equal(view.id("save").disabled, true);
+});
+
+test("the latest language persists serially while drafts and overlapping refresh results stay isolated", async () => {
+  const first = deferred();
+  const refresh = deferred();
+  const last = deferred();
+  const initial = verified();
+  const view = await panel([read(initial), first.pending, refresh.pending, last.pending], { locale: "en-US" });
+  await view.fallback();
+  view.id("model").value = ":custom";
+  view.id("model").listeners.change();
+  type(view, "model", "custom-model");
+  view.id("sync").checked = true;
+  const durations = view.id("watch_timeout_sec-presets").children;
+  durations.at(-1).listeners.click();
+  type(view, "watch_timeout_sec", "9000");
+  view.id("lang-zh").listeners.click();
+  assert.equal(view.documentElement.lang, "zh-CN");
+  assert.equal(view.id("custom-model").value, "custom-model");
+  assert.equal(view.id("custom-watch_timeout_sec").value, "9000");
+  assert.equal(view.id("sync").checked, true);
+  // Hidden-model refresh retains the draft. Its old locale cannot override a newer intent.
+  view.id("hidden-models").checked = true;
+  const reading = view.id("hidden-models").listeners.change();
+  view.id("lang-en").listeners.click();
+  view.id("lang-zh").listeners.click();
+  view.id("lang-en").listeners.click();
+  assert.equal(view.documentElement.lang, "en");
+  assert.equal(view.calls.filter((name) => name === "app_set_ui_locale").length, 1);
+  first.finish(localeReceipt("zh-CN"));
+  await settle();
+  assert.deepEqual(view.sent.filter((args) => Object.hasOwn(args, "ui_locale")), [
+    { ui_locale: "zh-CN" }, { ui_locale: "en" },
+  ]);
+  last.finish(localeReceipt("en"));
+  await settle();
+  refresh.finish(read({ ...withLocale(initial, "zh-CN"), include_hidden: true }));
+  await reading;
+  assert.equal(view.documentElement.lang, "en");
+  assert.equal(view.id("custom-model").value, "custom-model");
+  assert.equal(view.id("custom-watch_timeout_sec").value, "9000");
+  assert.equal(view.id("sync").checked, true);
+  assert.equal(view.id("hidden-models").checked, true);
+});
+
+test("a contradictory language receipt reports failure without rolling back the language or disabling edits", async () => {
+  const view = await panel([read(), localeReceipt("zh-CN", { source: "default" }), localeReceipt("zh-CN")]);
+  await view.fallback();
+  view.id("lang-zh").listeners.click();
+  await settle();
+  assert.equal(view.documentElement.lang, "zh-CN");
+  assert.equal(view.id("fields").disabled, false);
+  assert.match(view.id("locale-error").textContent, /无法确认语言设置已保存/);
+  view.id("lang-zh").listeners.click();
+  await settle();
+  assert.equal(view.id("locale-error").textContent, "");
+  assert.deepEqual(view.calls, ["app_get_defaults", "app_set_ui_locale", "app_set_ui_locale"]);
+});
+
+test("invalid custom durations cannot save and explicit 14400 does not collapse to unset", async () => {
+  const data = verified();
+  const saved = withLocale(data, "en");
+  saved.bridge_defaults.watch_timeout_sec = 14400;
+  saved.bridge_defaults.notify_interval_sec = 75;
+  saved.effective_defaults.notify_interval_sec = 75;
+  saved.sources.watch_timeout_sec = saved.sources.notify_interval_sec = "bridge_config";
+  const afterReset = withLocale(verified(null), "en");
+  const view = await panel([read(withLocale(data, "en")), mutation("ok", saved), mutation("ok", afterReset)]);
+  await view.fallback();
+  const watch = view.id("watch_timeout_sec-presets").children;
+  const notify = view.id("notify_interval_sec-presets").children;
+  assert.equal(watch[2].attributes["aria-pressed"], "true");
+  assert.equal(notify[0].attributes["aria-pressed"], "true");
+  watch.at(-1).listeners.click();
+  notify.at(-1).listeners.click();
+  for (const invalid of ["59", "86401", "60.5", ""]) {
+    type(view, "watch_timeout_sec", invalid);
+    assert.equal(view.id("custom-watch_timeout_sec").attributes["aria-invalid"], "true");
+    assert.equal(view.id("save").disabled, true);
+  }
+  type(view, "watch_timeout_sec", "14400");
+  type(view, "notify_interval_sec", "14401");
+  assert.equal(view.id("custom-notify_interval_sec").attributes["aria-invalid"], "true");
+  assert.equal(view.id("save").disabled, true);
+  type(view, "notify_interval_sec", "75");
+  await view.save(false);
+  assert.deepEqual(view.sent[1], { watch_timeout_sec: 14400, notify_interval_sec: 75,
+    sync_codex_config: false, include_hidden: false });
+  assert.equal(watch.at(-1).attributes["aria-pressed"], "true");
+  assert.equal(view.id("custom-watch_timeout_sec").value, "14400");
+  await view.reset();
+  assert.deepEqual(view.sent[2], { reset_all: true, include_hidden: false });
+  assert.equal(watch[2].attributes["aria-pressed"], "true");
+  assert.equal(notify[0].attributes["aria-pressed"], "true");
+  assert.equal(view.id("reset").disabled, true);
+  assert.equal(view.documentElement.lang, "en");
+});
+
+test("monitor and locale snapshot fields must have valid types and agree with their provenance", async () => {
+  const initial = verified();
+  const view = await panel([read(initial)]);
+  for (const invalid of [
+    { bridge_defaults: { ...initial.bridge_defaults, notify_interval_sec: true } },
+    { effective_defaults: { ...initial.effective_defaults, watch_timeout_sec: "14400" } },
+    { bridge_defaults: { ...initial.bridge_defaults, watch_timeout_sec: 60.5 } },
+    { bridge_defaults: { ...initial.bridge_defaults, ui_locale: "fr" } },
+    { sources: { ...initial.sources, ui_locale: "bridge_config" } },
+  ]) {
+    view.receive(read({ ...initial, ...invalid }));
+    assert.equal(view.model(), undefined);
+  }
+  await view.fallback();
+  assert.equal(view.model(), "demo-model");
+});
+
+test("snapshots validate stored override grammar while allowing Codex-native names", async () => {
+  const base = verified();
+  const native = verified(null);
+  native.codex_defaults = { model: "Vendor/model name", thinking: "Vendor effort" };
+  Object.assign(native.effective_defaults, native.codex_defaults);
+  Object.assign(native.sources, { model: "codex_config", thinking: "codex_config" });
+  const view = await panel([read(native)]);
+  for (const [field, value] of [
+    ["model", "bad id"], ["model", "m".repeat(129)], ["thinking", "two words"], ["thinking", "t".repeat(65)],
+    ["default_profile", "../demo"], ["default_profile", "Default"], ["default_profile", "PR-REVIEW-LOOP"],
+    ["default_profile", "demo\u200fprofile"],
+  ]) {
+    view.receive(read({
+      ...base,
+      bridge_defaults: { ...base.bridge_defaults, [field]: value },
+      effective_defaults: { ...base.effective_defaults, [field]: value },
+      sources: { ...base.sources, [field]: "bridge_config" },
+    }));
+    assert.equal(view.model(), undefined, field + " = " + value);
+  }
+  await view.fallback();
+  assert.equal(view.model(), "Vendor/model name");
+  assert.equal(view.id("effective-thinking").children[0].textContent, "Vendor effort");
+});
+
+test("mutation receipts reject malformed stored overrides and unobserved claims", async () => {
+  const base = verified();
+  for (const flags of [
+    { bridge_defaults: { ...base.bridge_defaults, model: "bad id" } },
+    { bridge_defaults: { ...base.bridge_defaults, thinking: "two words" } },
+    { bridge_defaults: { ...base.bridge_defaults, default_profile: "../demo" } },
+    { bridge_config_observed: 1 },
+    { bridge_config_observed: undefined },
+    { status: "error", detail: "Fixture read failed", bridge_config_observed: false, exists: false,
+      bridge_defaults: verified(null).bridge_defaults },
+  ]) {
+    const error = flags.status === "error";
+    const reply = mutation(error ? "error" : "ok", base, error ? flags
+      : { codex_config_synced: true, codex_config_path: codexPath, ...flags });
+    const view = await panel([read(base), reply, read(base)]);
+    await view.fallback();
+    await view.save();
+    assert.deepEqual(view.calls, ["app_get_defaults", "app_update_defaults", "app_get_defaults"]);
+    assert.match(view.id("error").textContent, /Could not confirm the update response/);
+  }
+});
+
+test("same-language durability retry survives a refresh and a failed retry", async () => {
+  const preference = "zh-CN";
+  const saved = withLocale(verified(), preference);
+  const retry = "python3 -B bridge.py config set --ui-locale=zh-CN --json";
+  const locale = { ui_locale: preference, effective_ui_locale: preference, source: "bridge_config" };
+  const partial = mutation("partial", saved, { bridge_config_published: true, detail: "Fixture sync failed" },
+    true, "Repeat the same language update to confirm durability.", { bridge: retry });
+  Object.assign(partial.structuredContent, locale);
+  const failedRetry = mutation("error", saved, { detail: "Fixture sync still failing" });
+  Object.assign(failedRetry.structuredContent, locale);
+  const view = await panel([read(), partial, read(saved), failedRetry, read(saved), localeReceipt(preference)]);
+  await view.fallback();
+
+  view.id("lang-zh").listeners.click();
+  await settle();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.equal(view.documentElement.lang, preference);
+    assert.match(view.id("locale-error").textContent, /无法确认语言设置已保存/);
+    assert.ok(view.id("locale-recovery").textContent.includes(retry));
+    await view.id("refresh").listeners.click();
+    assert.ok(view.id("locale-recovery").textContent.includes(retry));
+    view.id("lang-zh").listeners.click();
+    await settle();
+  }
+  assert.deepEqual(view.sent.filter((args) => Object.hasOwn(args, "ui_locale")), [
+    { ui_locale: preference }, { ui_locale: preference }, { ui_locale: preference },
+  ]);
+  assert.equal(view.id("locale-error").textContent, "");
+  assert.equal(view.id("locale-recovery").hidden, true);
+});
+
+const unconfirmedPreference = "zh-CN";
+const visibleLocale = withLocale(verified(), unconfirmedPreference);
+const unverifiedLocaleReply = {
+  isError: true,
+  structuredContent: { status: "error", receipt: { status: "error", detail: "Fixture receipt unavailable" },
+    receipt_verified: false, recovery: null, retry_commands: {}, ui_locale: null, effective_ui_locale: null, source: null },
+};
+const observedLocaleError = mutation("error", visibleLocale, { detail: "Fixture directory sync failed" });
+Object.assign(observedLocaleError.structuredContent, {
+  ui_locale: unconfirmedPreference, effective_ui_locale: unconfirmedPreference, source: "bridge_config",
+});
+
+for (const [kind, reply] of [["unverified reply", unverifiedLocaleReply], ["observed sync error", observedLocaleError]]) {
+  test(kind + " remains retryable after Refresh without a recovery command", async () => {
+    const retry = deferred();
+    const view = await panel([read(), reply, read(visibleLocale), retry.pending]);
+    await view.fallback();
+    view.id("lang-zh").listeners.click();
+    await settle();
+    assert.match(view.id("locale-error").textContent, /无法确认语言设置已保存/);
+    assert.equal(view.id("locale-recovery").hidden, true);
+
+    await view.id("refresh").listeners.click();
+    assert.equal(view.documentElement.lang, unconfirmedPreference);
+    assert.match(view.id("locale-error").textContent, /无法确认语言设置已保存/);
+    view.id("lang-zh").listeners.click();
+    view.id("lang-zh").listeners.click();
+    assert.deepEqual(view.sent.filter((args) => Object.hasOwn(args, "ui_locale")), [
+      { ui_locale: unconfirmedPreference }, { ui_locale: unconfirmedPreference },
+    ]);
+    assert.match(view.id("locale-error").textContent, /无法确认语言设置已保存/);
+    retry.finish(localeReceipt(unconfirmedPreference));
+    await settle();
+    assert.equal(view.id("locale-error").textContent, "");
+    assert.equal(view.id("locale-recovery").hidden, true);
+  });
+}
+
+test("a different language selection supersedes the previous unconfirmed intent", async () => {
+  const replacement = deferred();
+  const view = await panel([read(), unverifiedLocaleReply, read(withLocale(verified(), "en")), replacement.pending]);
+  await view.fallback();
+  view.id("lang-zh").listeners.click();
+  await settle();
+  await view.id("refresh").listeners.click();
+  assert.equal(view.documentElement.lang, "zh-CN");
+  assert.match(view.id("locale-error").textContent, /无法确认语言设置已保存/);
+  view.id("lang-en").listeners.click();
+  assert.equal(view.documentElement.lang, "en");
+  assert.equal(view.id("locale-error").textContent, "");
+  assert.deepEqual(view.sent.filter((args) => Object.hasOwn(args, "ui_locale")), [
+    { ui_locale: "zh-CN" }, { ui_locale: "en" },
+  ]);
+  replacement.finish(localeReceipt("en"));
+  await settle();
 });

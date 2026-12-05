@@ -442,7 +442,8 @@ class DispatchProfileTests(unittest.TestCase):
         metadata = self.round_meta(prepared["round_id"])
         pin = metadata.read_bytes()
         profile.unlink()
-        config.write_text('{"default_profile":')
+        # A pinned round can outlive the profile file while monitoring defaults still validate.
+        self.receipt_write(config, {"default_profile": "team-review"})
         pinned_preview = self.json_ok(self.dry("--round-id", prepared["round_id"]))
         check(pinned_preview, "team-review", "pinned")
         self.assertEqual(metadata.read_bytes(), pin)
@@ -455,6 +456,57 @@ class DispatchProfileTests(unittest.TestCase):
             legacy_metadata.pop(key)
         self.receipt_write(legacy_path, legacy_metadata)
         check(self.json_ok(self.dry("--round-id", legacy["round_id"])), "default", "legacy")
+
+    def test_monitor_timeout_precedence_preview_dispatch_and_watch(self):
+        config = self.runtime / "config.json"
+        for stored, explicit, expected in (
+            (None, None, 14400.0), (7200, None, 7200), (7200, "0.3", 0.3), (7200, "0", 0.0),
+        ):
+            with self.subTest(stored=stored, explicit=explicit):
+                self.receipt_write(config, {"watch_timeout_sec": stored, "notify_interval_sec": 1200}
+                                   if stored is not None else {})
+                config.chmod(0o600)
+                flags = ("--timeout", explicit) if explicit else ()
+                preview = self.json_ok(self.dry("--task-text", "Fixture task", *flags))
+                self.assertEqual(preview["watch_timeout_sec"], expected)
+                self.assertEqual(preview["notify_interval_sec"], 1200 if stored else None)
+                self.assertEqual(preview["recommended_notification_timeout_sec"], preview["notify_interval_sec"])
+
+                def interrupt(*args, **kwargs):
+                    self.assertEqual(kwargs["timeout_sec"], expected)
+                    raise RuntimeError("Observed watch timeout")
+
+                with mock.patch.object(bridge.RolloutFollower, "wait_for_terminal", side_effect=interrupt) as wait:
+                    observed = self.invoke("watch", "--no-sidebar-badge", *flags)
+                    self.assertEqual(observed.rc, 1)
+                    wait.assert_called_once()
+
+                def capture(args, *unused, **kwargs):
+                    self.assertEqual(args.timeout, expected)
+                    return 0
+
+                with (mock.patch.object(bridge, "_reserve_dispatch", return_value=({}, "")),
+                      mock.patch.object(bridge, "_run_dispatch", side_effect=capture) as run):
+                    self.assertEqual(self.live("--task-text", "Fixture task", *flags).rc, 0)
+                    run.assert_called_once()
+
+    def test_invalid_monitor_config_fails_before_dispatch_side_effects(self):
+        config = self.runtime / "config.json"
+        self.receipt_write(config, {"watch_timeout_sec": 60.0})
+        config.chmod(0o600)
+        before = tree_image(self.runtime)
+        for flags in ((), ("--profile", "default", "--timeout=0.5")):
+            with self.subTest(flags=flags):
+                common = ("--task-text", "Fixture task", "--no-wait", *flags)
+                with mock.patch.object(bridge, "_reserve_dispatch", wraps=bridge._reserve_dispatch) as reserve:
+                    preview = self.dry(*common, json_output=False)
+                    live = self.invoke("dispatch", *common, queue=self.accepted)
+                    reserve.assert_not_called()
+                self.assertEqual((preview.rc, live.rc), (1, 1))
+                self.assertEqual(preview.stderr, live.stderr)
+                self.assertIn("watch_timeout_sec", live.stderr)
+        self.assertEqual(self.invoke("watch", "--no-sidebar-badge").rc, 1)
+        self.assertEqual(tree_image(self.runtime), before)
 
     def test_load_rejects_unsafe_persisted_default_profile_name(self):
         state = self.receipt_read(self.state)

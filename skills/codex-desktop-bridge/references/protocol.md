@@ -6,14 +6,18 @@ Use the CLI next to the loaded skill. The external runtime root defaults to `~/.
 
 ```text
 config show [--json]
-config set [--model MODEL] [--thinking EFFORT] [--default-profile NAME] [--sync-codex-config] [--json]
-config unset [--model] [--thinking] [--default-profile] [--json]
+config set [--model MODEL] [--thinking EFFORT] [--default-profile NAME]
+  [--watch-timeout SEC] [--notify-interval SEC] [--ui-locale auto|zh-CN|en]
+  [--unset FIELD ...] [--sync-codex-config] [--json]
+config unset [--model] [--thinking] [--default-profile] [--watch-timeout] [--notify-interval] [--ui-locale] [--json]
 models [--timeout SEC] [--include-hidden] [--json]
 ```
 
-Bridge stores overrides in `config.json` under the selected external runtime root. A missing file means no overrides. Reads require a regular single-link file, mode `0600`, at most 16 KiB, and a strict UTF-8 JSON object with only `model`, `thinking`, and `default_profile`. Model IDs have up to 128 ASCII characters, and effort IDs have up to 64. Each starts with a letter or digit and can include dots, underscores, and hyphens. Profiles follow the rules below.
+Bridge stores overrides in `config.json` under the selected external runtime root. A missing file means no stored settings. Reads require a regular single-link file, mode `0600`, at most 16 KiB, and a strict UTF-8 JSON object with only `model`, `thinking`, `default_profile`, `watch_timeout_sec`, `notify_interval_sec`, and `ui_locale`. Model IDs have up to 128 ASCII characters, and effort IDs have up to 64. Each starts with a letter or digit and can include dots, underscores, and hyphens. Profiles follow the rules below.
 
-`config show` reports the Bridge and Codex values, effective defaults, and per-field sources. An unavailable Codex probe leaves the Codex values null and preserves the successful Bridge receipt. `config set` and `config unset` use a runtime config lock and atomic replacement. Sync is opt-in through `config set --sync-codex-config`. It applies all stored launch overrides to the root `model` and `model_reasoning_effort` in the selected Codex home's `config.toml`. The Codex home must already be a directory. Sync refuses linked or special files, inputs over 1 MiB, invalid TOML, and existing target values that cannot be safely replaced. It preserves the existing mode, using `0600` for a new file.
+v2.6.0 accepts integer `watch_timeout_sec` from 60 to 86400 (default 14400) and integer `notify_interval_sec` from 60 to 14400 (default Auto). The panel reads `ui_locale` as `auto`, `zh-CN`, or `en`. Automatic language follows the host locale, then the browser language, then English. The panel's **Reset Overrides** clears the five override fields and keeps `ui_locale` under the same config lock.
+
+`config show --json` and `models --json` report the stored Bridge values, Codex model and effort, effective defaults, and per-field sources. `config show --json` also reports `recommended_notification_timeout_sec`, the reminder interval in seconds or null for Auto. An unavailable Codex probe leaves the Codex values null and preserves the successful Bridge receipt. `config set` and `config unset` use a runtime config lock and atomic replacement. Clearing the last field removes the file under the same lock. After an unconfirmed directory sync, repeat the same update to verify durability. Sync is opt-in through `config set --sync-codex-config`. It applies all stored launch overrides to the root `model` and `model_reasoning_effort` in the selected Codex home's `config.toml`. The Codex home must already be a directory. Sync refuses linked or special files, inputs over 1 MiB, invalid TOML, and existing target values that cannot be safely replaced. It preserves the existing mode, using `0600` for a new file.
 
 `models` starts a short-lived app-server in an empty temporary working directory with plugins disabled and project trust suppressed. It issues read-only RPCs with the selected Codex account home and sends no thread or turn requests. Codex startup can initialize or update its own files in that home, such as SQLite stores, an installation ID, and system skills. The catalog uses one five-second default budget, follows up to 20 pages, and filters hidden models unless requested. The configuration read gets up to three seconds within that budget. A successful catalog remains available with a warning if the defaults read fails. `models` exits 0 on success, 1 when unavailable, 2 for argument errors, and 130 on interruption. A configured model absent from the visible catalog leaves the rows without a default badge. A configured effort becomes the displayed default on the selected row only when that row advertises the effort.
 
@@ -128,7 +132,7 @@ A profile may include one `<!-- INLINE_DIRECTIVE: single-line text -->` in its l
 
 `dispatch --dry-run --json` validates the binding, round, paths, profile, and rework quota and returns the formatted message. Omit `--json` for a readable preview. The preview uses read-only checks and stops if the project lock is busy or the records need reconciliation. `--allow-resume` requires a confirmed idle Desktop writer. The token is provisional, and an automatically selected round ID may change before live dispatch.
 
-Dispatch attaches the watcher before submitting the correlated queue trigger. Use Antigravity’s background task mechanism and wait for its completion notification. The bridge’s default timeout is four hours. Choose background and CLI timeouts that cover the expected queue wait plus execution time.
+Dispatch attaches the watcher before submitting the correlated queue trigger. Use Antigravity’s background task mechanism and wait for its completion notification. The watch budget for `dispatch`, `watch`, and `answer-question --watch` follows explicit `--timeout`, then Bridge `watch_timeout_sec`, then four hours. Dispatch previews report `watch_timeout_sec`, `notify_interval_sec`, and `recommended_notification_timeout_sec`. When the recommendation is set, pass it to background `run_command` as `NotificationTimeoutSeconds`. With Auto, omit the parameter and use the host's behavior. Choose the watch budget to cover the expected queue wait and execution time.
 
 ## Live watch and sidebar title
 

@@ -22,7 +22,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from _loader import PACKAGE_DIR, ROOT, bridge
-from test_config_models import FIXTURE_SERVER
+from test_config_models import FIXTURE_SERVER, NEW_DEFAULTS, NEW_SOURCES, NEW_UNSET
 
 
 SERVER = ROOT / "mcp" / "server.py"
@@ -150,7 +150,7 @@ class McpAppTests(unittest.TestCase):
         self.assertEqual(len(replies), 9)
         initialize = replies[0]["result"]
         self.assertEqual(initialize["protocolVersion"], "2026-01-01")
-        self.assertEqual(initialize["serverInfo"], {"name": "codex-desktop-bridge-defaults", "version": "2.5.0"})
+        self.assertEqual(initialize["serverInfo"], {"name": "codex-desktop-bridge-defaults", "version": "2.6.0"})
         self.assertEqual(initialize["capabilities"], {
             "tools": {}, "resources": {}, "extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": [MIME]}},
         })
@@ -158,6 +158,21 @@ class McpAppTests(unittest.TestCase):
         self.assertEqual(replies[2], {"jsonrpc": "2.0", "id": 0, "result": {}})
         self.assertEqual([reply["error"]["code"] for reply in replies[3:8]], [-32700, -32700, -32600, -32601, -32602])
         self.assertEqual(replies[-1]["result"], {})
+
+    def test_stdio_numeric_request_ids_keep_the_server_alive(self):
+        first, overflow, invalid, malformed, last = self.exchange(
+            self.request("ping", request_id=7.0),
+            b'{"jsonrpc":"2.0","id":1e999,"method":"ping"}',
+            self.request("ping", request_id=True),
+            b'{"jsonrpc":"2.0","id":NaN,"method":"ping"}',
+            self.request("ping", request_id=7.5),
+        )
+        self.assertIs(type(first["id"]), float)
+        self.assertEqual(first, {"jsonrpc": "2.0", "id": 7.0, "result": {}})
+        self.assertEqual([reply["error"]["code"] for reply in (overflow, invalid, malformed)],
+                         [-32600, -32600, -32700])
+        self.assertTrue(all(reply["id"] is None for reply in (overflow, invalid, malformed)))
+        self.assertEqual(last, {"jsonrpc": "2.0", "id": 7.5, "result": {}})
 
     def test_resource_and_tool_metadata(self):
         listed, read, missing, tools = self.exchange(
@@ -174,7 +189,7 @@ class McpAppTests(unittest.TestCase):
         })
         self.assertEqual(read["result"]["contents"], [{"uri": URI, "mimeType": MIME, "text": APP.read_text()}])
         self.assertEqual(missing["error"]["code"], -32602)
-        open_tool, get, update = tools["result"]["tools"]
+        open_tool, get, update, language = tools["result"]["tools"]
         self.assertEqual(get["inputSchema"]["properties"]["timeout"],
                          {"type": "number", "minimum": 1, "maximum": 30})
         self.assertEqual(open_tool["name"], "open_codex_defaults")
@@ -190,9 +205,16 @@ class McpAppTests(unittest.TestCase):
                 {"type": "global", "title": "Codex Bridge"},
             ]},
         })
-        for entry, name in ((get, "app_get_defaults"), (update, "app_update_defaults")):
+        for entry, name in ((get, "app_get_defaults"), (update, "app_update_defaults"),
+                            (language, "app_set_ui_locale")):
             self.assertEqual(entry["name"], name)
             self.assertEqual(entry["_meta"], {"ui": {"visibility": ["app"]}})
+
+        self.assertEqual(language["inputSchema"], {
+            "type": "object", "properties": {"ui_locale": {"type": ["string", "null"],
+                                                          "enum": ["auto", "zh-CN", "en", None]}},
+            "required": ["ui_locale"], "additionalProperties": False,
+        })
 
     def test_resource_rejects_links_non_utf8_and_oversize(self):
         path = self.base / "app.html"
@@ -226,9 +248,9 @@ class McpAppTests(unittest.TestCase):
         self.assertEqual(data["catalog"]["status"], "ok")
         self.assertEqual(data["catalog"]["cli_version"], "1.2.3")
         self.assertEqual(data["sources"], {"model": "codex_config", "thinking": "bridge_config",
-                                          "default_profile": "bridge_config"})
+                                          "default_profile": "bridge_config", **NEW_SOURCES})
         self.assertEqual(data["effective_defaults"], {"model": "demo-model", "thinking": "alternate-effort",
-                                                     "default_profile": "team-review"})
+                                                     "default_profile": "team-review", **NEW_DEFAULTS})
         self.assertEqual([model["id"] for model in data["models"]], ["demo-model", "other-model"])
         self.assertIn({"value": "demo-effort", "description": "Future option"},
                       data["models"][0]["supported_reasoning_efforts"])
@@ -247,7 +269,7 @@ class McpAppTests(unittest.TestCase):
         data = offline["structuredContent"]
         self.assertEqual(data["catalog"]["status"], "unavailable")
         self.assertEqual(data["models"], [])
-        self.assertEqual(data["sources"], {"model": "unset", "thinking": "unset", "default_profile": "default"})
+        self.assertEqual(data["sources"], {"model": "unset", "thinking": "unset", "default_profile": "default", **NEW_SOURCES})
         self.assertEqual(data["effective_defaults"]["default_profile"], "default")
         self.assertEqual(data["profiles"][-1]["name"], "team-review")
 
@@ -281,7 +303,7 @@ class McpAppTests(unittest.TestCase):
         receipt = self.update({"model": "demo-model", "thinking": "demo-effort", "default_profile": "team-review"})
         self.assertIs(receipt["isError"], False)
         self.assertEqual(receipt["structuredContent"]["snapshot"]["bridge_defaults"],
-                         {"model": "demo-model", "thinking": "demo-effort", "default_profile": "team-review"})
+                         {"model": "demo-model", "thinking": "demo-effort", "default_profile": "team-review", **NEW_UNSET})
         self.assertEqual(self.config.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.toml.read_bytes(), original)
 
@@ -296,10 +318,124 @@ class McpAppTests(unittest.TestCase):
         self.assertEqual(self.toml.read_bytes(), synced)
 
         result = self.update({"reset_all": True}, server=self.cached_server)
-        self.assertEqual(result["structuredContent"]["snapshot"]["bridge_defaults"], dict.fromkeys(
-            ("model", "thinking", "default_profile")))
-        self.assertEqual(json.loads(self.config.read_bytes()), {})
+        self.assertEqual(result["structuredContent"]["snapshot"]["bridge_defaults"],
+                         {"model": None, "thinking": None, "default_profile": None, **NEW_UNSET})
+        self.assertIs(result["structuredContent"]["receipt"]["exists"], False)
+        self.assertFalse(self.config.exists())
         self.assertEqual(self.toml.read_bytes(), synced)
+
+    def test_locale_only_tool_and_reset_preserve_language(self):
+        self.catalog_fixture()
+        self.profile("team-review.md", "# Review")
+        original = b'model = "demo-model"\n'
+        self.toml.write_bytes(original)
+        for locale in ("auto", "en", "zh-CN"):
+            with self.subTest(locale=locale):
+                response = self.tool("app_set_ui_locale", {"ui_locale": locale})["result"]
+                self.assertFalse(response["isError"])
+                data = response["structuredContent"]
+                self.assertEqual((data["status"], data["receipt_verified"]), ("ok", True))
+                self.assertEqual((data["ui_locale"], data["effective_ui_locale"], data["source"]),
+                                 (locale, locale, "bridge_config"))
+                self.assertNotIn("snapshot", data)
+        self.assertFalse(self.log.exists())
+        changes = {"model": "demo-model", "thinking": "demo-effort", "default_profile": "team-review",
+                   "watch_timeout_sec": 86400, "notify_interval_sec": 14400}
+        update = self.update(changes)["structuredContent"]
+        self.assertTrue(update["receipt_verified"])
+        self.assertEqual(update["snapshot"]["bridge_defaults"], changes | {"ui_locale": "zh-CN"})
+        self.update({"watch_timeout_sec": None})
+        reset = self.update({"reset_all": True})["structuredContent"]
+        self.assertTrue(reset["receipt_verified"])
+        self.assertIs(reset["receipt"]["exists"], True)
+        self.assertEqual(json.loads(self.config.read_bytes()), {"ui_locale": "zh-CN"})
+        probes = self.probes()
+        cleared = self.tool("app_set_ui_locale", {"ui_locale": None})["result"]["structuredContent"]
+        self.assertEqual((cleared["ui_locale"], cleared["effective_ui_locale"], cleared["source"]),
+                         (None, "auto", "default"))
+        self.assertEqual(self.probes(), probes)
+        self.assertFalse(self.config.exists())
+        self.assertEqual(self.toml.read_bytes(), original)
+
+    def test_corrupt_config_leaves_locale_unobserved_in_cli_and_mcp(self):
+        self.root.mkdir()
+        before = b'{"ui_locale":"zh-CN","watch_timeout_sec":59}'
+        self.config.write_bytes(before)
+        self.config.chmod(0o600)
+        proc = subprocess.run([sys.executable, "-B", str(BRIDGE), "config", "set", "--ui-locale=en", "--json"],
+                              env=self.env, capture_output=True, timeout=5)
+        self.assertEqual(proc.returncode, 1, proc.stderr.decode())
+        receipt = json.loads(proc.stdout)
+        self.assertEqual(receipt["status"], "error")
+        self.assertIs(receipt["bridge_config_observed"], False)
+        self.assertIsNone(receipt["exists"])
+        self.assertIsNone(receipt["bridge_defaults"])
+        self.assertEqual(self.config.read_bytes(), before)
+
+        result = self.tool("app_set_ui_locale", {"ui_locale": "en"})["result"]
+        self.assertIs(result["isError"], True)
+        data = result["structuredContent"]
+        self.assertEqual(data["status"], "error")
+        self.assertIs(data["receipt_verified"], False)
+        self.assertEqual(set(data["receipt"]), {"status", "detail"})
+        self.assertEqual(data["retry_commands"], {})
+        for key in ("ui_locale", "effective_ui_locale", "source", "recovery"):
+            self.assertIsNone(data[key])
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertFalse(self.log.exists())
+
+    def test_observed_locale_error_can_report_the_preexisting_preference(self):
+        panel = self.panel_module()
+        receipt = {"status": "error", "detail": "Fixture write denied", "config_path": str(self.config),
+                   "bridge_config_observed": True, "exists": True,
+                   "bridge_defaults": dict.fromkeys(panel.ALL_FIELDS) | {"ui_locale": "zh-CN"}}
+        with mock.patch.object(panel, "bridge_json", return_value=(receipt, 1)):
+            result = panel.set_ui_locale("en")
+        self.assertIs(result["isError"], True)
+        data = result["structuredContent"]
+        self.assertIs(data["receipt_verified"], True)
+        self.assertEqual((data["ui_locale"], data["effective_ui_locale"], data["source"]),
+                         ("zh-CN", "zh-CN", "bridge_config"))
+        self.assertIsNone(data["recovery"])
+        self.assertEqual(data["retry_commands"], {})
+
+    def test_locale_receipt_rejects_wrong_exit_preference_and_types(self):
+        panel = self.panel_module()
+        base = {"status": "ok", "config_path": str(self.config), "exists": True, "bridge_config_observed": True,
+                "bridge_defaults": dict.fromkeys(panel.ALL_FIELDS) | {"ui_locale": "en"}}
+        for patch, exit_code in (
+            ({}, 1), ({"exists": False}, 0), ({"codex_config_synced": True}, 0),
+            ({"bridge_defaults": base["bridge_defaults"] | {"ui_locale": "zh-CN"}}, 0),
+            ({"bridge_defaults": base["bridge_defaults"] | {"watch_timeout_sec": 60.0}}, 0),
+            ({"bridge_config_published": "true"}, 0),
+            ({"bridge_config_observed": 1}, 0),
+            ({"status": "error", "detail": "Fixture read failed", "bridge_config_observed": False,
+              "exists": False, "bridge_defaults": dict.fromkeys(panel.ALL_FIELDS)}, 1),
+        ):
+            with self.subTest(patch=patch, exit_code=exit_code), mock.patch.object(
+                panel, "bridge_json", return_value=(base | patch, exit_code)
+            ) as invoke:
+                result = panel.call_tool({"name": "app_set_ui_locale", "arguments": {"ui_locale": "en"}})
+                self.assertTrue(result["isError"])
+                self.assertFalse(result["structuredContent"]["receipt_verified"])
+                self.assertIsNone(result["structuredContent"]["source"])
+                invoke.assert_called_once_with("config", "set", "--ui-locale=en")
+
+    def test_partial_removal_can_return_an_absent_config(self):
+        panel = self.panel_module()
+        receipt = {"status": "partial", "bridge_config_published": True, "exists": False,
+                   "bridge_config_observed": True,
+                   "config_path": str(self.config), "detail": "Directory sync incomplete",
+                   "bridge_defaults": dict.fromkeys(panel.ALL_FIELDS)}
+        with mock.patch.object(panel, "bridge_json", return_value=(receipt, 1)):
+            data = panel.set_ui_locale(None)["structuredContent"]
+        self.assertTrue(data["receipt_verified"])
+        self.assertEqual(data["effective_ui_locale"], "auto")
+        self.assertIn("--unset=ui_locale", data["retry_commands"]["bridge"])
+        expected = dict.fromkeys(panel.OVERRIDE_FIELDS)
+        self.assertTrue(panel.valid_update_receipt(receipt, 1, expected, False))
+        self.assertFalse(panel.valid_update_receipt(receipt | {"bridge_defaults": receipt["bridge_defaults"]
+                                                              | {"ui_locale": "en"}}, 1, expected, False))
 
     def test_invalid_arguments_and_unsafe_profiles_fail_closed(self):
         invalid_args = (
@@ -311,6 +447,14 @@ class McpAppTests(unittest.TestCase):
             ("app_update_defaults", {"sync_codex_config": 1}), ("open_codex_defaults", {"include_hidden": "true"}),
             ("app_get_defaults", {"timeout": True}), ("app_get_defaults", {"timeout": 0.5}),
             ("app_get_defaults", {"timeout": 31}),
+            ("app_update_defaults", {"watch_timeout_sec": 60.0}),
+            ("app_update_defaults", {"watch_timeout_sec": True}),
+            ("app_update_defaults", {"watch_timeout_sec": 86401}),
+            ("app_update_defaults", {"notify_interval_sec": 59}),
+            ("app_update_defaults", {"notify_interval_sec": 14401}),
+            ("app_update_defaults", {"ui_locale": "en"}),
+            ("app_set_ui_locale", {}), ("app_set_ui_locale", {"ui_locale": "zh"}),
+            ("app_set_ui_locale", {"ui_locale": False}), ("app_set_ui_locale", {"ui_locale": "en", "other": None}),
             ("app_get_defaults", {"timeout": float("nan")}),
         )
         requests = (self.request("tools/call", {"name": name, "arguments": args})
@@ -339,7 +483,11 @@ class McpAppTests(unittest.TestCase):
         with mock.patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(out):
             code = bridge.main(["config", "set", "--model=other-model", "--unset=thinking", "--sync-codex-config", "--json"])
         self.assertEqual(code, 1)
-        self.assertEqual(json.loads(out.getvalue())["status"], "error")
+        receipt = json.loads(out.getvalue())
+        self.assertEqual(receipt["status"], "error")
+        self.assertIs(receipt["bridge_config_observed"], True)
+        self.assertIs(receipt["exists"], True)
+        self.assertEqual(receipt["bridge_defaults"]["model"], "demo-model")
         self.assertEqual(self.config.read_bytes(), before)
         self.assertEqual(self.toml.read_bytes(), invalid)
 
@@ -390,12 +538,12 @@ class McpAppTests(unittest.TestCase):
 
     def test_timeout_refreshes_once_after_an_uncertain_write(self):
         panel = self.panel_module()
-        fields = {"model": "demo-model", "thinking": None, "default_profile": None}
+        fields = {"model": "demo-model", "thinking": None, "default_profile": None, **NEW_UNSET}
         calls = [
             panel.BridgeCommandError("The Bridge command timed out."),
             ({"status": "unavailable", "reason": "cli_unavailable", "bridge_defaults": fields,
               "codex_defaults": {"model": None, "thinking": None}, "models": [],
-              "warnings": ["demo catalog warning"], "effective_defaults": {**fields, "default_profile": "default"}}, 1),
+              "warnings": ["demo catalog warning"], "effective_defaults": {**fields, "default_profile": "default", **NEW_DEFAULTS}}, 1),
             ({"profiles": [], "config_exists": True, "warnings": ["demo profile warning"]}, 0),
         ]
         with mock.patch.object(panel, "bridge_json", side_effect=calls) as invoke:
@@ -445,7 +593,7 @@ class McpAppTests(unittest.TestCase):
 
     def test_incomplete_or_failed_models_receipt_reports_unavailable_defaults(self):
         panel = self.panel_module()
-        fields = dict.fromkeys(("model", "thinking", "default_profile"))
+        fields = {"model": None, "thinking": None, "default_profile": None, **NEW_UNSET}
         for models, code in (
             ({"status": "unavailable"}, 1),
             ({"status": "unavailable", "reason": "invalid_bridge_config", "bridge_defaults": fields}, 1),
@@ -463,15 +611,17 @@ class McpAppTests(unittest.TestCase):
     def test_models_receipt_must_agree_with_recomputed_defaults_and_sources(self):
         panel = self.panel_module()
         models = {
-            "status": "ok", "bridge_defaults": {"model": "demo-model", "thinking": None, "default_profile": None},
+            "status": "ok", "bridge_defaults": {"model": "demo-model", "thinking": None, "default_profile": None, **NEW_UNSET},
             "codex_defaults": {"model": "other-model", "thinking": "demo-effort"},
-            "effective_defaults": {"model": "demo-model", "thinking": "demo-effort", "default_profile": "default"},
-            "sources": {"model": "bridge_config", "thinking": "codex_config", "default_profile": "default"},
+            "effective_defaults": {"model": "demo-model", "thinking": "demo-effort", "default_profile": "default", **NEW_DEFAULTS},
+            "sources": {"model": "bridge_config", "thinking": "codex_config", "default_profile": "default", **NEW_SOURCES},
             "models": [], "warnings": [],
         }
         for update, allowed in (
             ({}, True),
             ({"effective_defaults": {**models["effective_defaults"], "model": "other-model"}}, False),
+            ({"effective_defaults": {**models["effective_defaults"], "watch_timeout_sec": 14400.0}}, False),
+            ({"effective_defaults": {**models["effective_defaults"], "ui_locale": "fr"}}, False),
             ({"effective_defaults": {**models["effective_defaults"], "thinking": None}}, False),
             ({"effective_defaults": {**models["effective_defaults"], "default_profile": None}}, False),
             ({"sources": {**models["sources"], "model": "codex_config"}}, False),
@@ -486,10 +636,50 @@ class McpAppTests(unittest.TestCase):
                 self.assertEqual(data["sources"], models["sources"] if allowed else None)
                 self.assertEqual(data["effective_defaults"], models["effective_defaults"] if allowed else None)
 
+    def test_stored_override_grammar_applies_to_arguments_and_receipts(self):
+        panel = self.panel_module()
+        fields = dict.fromkeys(panel.ALL_FIELDS) | {"model": "demo-model", "ui_locale": "en"}
+        codex = {"model": "Vendor/model name", "thinking": "Vendor effort"}
+        receipt = {"status": "ok", "exists": True, "bridge_config_observed": True,
+                   "bridge_defaults": fields, "config_path": str(self.config)}
+        self.assertTrue(panel.valid_update_receipt(receipt, 0, {"ui_locale": "en"}, False))
+        for field, value in (("model", "bad id"), ("model", "m" * 129), ("thinking", "two words"),
+                             ("thinking", "t" * 65), ("default_profile", "../demo"),
+                             ("default_profile", "Default"), ("default_profile", "PR-REVIEW-LOOP"),
+                             ("default_profile", "demo\u200fprofile")):
+            with self.subTest(field=field, value=value):
+                with self.assertRaises(panel.InvalidParams):
+                    panel.validate_tool_args("app_update_defaults", {field: value})
+                malformed = fields | {field: value}
+                self.assertFalse(panel.valid_update_receipt(receipt | {"bridge_defaults": malformed}, 0,
+                                                            {"ui_locale": "en"}, False))
+                effective, sources = panel.resolve_defaults(malformed, codex)
+                models = {"status": "ok", "bridge_defaults": malformed, "codex_defaults": codex,
+                          "effective_defaults": effective, "sources": sources, "models": [], "warnings": []}
+                with mock.patch.object(panel, "bridge_json", side_effect=[(models, 0), ({}, 0)]):
+                    self.assertEqual(panel.defaults_snapshot()["defaults_status"], "unavailable")
+
+        for profile in ("default", "pr-review-loop", "Team review", "评审流程", "team\u2028review"):
+            with self.subTest(profile=profile):
+                panel.validate_tool_args("app_update_defaults", {"default_profile": profile})
+                self.assertTrue(panel.valid_update_receipt(receipt | {"bridge_defaults": fields
+                                                                       | {"default_profile": profile}},
+                                                            0, {"ui_locale": "en"}, False))
+
+        fields = dict.fromkeys(panel.ALL_FIELDS)
+        effective, sources = panel.resolve_defaults(fields, codex)
+        models = {"status": "ok", "bridge_defaults": fields, "codex_defaults": codex, "effective_defaults": effective,
+                  "sources": sources, "models": [], "warnings": []}
+        with mock.patch.object(panel, "bridge_json", side_effect=[(models, 0), ({}, 0)]):
+            data = panel.defaults_snapshot()
+        self.assertEqual(data["defaults_status"], "verified")
+        self.assertEqual(data["codex_defaults"], codex)
+
     def test_mutation_receipt_matches_requested_fields_publication_and_sync(self):
         panel = self.panel_module()
-        fields = {"model": "demo-model", "thinking": None, "default_profile": None}
-        receipt = {"status": "ok", "exists": True, "bridge_defaults": fields, "config_path": str(self.config)}
+        fields = {"model": "demo-model", "thinking": None, "default_profile": None, **NEW_UNSET}
+        receipt = {"status": "ok", "exists": True, "bridge_config_observed": True,
+                   "bridge_defaults": fields, "config_path": str(self.config)}
         codex_flags = {"codex_config_path": str(self.toml), "codex_config_synced": True}
         publication = {"codex_config_path": str(self.toml), "codex_config_published": True,
                        "codex_config_synced": False, "detail": "Directory sync incomplete"}
@@ -916,7 +1106,7 @@ class McpAppTests(unittest.TestCase):
         for tag in ("main", "form", "dialog", "script", "style", "progress"):
             self.assertIn(tag, tags)
         roles = [attrs["role"] for _, attrs in parser.tags if "role" in attrs]
-        self.assertCountEqual(roles, ["status", "alert"])
+        self.assertCountEqual(roles, ["status", "group", "status", "alert", "status"])
         for _, attrs in parser.tags:
             for attr in ("src", "href", "srcset", "action", "poster"):
                 self.assertNotRegex(attrs.get(attr, ""), r"(?i)(?:https?:)?//")

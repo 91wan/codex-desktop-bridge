@@ -1,6 +1,11 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { build } from "esbuild";
+import { createRequire } from "node:module";
+import { join, resolve } from "node:path";
+
+const dependencyDir = resolve(process.env.BRIDGE_UI_NODE_MODULES ?? fileURLToPath(new URL("node_modules/", import.meta.url)));
+const require = createRequire(join(dependencyDir, "..", "package.json"));
+const { build } = require("esbuild");
 
 const root = new URL("./", import.meta.url);
 const artifact = new URL("../app.html", root);
@@ -13,12 +18,13 @@ if (args.length > 1 || (args.length === 1 && args[0] !== "--check")) {
 const [template, css, sdkLicense, zodLicense, extraNotices] = await Promise.all([
   read("src/index.html"),
   read("src/styles.css"),
-  read("node_modules/@modelcontextprotocol/ext-apps/LICENSE"),
-  read("node_modules/zod/LICENSE"),
+  readFile(join(dependencyDir, "@modelcontextprotocol/ext-apps/LICENSE"), "utf8"),
+  readFile(join(dependencyDir, "zod/LICENSE"), "utf8"),
   read("third-party-notices.txt"),
 ]);
 const bundled = await build({
   absWorkingDir: fileURLToPath(root),
+  nodePaths: [dependencyDir],
   entryPoints: ["src/app.js"],
   bundle: true,
   format: "iife",

@@ -10,79 +10,129 @@
 <body>
   <main id="panel" aria-busy="true">
     <header class="panel-header">
-      <h1>Codex Defaults</h1>
-      <p id="catalog" class="pill" hidden></p>
+      <h1 data-text="title">Codex Defaults</h1>
+      <div class="header-actions">
+        <p id="catalog" class="pill" role="status">Connecting</p>
+        <div class="language" role="group" data-label="language" aria-label="Panel language">
+          <button id="lang-zh" type="button" data-label="chinese" aria-label="简体中文" aria-pressed="false">中</button>
+          <button id="lang-en" type="button" data-label="english" aria-label="English" aria-pressed="true">EN</button>
+        </div>
+        <button id="refresh" class="icon" type="button" data-label="refresh" aria-label="Refresh defaults" title="Refresh defaults" disabled>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+               stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path d="M20 7v5h-5M4 17v-5h5M6.1 7a7 7 0 0 1 11.6-1.3L20 8M4 16l2.3 2.3A7 7 0 0 0 18 17"/>
+          </svg>
+        </button>
+      </div>
     </header>
 
-    <dl class="summary" aria-label="Effective defaults">
-      <div><dt>Effective model</dt><dd id="effective-model">—</dd></div>
-      <div><dt>Reasoning effort</dt><dd id="effective-thinking">—</dd></div>
-      <div><dt>Workflow profile</dt><dd id="effective-default_profile">—</dd></div>
-    </dl>
+    <section class="summary-card" data-label="effective" aria-label="Effective defaults">
+      <dl class="summary">
+        <div><dt data-text="model">Model</dt><dd id="effective-model">—</dd></div>
+        <div><dt data-text="thinking">Reasoning effort</dt><dd id="effective-thinking">—</dd></div>
+        <div><dt data-text="default_profile">Workflow profile</dt><dd id="effective-default_profile">—</dd></div>
+        <div><dt data-text="watch_timeout_sec">Monitor timeout</dt><dd id="effective-watch_timeout_sec">—</dd></div>
+      </dl>
+    </section>
 
-    <progress id="progress" aria-label="Working"></progress>
-    <div id="status" class="banner" role="status" aria-live="polite"></div>
+    <progress id="progress" data-label="working" aria-label="Working"></progress>
+    <div id="status" class="banner" role="status"></div>
     <div id="error" class="banner" role="alert"></div>
-    <aside id="recovery" class="banner" aria-label="Durability recovery" hidden></aside>
+    <div id="locale-error" class="banner" role="status"></div>
+    <aside id="recovery" class="banner" data-label="recovery" aria-label="Durability recovery" hidden></aside>
+    <aside id="locale-recovery" class="banner" data-label="localeRecovery" aria-label="Language durability recovery" hidden></aside>
     <ul id="warnings" hidden></ul>
 
-    <form id="defaults">
-      <fieldset id="fields" disabled aria-label="Bridge overrides">
-        <div class="field">
-          <label for="model">Default Model</label>
-          <p id="model-hint" class="hint">Choose a catalog model, enter an ID, or inherit from Codex.</p>
-          <select id="model" aria-describedby="model-hint"></select>
-          <div id="custom-model-field" class="custom" hidden>
-            <label for="custom-model">Custom model ID</label>
-            <input id="custom-model" type="text" maxlength="128" spellcheck="false" autocomplete="off"
-                   aria-describedby="model-hint" disabled>
+    <form id="defaults" novalidate>
+      <fieldset id="fields" disabled data-label="form" aria-label="Bridge overrides">
+        <section class="card" aria-labelledby="model-heading">
+          <h2 id="model-heading" data-text="modelWorkflow">Model &amp; Workflow</h2>
+
+          <div class="field">
+            <div class="label-row">
+              <label for="model" data-text="modelLabel">Default model</label>
+              <label class="check" for="hidden-models">
+                <input id="hidden-models" type="checkbox">
+                <span data-text="hiddenModels">Show hidden models</span>
+              </label>
+            </div>
+            <select id="model"></select>
+            <div id="custom-model-field" class="custom" hidden>
+              <label for="custom-model" data-text="customModel">Custom model ID</label>
+              <input id="custom-model" type="text" maxlength="128" spellcheck="false" autocomplete="off"
+                     aria-describedby="invalid-model" disabled>
+              <p id="invalid-model" class="validation" data-text="invalidModel" hidden>Enter a valid model ID.</p>
+            </div>
           </div>
-          <label class="check" for="hidden-models">
-            <input id="hidden-models" type="checkbox"> Show hidden models
+
+          <div class="field">
+            <label for="thinking" data-text="thinkingLabel">Reasoning effort</label>
+            <select id="thinking"></select>
+            <div id="custom-thinking-field" class="custom" hidden>
+              <label for="custom-thinking" data-text="customThinking">Custom effort</label>
+              <input id="custom-thinking" type="text" maxlength="64" spellcheck="false" autocomplete="off"
+                     aria-describedby="invalid-thinking" disabled>
+              <p id="invalid-thinking" class="validation" data-text="invalidThinking" hidden>Enter a valid effort ID.</p>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="default_profile" data-text="profileLabel">Default workflow profile</label>
+            <select id="default_profile"></select>
+            <details id="directive-preview">
+              <summary data-text="directive">Workflow directive</summary>
+              <p id="directive" class="preview"></p>
+            </details>
+          </div>
+
+          <label class="check sync" for="sync">
+            <input id="sync" type="checkbox" disabled>
+            <span data-text="sync">Sync model and effort to Codex config.toml. Timeouts and language stay in Bridge.</span>
           </label>
-        </div>
+        </section>
 
-        <div class="field">
-          <label for="thinking">Reasoning Effort</label>
-          <p id="thinking-hint" class="hint">Options follow the selected model. You can also enter a custom effort.</p>
-          <select id="thinking" aria-describedby="thinking-hint"></select>
-          <div id="custom-thinking-field" class="custom" hidden>
-            <label for="custom-thinking">Custom reasoning effort</label>
-            <input id="custom-thinking" type="text" maxlength="64" spellcheck="false" autocomplete="off"
-                   aria-describedby="thinking-hint" disabled>
-          </div>
-        </div>
-
-        <div class="field">
-          <label for="default_profile">Default Workflow Profile</label>
-          <p id="profile-hint" class="hint">Applies to future rounds. Existing rounds keep their pinned profile.</p>
-          <select id="default_profile" aria-describedby="profile-hint directive"></select>
-          <p id="directive" class="preview"></p>
-        </div>
-
-        <label class="check sync" for="sync">
-          <input id="sync" type="checkbox" disabled>
-          Also sync model and thinking to Codex config.toml (explicit opt-in)
-        </label>
+        <section class="card" aria-labelledby="monitor-heading">
+          <h2 id="monitor-heading" data-text="background">Background Monitoring</h2>
+          <fieldset class="field">
+            <legend data-text="watchLabel">Total watch timeout</legend>
+            <div class="presets" id="watch_timeout_sec-presets"></div>
+            <div id="custom-watch_timeout_sec-field" class="custom" hidden>
+              <label for="custom-watch_timeout_sec" data-text="watchSeconds">Watch timeout in seconds (60–86400)</label>
+              <input id="custom-watch_timeout_sec" type="number" min="60" max="86400" step="1" inputmode="numeric"
+                     aria-describedby="invalid-watch_timeout_sec" disabled>
+              <p id="invalid-watch_timeout_sec" class="validation" data-text="invalidWatch" hidden>Enter a whole number from 60 to 86400.</p>
+            </div>
+          </fieldset>
+          <fieldset class="field">
+            <legend data-text="reminderLabel">Check-in reminder</legend>
+            <div class="presets" id="notify_interval_sec-presets"></div>
+            <div id="custom-notify_interval_sec-field" class="custom" hidden>
+              <label for="custom-notify_interval_sec" data-text="reminderSeconds">Reminder interval in seconds (60–14400)</label>
+              <input id="custom-notify_interval_sec" type="number" min="60" max="14400" step="1" inputmode="numeric"
+                     aria-describedby="invalid-notify_interval_sec" disabled>
+              <p id="invalid-notify_interval_sec" class="validation" data-text="invalidReminder" hidden>Enter a whole number from 60 to 14400.</p>
+            </div>
+          </fieldset>
+        </section>
       </fieldset>
 
-      <div class="actions">
-        <button id="save" class="primary" type="submit" disabled>Save Defaults</button>
-        <button id="reset" type="button" disabled>Reset Overrides</button>
-        <button id="refresh" type="button" disabled>Refresh</button>
-      </div>
-      <button id="share" class="share" type="button" hidden disabled>Share Summary with Chat</button>
+      <footer class="actions">
+        <div class="secondary-actions">
+          <button id="reset" type="button" data-text="reset" disabled>Reset Overrides</button>
+          <button id="share" type="button" data-text="share" data-label="shareChat"
+                  aria-label="Share Summary with Chat" title="Share Summary with Chat" hidden disabled>Share Summary</button>
+        </div>
+        <button id="save" class="primary" type="button" data-text="save" disabled>Save Defaults</button>
+      </footer>
     </form>
 
-    <dialog id="reset-dialog" aria-labelledby="reset-title">
-      <form method="dialog">
-        <h2 id="reset-title">Reset Bridge overrides?</h2>
-        <p>This removes all three Bridge overrides and keeps your Codex config.toml values.</p>
-        <div class="actions">
-          <button value="cancel" autofocus>Cancel</button>
-          <button value="reset" class="danger">Reset Overrides</button>
-        </div>
-      </form>
+    <dialog id="reset-dialog" aria-labelledby="reset-title" aria-describedby="reset-detail">
+      <h2 id="reset-title" data-text="resetTitle">Reset Bridge overrides?</h2>
+      <p id="reset-detail" data-text="resetDetail">This clears all five Bridge overrides and keeps your Codex config.toml and panel language.</p>
+      <div class="actions">
+        <button id="cancel-reset" type="button" data-text="cancel">Cancel</button>
+        <button id="confirm-reset" type="button" class="danger" data-text="reset">Reset Overrides</button>
+      </div>
     </dialog>
   </main>
   <!-- script -->

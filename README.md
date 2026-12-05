@@ -168,11 +168,11 @@ Live `dispatch` and `watch` pause with exit `9` and a 🟡 sidebar badge when th
 
 Submit an async answer with `answer-question --project PROJECT --call-id CALL_ID --answer TEXT --watch --json`. A trusted optional `PostToolUse` hook can deliver the answer during the active turn. Answer blocking questions in Codex Desktop and use the receipt's watch command to resume. See the [optional question reply hook](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md#optional-posttooluse-question-reply).
 
-### Codex Defaults panel in Antigravity
+### Codex Defaults panel in Antigravity v2.6.0
 
-In Antigravity App v2.34.0 or later, open **Codex Defaults** from the side panel Plugins menu or **Codex Bridge** from Plugins in the left sidebar. In a conversation, call `open_codex_defaults` to open the side pane. Change the model, reasoning effort, and workflow profile, then select **Save Defaults**. Each save starts with Codex TOML sync unchecked. Confirm **Reset Overrides** to remove the Bridge values and fall back to Codex and the built-in workflow profile.
+In Antigravity App v2.34.0 or later, open **Codex Defaults** from the side panel Plugins menu or **Codex Bridge** from Plugins in the left sidebar. In a conversation, call `open_codex_defaults` to open the side pane. Edit the model, reasoning effort, workflow profile, and background monitoring settings, then select **Save Defaults**. Codex TOML sync is an explicit opt-in for model and effort. In either panel, use **中 | EN** to change the display language and save it immediately without losing form edits. Until you choose a language, the panel follows the host locale, then the browser language. Confirm **Reset Overrides** to clear the five Bridge overrides while keeping the panel language and Codex TOML.
 
-The Antigravity App hides the panel's app-only tools from the conversation model. Refresh, Save, and Reset call Bridge directly with zero model turns. Where the host supports it, **Share Summary with Chat** adds a summary of where the effective defaults came from. Antigravity CLI connects to the same MCP server as plain-text tools, ignores app-only visibility, and has no visual panel. [Antigravity MCP Apps documentation](https://antigravity.google/docs/mcp-apps/)
+The Antigravity App hides the panel's app-only tools from the conversation model. Refresh, Save, Reset, and language changes call Bridge directly with zero model turns. Where the host supports it, **Share Summary with Chat** adds a summary of where the effective defaults came from. Antigravity CLI connects to the same MCP server as plain-text tools, ignores app-only visibility, and has no visual panel. [Antigravity MCP Apps documentation](https://antigravity.google/docs/mcp-apps/)
 
 The panel caps each Bridge subprocess at 512 KiB of standard output. An oversized profile response leaves a warning and the other defaults available. If the model catalog response exceeds the cap, the panel reports that it could not verify the defaults. Tool results that would reach 1 MiB return a short error so you can refresh before making another change.
 
@@ -183,6 +183,17 @@ npm ci --prefix mcp/ui
 node mcp/ui/build.mjs
 node mcp/ui/build.mjs --check
 ```
+
+### Background monitoring defaults
+
+`dispatch`, `watch`, and `answer-question --watch` use the explicit `--timeout` when supplied, the Bridge watch timeout when configured, or four hours. In Antigravity, pass the non-null `recommended_notification_timeout_sec` from `config show --json` or a dispatch preview to background `run_command` as `NotificationTimeoutSeconds`. Auto leaves the host's behavior in effect.
+
+```bash
+codex-desktop-bridge config set --watch-timeout 7200 --notify-interval 1800 --ui-locale en
+codex-desktop-bridge config unset --watch-timeout --notify-interval
+```
+
+Watch timeout accepts 60–86400 whole seconds, and the reminder interval accepts 60–14400. These settings and `ui_locale` (`auto`, `zh-CN`, or `en`) live in the Bridge runtime's `config.json`.
 
 ### Launch defaults and available models
 
@@ -404,11 +415,11 @@ Antigravity 会检查就绪状态，创建并绑定 Desktop 聊天、派发 Mark
 
 异步问题可用 `answer-question --project PROJECT --call-id CALL_ID --answer TEXT --watch --json` 提交回答。启用并信任选配的 `PostToolUse` hook 后，可在当前轮次内交付回答。阻塞式问题请在 Codex Desktop 回答，再按回执中的命令继续观察。[可选问题回复 hook](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md#optional-posttooluse-question-reply)
 
-### Antigravity 的 Codex 默认值面板
+### Antigravity 的 Codex 默认值面板（v2.6.0）
 
-使用 Antigravity App v2.34.0 或更高版本，在右侧面板的 Plugins 菜单打开 **Codex Defaults**，或在左侧栏的 Plugins 打开全页视图 **Codex Bridge**。在会话中调用 `open_codex_defaults` 也可打开右侧面板。选择模型、推理强度和工作流配置后，点击 **Save Defaults**。每次保存时，Codex TOML 同步选项都从未勾选状态开始。点击 **Reset Overrides** 并确认后，Bridge 会移除覆盖值，恢复使用 Codex 默认值及内置工作流配置。
+使用 Antigravity App v2.34.0 或更高版本，在右侧面板的 Plugins 菜单打开 **Codex Defaults**，或在左侧栏的 Plugins 打开全页视图 **Codex Bridge**。在会话中调用 `open_codex_defaults` 也可打开右侧面板。编辑模型、推理强度、工作流配置和后台监控时间后，点击 **保存默认设置**。如需将模型和推理强度同步至 Codex TOML，请主动勾选。侧栏和全页视图均可通过 **中 | EN** 即时切换并保存语言，同时保留表单中的编辑内容。未指定语言时，面板优先跟随宿主语言，其次跟随浏览器语言。确认 **重置覆盖项** 会清除五个 Bridge 覆盖项，并保留面板语言和 Codex TOML。
 
-Antigravity App 对会话模型隐藏仅供面板调用的工具。刷新、保存和重置直接调用 Bridge，无需消耗模型轮次。宿主支持时，**Share Summary with Chat** 可将当前生效默认值的来源加入会话。Antigravity CLI 将同一 MCP 服务器的工具作为纯文本工具使用，忽略仅供面板使用的可见性标记，且不显示可视化面板。[Antigravity MCP Apps 官方文档](https://antigravity.google/docs/mcp-apps/)
+Antigravity App 对会话模型隐藏仅供面板调用的工具。刷新、保存、重置和语言切换直接调用 Bridge，无需消耗模型轮次。宿主支持时，**Share Summary with Chat** 可将当前生效默认值的来源加入会话。Antigravity CLI 将同一 MCP 服务器的工具作为纯文本工具使用，忽略仅供面板使用的可见性标记，且不显示可视化面板。[Antigravity MCP Apps 官方文档](https://antigravity.google/docs/mcp-apps/)
 
 面板将每次 Bridge 子进程的标准输出限制在 512 KiB。配置列表响应超限时，面板显示警告，其他默认值仍可用。模型目录响应超限时，面板会提示无法核实默认值。工具结果达到 1 MiB 时会返回简短错误，可先刷新再继续修改。
 
@@ -419,6 +430,17 @@ npm ci --prefix mcp/ui
 node mcp/ui/build.mjs
 node mcp/ui/build.mjs --check
 ```
+
+### 后台监控默认值
+
+`dispatch`、`watch` 和 `answer-question --watch` 依次采用显式 `--timeout`、Bridge 配置中的监控超时和内置的四小时默认值。在 Antigravity 中，若 `config show --json` 或派发预览返回的 `recommended_notification_timeout_sec` 有值，将其作为后台 `run_command` 的 `NotificationTimeoutSeconds`。选择自动时沿用宿主行为。
+
+```bash
+codex-desktop-bridge config set --watch-timeout 7200 --notify-interval 1800 --ui-locale zh-CN
+codex-desktop-bridge config unset --watch-timeout --notify-interval
+```
+
+监控超时支持 60–86400 整秒，提醒间隔支持 60–14400 整秒。这两项及 `ui_locale`（`auto`、`zh-CN` 或 `en`）均保存在 Bridge 运行目录的 `config.json`。
 
 ### 启动默认值与模型列表
 

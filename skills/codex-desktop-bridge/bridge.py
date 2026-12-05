@@ -87,7 +87,7 @@ try:
 except ImportError:  # Python 3.10
     tomllib = None
 
-BRIDGE_VERSION = "2.5.0"
+BRIDGE_VERSION = "2.6.0"
 SIDEBAR_BADGE_RUNNING = "🟢 "
 SIDEBAR_BADGE_ERROR = "🔴 "
 SIDEBAR_BADGE_QUESTION = "🟡 "
@@ -1099,7 +1099,7 @@ def _read_profile_at(directory: int, filename: str, name: str) -> tuple[dict[str
 
 def _round_profile(
     root: Path, state: dict[str, Any], explicit: Optional[str], metadata: Optional[dict[str, Any]],
-    *, preparing: bool = False,
+    *, preparing: bool = False, bridge_config: Optional[dict[str, Any]] = None,
 ) -> tuple[dict[str, str], Optional[str], str]:
     if explicit is not None:
         _validate_profile_name(explicit)
@@ -1113,7 +1113,9 @@ def _round_profile(
     elif "default_profile" in state:
         name, source = state["default_profile"], "project_state"
     else:
-        name = (_read_bridge_config(root) or {}).get("default_profile")
+        if bridge_config is None:
+            bridge_config = _read_bridge_config(root) or {}
+        name = bridge_config.get("default_profile")
         name, source = (name, "bridge_config") if name is not None else (DEFAULT_PROFILE, "default")
     pin, directive = _load_profile(root, name)
     return pin, directive, source
@@ -7106,7 +7108,17 @@ def _toml_basic_string(raw: str, *, multiline: bool = False) -> str:
     return re.sub(r"\\" + r"(?:" + continuation + r"u.{0,4}|U.{0,8}|.|$)", decode, raw)
 
 
-_BRIDGE_CONFIG_FIELDS = ("model", "thinking", "default_profile")
+_MONITOR_BOUNDS = {"watch_timeout_sec": (60, 86400), "notify_interval_sec": (60, 14400)}
+_MONITOR_FLAGS = {"watch_timeout_sec": "--watch-timeout", "notify_interval_sec": "--notify-interval"}
+_WATCH_TIMEOUT_DEFAULT = 14400
+_UI_LOCALES = ("auto", "zh-CN", "en")
+_BRIDGE_CONFIG_FIELDS = ("model", "thinking", "default_profile", *_MONITOR_BOUNDS, "ui_locale")
+_BRIDGE_ONLY_DEFAULTS = {
+    "default_profile": DEFAULT_PROFILE,
+    "watch_timeout_sec": _WATCH_TIMEOUT_DEFAULT,
+    "notify_interval_sec": None,
+    "ui_locale": "auto",
+}
 _BRIDGE_CONFIG_LIMIT = 16 * 1024
 _CODEX_CONFIG_LIMIT = 1024 * 1024
 _EFFORT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", re.ASCII)
@@ -7126,8 +7138,13 @@ def _validate_launch_overrides(settings: dict[str, Any]) -> None:
 
 def _validate_bridge_config(root: Path, config: Any, *, resolve_profile: bool = True) -> None:
     if not isinstance(config, dict) or config.keys() - set(_BRIDGE_CONFIG_FIELDS):
-        raise ValueError("Bridge config.json must be an object containing only model, thinking and default_profile.")
+        raise ValueError("Bridge config.json must be an object containing only " + ", ".join(_BRIDGE_CONFIG_FIELDS) + ".")
     _validate_launch_overrides(config)
+    for key, (minimum, maximum) in _MONITOR_BOUNDS.items():
+        if key in config and (type(config[key]) is not int or not minimum <= config[key] <= maximum):
+            raise ValueError(f"{key} must be an integer between {minimum} and {maximum}.")
+    if "ui_locale" in config and config["ui_locale"] not in _UI_LOCALES:
+        raise ValueError("ui_locale must be auto, zh-CN or en.")
     if "default_profile" in config:
         if resolve_profile:
             _load_profile(root, config["default_profile"])
@@ -7399,10 +7416,11 @@ def _effective_config_defaults(
     bridge: dict[str, Any], codex: dict[str, Optional[str]],
 ) -> tuple[dict[str, Any], dict[str, str]]:
     effective = {key: bridge[key] or codex[key] for key in _CODEX_CONFIG_KEYS}
-    effective["default_profile"] = bridge["default_profile"] or DEFAULT_PROFILE
     sources = {key: "bridge_config" if bridge[key] is not None else "codex_config" if codex[key] is not None else "none"
                for key in _CODEX_CONFIG_KEYS}
-    sources["default_profile"] = "bridge_config" if bridge["default_profile"] is not None else "default"
+    for key, default in _BRIDGE_ONLY_DEFAULTS.items():
+        effective[key] = bridge[key] if bridge[key] is not None else default
+        sources[key] = "bridge_config" if bridge[key] is not None else "default"
     return effective, sources
 
 
@@ -7422,12 +7440,13 @@ def _update_bridge_config(args: argparse.Namespace, receipt: dict[str, Any]) -> 
     removals = set(args.unset or ()) if setting else {key for key, value in options.items() if value}
     sync = setting and args.sync_codex_config
     if not changes and not removals and not sync:
-        raise ValueError("Specify --model, --thinking or --default-profile.")
+        raise ValueError("Specify a Bridge setting, an unset field, or --sync-codex-config.")
     if removals.intersection(changes):
         raise ValueError("Cannot set and unset the same Bridge override.")
     if setting:
         _validate_bridge_config(root, changes)
     if not root.exists() and not (setting and (changes or sync)):
+        receipt.update(bridge_config_observed=True, exists=False, bridge_defaults=_bridge_defaults({}))
         return
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     directory_chain: list[int] = []
@@ -7438,7 +7457,7 @@ def _update_bridge_config(args: argparse.Namespace, receipt: dict[str, Any]) -> 
     ):
         _check_config_directory(path, directory, directory_chain=directory_chain)
         current, info = _read_bridge_config_at(root, directory)
-        receipt.update(exists=info is not None, bridge_defaults=_bridge_defaults(current))
+        receipt.update(bridge_config_observed=True, exists=info is not None, bridge_defaults=_bridge_defaults(current))
         updated = {key: value for key, value in current.items() if key not in removals}
         if setting:
             updated.update(changes)
@@ -7471,15 +7490,21 @@ def _update_bridge_config(args: argparse.Namespace, receipt: dict[str, Any]) -> 
             _check_config_directory(path, directory, directory_chain=directory_chain)
             _check_config_file(directory, path.name, info)
 
-        if current != updated:
+        if not updated and info is not None:
+            check_bridge()
+            os.unlink(path.name, dir_fd=directory)
+            receipt.update(exists=False, bridge_defaults=_bridge_defaults({}), bridge_config_published=True)
+            _confirm_config_durability(path, directory, directory_chain=directory_chain)
+            _check_config_file(directory, path.name, None)
+        elif current != updated:
             try:
                 _write_json_atomic(path, updated, check_bridge, directory_chain=directory_chain)
             except _DirectoryDurabilityError:
                 receipt.update(exists=True, bridge_defaults=_bridge_defaults(updated), bridge_config_published=True)
                 raise
             receipt.update(exists=True, bridge_defaults=_bridge_defaults(updated), bridge_config_published=True)
-        elif info is not None:
-            # Identical bytes may come from a previous rename with a failed directory sync.
+        else:
+            # Identical bytes or an absent file may follow a publication with a failed directory sync.
             check_bridge()
             _confirm_config_durability(path, directory, directory_chain=directory_chain)
             _check_config_file(directory, path.name, info)
@@ -7509,6 +7534,7 @@ def cmd_config(args: argparse.Namespace) -> int:
             "bridge_defaults": bridge, "codex_defaults": codex,
             "codex_probe": {"status": probe["status"], "reason": probe["reason"]},
             "effective_defaults": effective, "sources": sources,
+            "recommended_notification_timeout_sec": effective["notify_interval_sec"],
         }
         if args.json:
             print(json.dumps(receipt, indent=2))
@@ -7521,7 +7547,7 @@ def cmd_config(args: argparse.Namespace) -> int:
         return 0
 
     receipt = {"status": "ok", "config_path": str(args.bridges_dir / "config.json"),
-               "exists": False, "bridge_defaults": _bridge_defaults({})}
+               "bridge_config_observed": False, "exists": None, "bridge_defaults": None}
     if args.config_action == "set":
         receipt.update(codex_config_synced=False, codex_config_path=None)
     code = 0
@@ -10089,7 +10115,7 @@ def cmd_models(args: argparse.Namespace) -> int:
     else:
         receipt = _probe_codex_catalog(args.codex_home, args.timeout, list_models=True, include_hidden=args.include_hidden)
     receipt["bridge_defaults"] = bridge
-    receipt["effective_defaults"], _ = _effective_config_defaults(bridge, receipt["codex_defaults"])
+    receipt["effective_defaults"], receipt["sources"] = _effective_config_defaults(bridge, receipt["codex_defaults"])
     if args.json:
         print(json.dumps(receipt, indent=2))
     elif receipt["status"] == "ok":
@@ -13319,7 +13345,16 @@ def _plan_dispatch(
                         run_token=run_token, message=message, profile_source=profile_source)
 
 
-def _print_dispatch_preview(args: argparse.Namespace, plan: DispatchPlan) -> None:
+def _resolve_watch_timeout(explicit: Optional[float], config: dict[str, Any]) -> float:
+    return explicit if explicit is not None else config.get("watch_timeout_sec", float(_WATCH_TIMEOUT_DEFAULT))
+
+
+def _command_watch_timeout(args: argparse.Namespace) -> float:
+    config = (_read_bridge_config(args.bridges_dir, resolve_profile=False) or {}) if args.timeout is None else {}
+    return _resolve_watch_timeout(args.timeout, config)
+
+
+def _print_dispatch_preview(args: argparse.Namespace, plan: DispatchPlan, notify: Optional[int]) -> None:
     if args.json:
         print(json.dumps({
             "dry_run": True, "project": args.project, "round_id": plan.round_id,
@@ -13328,10 +13363,13 @@ def _print_dispatch_preview(args: argparse.Namespace, plan: DispatchPlan) -> Non
             "task_path": str(plan.task_path) if plan.has_task else None, "report_path": str(plan.report_path),
             "profile": plan.profile, "profile_source": plan.profile_source, "inline_directive": plan.inline_directive,
             "rework": args.rework, "message": plan.message,
+            "watch_timeout_sec": args.timeout, "notify_interval_sec": notify,
+            "recommended_notification_timeout_sec": notify,
         }, ensure_ascii=False, indent=2))
     else:
         round_note = " (provisional round ID)" if args.round_id is None else ""
         print(f"Dry run for {args.project}/{plan.round_id}{round_note}, mode {plan.mode}, profile {plan.profile['name']}.")
+        print(f"Monitor timeout: {args.timeout:g}s. Reminder cadence: {str(notify) + 's' if notify is not None else 'Auto'}.")
         print("Run token is provisional.")
         print(plan.message)
 
@@ -13389,7 +13427,11 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                     raise ValueError(f"Cannot verify ownership of the legacy dispatch receipt for round {selected.name!r}.")
                 # Earlier bridge versions dispatched some rounds without round metadata.
                 profile_metadata = {}
-        profile, directive, profile_source = _round_profile(bridges_dir, state, args.profile, profile_metadata)
+        config = _read_bridge_config(bridges_dir, resolve_profile=False) or {}
+        args.timeout = _resolve_watch_timeout(args.timeout, config)
+        profile, directive, profile_source = _round_profile(
+            bridges_dir, state, args.profile, profile_metadata, bridge_config=config,
+        )
         planned_state = deepcopy(state)
         needs_reconciliation = reconcile_project_state_unlocked(
             bridges_dir, args.project, planned_state, write=False, keep_preview=True,
@@ -13404,7 +13446,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             _require_dispatch_rollout_identity(plan.rollout_path, boundary.fingerprint)
             if needs_reconciliation:
                 raise RuntimeError("Project state needs reconciliation; run status before previewing dispatch.")
-            _print_dispatch_preview(args, plan)
+            _print_dispatch_preview(args, plan, config.get("notify_interval_sec"))
             return 0
 
         dispatch_meta, codex_bin = _reserve_dispatch(
@@ -14401,6 +14443,7 @@ def _submit_question(
 def cmd_answer_question(args: argparse.Namespace) -> int:
     with contextlib.ExitStack() as cleanup:
         try:
+            timeout = _command_watch_timeout(args) if args.watch else None
             code, receipt, reserve, prepared = _submit_question(args, cleanup)
         except (OSError, RuntimeError, ValueError, RecursionError) as exc:
             code, receipt = _answer_error("rejected", str(exc), call_id=args.call_id)
@@ -14411,7 +14454,7 @@ def cmd_answer_question(args: argparse.Namespace) -> int:
         watch_args = argparse.Namespace(
             bridges_dir=args.bridges_dir, project=args.project, codex_home=args.codex_home,
             round_id=reserve["round_id"] if reserve else None, resume_inflight=reserve is not None,
-            attach_active=False, reverify_report=False, from_offset=None, timeout=args.timeout,
+            attach_active=False, reverify_report=False, from_offset=None, timeout=timeout,
             report_file=getattr(args, "report_file", None) if standalone_active else None,
             report_baseline=getattr(args, "report_baseline", None) if standalone_active else None,
             correlation_grace=30, start_timeout=120, no_sidebar_badge=args.no_sidebar_badge, json=True,
@@ -14432,6 +14475,7 @@ def cmd_watch(
 ) -> int:
     started_monotonic = time.monotonic()
     bridges_dir = args.bridges_dir
+    timeout = _command_watch_timeout(args) if args.timeout is None else args.timeout
     attach_active = getattr(args, "attach_active", False)
     turn_id = getattr(args, "turn_id", None)
     observe_questions = not getattr(args, "no_question_pause", False)
@@ -14599,7 +14643,7 @@ def cmd_watch(
         )
         status = follower.wait_for_terminal(
             watch_state=watch_state,
-            timeout_sec=_relay_wait_budget(deadline, args.timeout),
+            timeout_sec=_relay_wait_budget(deadline, timeout),
             start_timeout_sec=args.start_timeout if inflight else 0,
             on_wait=badge.begin if badge else None,
             queued_msg_id=queued_msg_id,
@@ -14626,7 +14670,7 @@ def cmd_watch(
             status=status,
             project=args.project,
             round_id=round_id,
-            timeout_sec=args.timeout,
+            timeout_sec=timeout,
             start_timeout_sec=args.start_timeout,
             correlation_grace_sec=args.correlation_grace,
         )
@@ -14687,6 +14731,14 @@ def _standalone_report_baseline(value: str) -> dict[str, Any]:
     raise argparse.ArgumentTypeError("Report baseline must be a SHA-256 digest or missing.")
 
 
+def _watch_timeout(value: str) -> float:
+    seconds = float(value)
+    # An explicit zero checks the existing rollout without waiting for new events.
+    if not math.isfinite(seconds) or seconds < 0:
+        raise argparse.ArgumentTypeError("Timeout must be non-negative and finite.")
+    return seconds
+
+
 def _question_timeout(value: str) -> float:
     seconds = float(value)
     if not math.isfinite(seconds) or seconds <= 0:
@@ -14735,12 +14787,16 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("--model", metavar="MODEL")
             command.add_argument("--thinking", metavar="EFFORT")
             command.add_argument("--default-profile", metavar="NAME")
+            for key, flag in _MONITOR_FLAGS.items():
+                command.add_argument(flag, dest=key, type=int, metavar="SEC")
+            command.add_argument("--ui-locale", choices=_UI_LOCALES)
             command.add_argument("--unset", action="append", choices=_BRIDGE_CONFIG_FIELDS, metavar="FIELD",
                                  help="Remove this override in the same update (repeatable)")
             command.add_argument("--sync-codex-config", action="store_true")
         elif action == "unset":
-            for name in ("model", "thinking", "default-profile"):
-                command.add_argument("--" + name, action="store_true")
+            for key in _BRIDGE_CONFIG_FIELDS:
+                flag = _MONITOR_FLAGS.get(key, "--" + key.replace("_", "-"))
+                command.add_argument(flag, dest=key, action="store_true")
 
     p_models = sub.add_parser("models", help="Read the Codex model catalog")
     p_models.add_argument("--timeout", type=_catalog_timeout, default=5.0, metavar="SEC")
@@ -14892,7 +14948,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_disp.add_argument("--no-wait", action="store_true", help="Queue message and return immediately without watching")
     p_disp.add_argument("--no-question-pause", action="store_true", help="Keep watching through pending questions")
     p_disp.add_argument("--no-sidebar-badge", action="store_true", help="Disable Antigravity sidebar title updates")
-    p_disp.add_argument("--timeout", type=float, default=14400.0, help="Max wait seconds (default: 4h)")
+    p_disp.add_argument("--timeout", type=_watch_timeout, help="Max wait seconds (Bridge setting or 4h by default)")
     p_disp.add_argument("--start-timeout", type=float, default=120.0, help="Idle queue-not-consumed watchdog seconds")
     p_disp.add_argument("--correlation-grace", type=float, default=30.0, help="Grace seconds after queue drain before reporting uncorrelated")
     p_disp.add_argument("--json", action="store_true")
@@ -14915,7 +14971,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--from-offset", type=int, help="Explicit rollout byte offset to start scanning from")
     p_watch.add_argument("--report-file", help="Optional report.md path to read on completion")
     p_watch.add_argument("--report-baseline", type=_standalone_report_baseline, help=argparse.SUPPRESS)
-    p_watch.add_argument("--timeout", type=float, default=14400.0)
+    p_watch.add_argument("--timeout", type=_watch_timeout, help="Bridge setting or 4h by default")
     p_watch.add_argument("--start-timeout", type=float, default=120.0)
     p_watch.add_argument("--correlation-grace", type=float, default=30.0)
     p_watch.add_argument("--json", action="store_true")
@@ -14930,7 +14986,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_answer.add_argument("--round-id")
     p_answer.add_argument("--report-file", help="Optional report path for a standalone active --watch")
     p_answer.add_argument("--report-baseline", type=_standalone_report_baseline, help=argparse.SUPPRESS)
-    p_answer.add_argument("--timeout", type=_question_timeout, default=14400.0)
+    p_answer.add_argument("--timeout", type=_question_timeout, help="Bridge setting or 4h by default")
     p_answer.add_argument("--no-sidebar-badge", action="store_true")
     p_answer.add_argument("--bridges-dir", default=argparse.SUPPRESS, metavar="DIR")
     p_answer.add_argument("--codex-home", default=argparse.SUPPRESS, metavar="DIR")

@@ -2,18 +2,28 @@ import {
   App, applyDocumentTheme, applyHostStyleVariables, applyHostFonts,
 } from "@modelcontextprotocol/ext-apps/app-with-deps";
 
-const app = new App({ name: "Codex Bridge Defaults", version: "2.5.0" });
+import { formatDuration, resolveLocale, translate } from "./i18n.js";
+
+const app = new App({ name: "Codex Bridge Defaults", version: "2.6.0" });
 const byId = (id) => document.getElementById(id);
-const fieldNames = ["model", "thinking", "default_profile"];
-const sources = {
-  bridge_config: "Bridge Override",
-  codex_config: "Codex Default",
-  default: "Built-in",
-  unset: "Unset",
+const codexFields = ["model", "thinking"];
+const launchIds = {
+  model: /^[A-Za-z0-9][A-Za-z0-9._\-]{0,127}$/,
+  thinking: /^[A-Za-z0-9][A-Za-z0-9._\-]{0,63}$/,
 };
-const custom = { model: false, thinking: false };
-const labels = { model: "model ID", thinking: "effort" };
-const encoded = (value) => value === null ? "" : "value:" + value;
+const builtinProfiles = ["default", "pr-review-loop"];
+const durations = {
+  watch_timeout_sec: { bounds: [60, 86400], presets: [3600, 7200, null, 28800], fallback: 14400, label: "defaultWatch" },
+  notify_interval_sec: { bounds: [60, 14400], presets: [null, 1200, 1800, 3600], fallback: null, label: "auto" },
+};
+const summaryFields = [...codexFields, "default_profile", "watch_timeout_sec"];
+const overrideFields = [...summaryFields, "notify_interval_sec"];
+const allFields = [...overrideFields, "ui_locale"];
+const bridgeOnlyDefaults = { default_profile: "default", watch_timeout_sec: 14400,
+  notify_interval_sec: null, ui_locale: "auto" };
+const customValue = ":custom";
+const custom = {};
+const inputFor = (field) => byId("custom-" + field);
 const hiddenModels = byId("hidden-models");
 const sync = byId("sync");
 const dialog = byId("reset-dialog");
@@ -25,8 +35,20 @@ let draft = {};
 let busy = true;
 let connected = false;
 let revision = 0;
-let hostInputRevision;
+let hostInput;
 let initialHidden = false;
+let hostLocale;
+let localePreference;
+let locale = "en";
+let localeSequence = 0;
+let localeWriting = false;
+let pendingLocale;
+let localeFailed = false;
+let localeRetry;
+let statusKey;
+let errorKeys = [];
+let errorDetail;
+const t = (key, args) => translate(locale, key, args);
 
 function option(value, label, disabled = false) {
   const node = new Option(label, value);
@@ -34,47 +56,37 @@ function option(value, label, disabled = false) {
   return node;
 }
 
-function appendUnique(options, value, label) {
-  if (!options.some((item) => item.value === encoded(value))) {
-    options.push(option(encoded(value), label));
+function renderChoice(field, options, customLabel) {
+  const choices = [option("", t("inherit"))];
+  const ids = new Set();
+  for (const [value, label] of options) {
+    if (ids.has(value)) continue;
+    choices.push(option(value, label));
+    ids.add(value);
   }
-}
-
-function renderChoice(field, inherit, options) {
-  const choices = [option("", inherit)];
-  for (const [value, label] of options) appendUnique(choices, value, label);
-  if (draft[field] !== null && !custom[field]) {
-    appendUnique(choices, draft[field], draft[field] + " (outside catalog)");
+  if (!custom[field] && draft[field] !== null && !ids.has(draft[field])) {
+    choices.push(option(draft[field], draft[field]));
   }
-  choices.push(option("custom", "Custom " + labels[field] + "…"));
+  choices.push(option(customValue, t(customLabel) + "…"));
   const select = byId(field);
   select.replaceChildren(...choices);
-  select.value = custom[field] ? "custom" : encoded(draft[field]);
-  const input = byId("custom-" + field);
-  input.disabled = !custom[field];
-  input.required = custom[field];
-  input.value = custom[field] ? draft[field] : "";
-  byId("custom-" + field + "-field").hidden = !custom[field];
+  select.value = custom[field] ? customValue : draft[field] ?? "";
 }
 
-function renderEfforts(current = snapshot) {
-  const model = draft.model ?? current.codex_defaults.model;
-  const selected = model === null
-    ? current.models.find((entry) => entry.is_default)
-    : current.models.find((entry) => entry.id === model);
-  const efforts = (selected?.supported_reasoning_efforts ?? []).map(({ value, description }) => [
-    value, description ? value + " · " + description : value,
-  ]);
-  renderChoice("thinking", "Inherit Codex default", efforts);
+function renderEfforts() {
+  const model = draft.model ?? snapshot.codex_defaults.model;
+  const selected = snapshot.models.find((entry) => model === null ? entry.is_default : entry.id === model);
+  const efforts = (selected?.supported_reasoning_efforts ?? []).map(({ value }) => [value, value]);
+  renderChoice("thinking", efforts, "customThinking");
 }
 
-function renderDirective(current = snapshot) {
-  const entry = current.profiles.find((row) => row.valid && row.name === (draft.default_profile ?? "default"));
-  byId("directive").textContent = entry?.inline_directive ?? "No inline directive.";
+function renderDirective() {
+  const entry = snapshot.profiles.find((row) => row.valid && row.name === (draft.default_profile ?? "default"));
+  byId("directive").textContent = entry?.inline_directive ?? t("noDirective");
 }
 
 function patch() {
-  return Object.fromEntries(fieldNames.filter((field) => draft[field] !== snapshot.bridge_defaults[field])
+  return Object.fromEntries(overrideFields.filter((field) => draft[field] !== snapshot.bridge_defaults[field])
     .map((field) => [field, draft[field]]));
 }
 
@@ -83,17 +95,35 @@ const isText = (value) => typeof value === "string";
 const nullableText = (value) => value === null || isText(value);
 const matchesKeys = (value, fields) => isRecord(value) && Object.keys(value).length === fields.length
   && fields.every((field) => Object.hasOwn(value, field));
-const hasDefaults = (value, fields) => matchesKeys(value, fields)
-  && fields.every((field) => nullableText(value[field]) && value[field] !== "");
+function validField(field, value, stored = false) {
+  if (value === null) return true;
+  if (Object.hasOwn(durations, field)) {
+    const [min, max] = durations[field].bounds;
+    return Number.isInteger(value) && min <= value && value <= max;
+  }
+  if (field === "ui_locale") return ["auto", "zh-CN", "en"].includes(value);
+  if (!isText(value) || !value) return false;
+  if (field === "default_profile") {
+    const normalized = value.normalize("NFC").toLowerCase();
+    return value === value.trim() && !value.startsWith(".") && !value.endsWith(".")
+      && !value.includes("/") && !value.includes("\\") && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(value)
+      && (!builtinProfiles.includes(normalized) || builtinProfiles.includes(value));
+  }
+  return !stored || launchIds[field].test(value);
+}
+
+const hasDefaults = (value, fields, stored = false) => matchesKeys(value, fields)
+  && fields.every((field) => validField(field, value[field], stored));
 const toolSucceeded = (result) => isRecord(result) && (result.isError === undefined || result.isError === false);
 
 function matchingDefaults(data) {
   const { bridge_defaults: bridge, codex_defaults: codex, effective_defaults: effective, sources } = data;
-  return hasDefaults(bridge, fieldNames) && hasDefaults(codex, ["model", "thinking"])
-    && hasDefaults(effective, fieldNames) && matchesKeys(sources, fieldNames)
-    && fieldNames.every((field) => {
-      const fallback = field === "default_profile" ? "default" : codex[field];
-      const source = field === "default_profile" ? "default" : fallback === null ? "unset" : "codex_config";
+  return hasDefaults(bridge, allFields, true) && hasDefaults(codex, codexFields)
+    && hasDefaults(effective, allFields) && matchesKeys(sources, allFields)
+    && allFields.every((field) => {
+      const bridgeOnly = Object.hasOwn(bridgeOnlyDefaults, field);
+      const fallback = bridgeOnly ? bridgeOnlyDefaults[field] : codex[field];
+      const source = bridgeOnly ? "default" : fallback === null ? "unset" : "codex_config";
       return effective[field] === (bridge[field] ?? fallback)
         && sources[field] === (bridge[field] === null ? source : "bridge_config");
     });
@@ -118,44 +148,126 @@ function isVerifiedSnapshot(data) {
       && typeof profile.valid === "boolean" && nullableText(profile.inline_directive) && nullableText(profile.error));
 }
 
+function checkCustomFields() {
+  let valid = true;
+  for (const field of [...codexFields, ...Object.keys(durations)]) {
+    const invalid = custom[field] && !validField(field, draft[field], true);
+    inputFor(field).setAttribute("aria-invalid", String(Boolean(invalid)));
+    byId("invalid-" + field).hidden = !invalid;
+    valid &&= !invalid;
+  }
+  return valid;
+}
+
 function renderControls() {
   byId("panel").setAttribute("aria-busy", String(busy));
   byId("progress").hidden = !busy;
   const locked = busy || !connected || !defaultsAvailable;
   byId("fields").disabled = locked;
   byId("refresh").disabled = busy || !connected;
-  byId("reset").disabled = locked || !Object.values(snapshot.bridge_defaults).some(Boolean);
+  byId("reset").disabled = locked || !overrideFields.some((field) => snapshot.bridge_defaults[field] !== null);
   byId("share").disabled = locked;
   sync.disabled = !defaultsAvailable || (!draft.model && !draft.thinking);
   if (sync.disabled) sync.checked = false;
-  byId("save").disabled = locked || (!sync.checked && Object.keys(patch()).length === 0);
+  const valid = checkCustomFields();
+  byId("save").disabled = locked || !valid || (!sync.checked && Object.keys(patch()).length === 0);
 }
 
-function renderSnapshot(next, preserveDraft = false) {
-  const edits = preserveDraft && snapshot ? patch() : {};
-  draft = { ...next.bridge_defaults, ...edits };
-  if (!preserveDraft) {
-    custom.model = custom.thinking = sync.checked = false;
+function renderPresetLabels() {
+  for (const [field, { buttons, label }] of Object.entries(durations)) {
+    for (const [value, button] of buttons) {
+      button.textContent = value === customValue ? t("custom") : value === null ? t(label) : formatDuration(locale, value);
+      button.setAttribute("aria-pressed", String(custom[field] ? value === customValue : value === draft[field]));
+    }
   }
-  hiddenModels.checked = next.include_hidden;
-  const catalog = byId("catalog");
-  const live = next.catalog.status === "ok";
-  catalog.dataset.live = String(live);
-  catalog.textContent = live ? "Live Catalog" + (next.catalog.cli_version ? " · " + next.catalog.cli_version : "")
-    : "Offline · Bridge Config Only";
-  catalog.hidden = false;
+}
 
-  for (const field of fieldNames) {
+function renderEffective() {
+  const catalog = byId("catalog");
+  if (!snapshot) {
+    catalog.textContent = t(busy ? "connecting" : "offline");
+    return;
+  }
+  const live = snapshot.catalog.status === "ok";
+  catalog.dataset.live = String(live);
+  const version = /^v?\d+\.\d+/.exec(snapshot.catalog.cli_version ?? "")?.[0].replace(/^v/, "");
+  catalog.textContent = live ? t("live") + (version ? " · " + version : "") : t("offline");
+  for (const field of summaryFields) {
     const value = document.createElement("span");
     value.className = "value";
-    value.textContent = next.effective_defaults[field] ?? "—";
+    const effective = snapshot.effective_defaults[field];
+    value.textContent = field === "watch_timeout_sec" ? formatDuration(locale, effective) : effective ?? "—";
     const badge = document.createElement("span");
     badge.className = "badge";
-    badge.textContent = sources[next.sources[field]];
-    byId("effective-" + field).replaceChildren(value, badge);
+    badge.textContent = t(snapshot.sources[field]);
+    const children = [value, badge];
+    const reminder = snapshot.effective_defaults.notify_interval_sec;
+    if (field === "watch_timeout_sec" && reminder !== null) {
+      const cadence = document.createElement("span");
+      cadence.className = "cadence";
+      cadence.textContent = t("reminderCadence", { duration: formatDuration(locale, reminder) });
+      children.push(cadence);
+    }
+    byId("effective-" + field).replaceChildren(...children);
   }
+}
+
+const profileValue = (name) => name === null ? "" : "profile:" + name;
+
+function renderChoices() {
+  renderChoice("model", snapshot.models.map((entry) => [
+    entry.id, entry.display_name + (entry.display_name.toLowerCase() === entry.id.toLowerCase() ? "" : " · " + entry.id)
+      + (entry.is_default ? " · " + t("defaultTag") : "") + (entry.hidden ? " · " + t("hiddenTag") : ""),
+  ]), "customModel");
+  renderEfforts();
+  const options = [option("", t("inheritProfile"))];
+  for (const [index, row] of snapshot.profiles.entries()) {
+    const label = row.name + (row.source === "builtin" ? " · " + t("default") : "");
+    options.push(row.valid ? option(profileValue(row.name), label)
+      : option(":invalid:" + index, label + " · " + t("unavailable"), true));
+  }
+  if (draft.default_profile !== null && !options.some((item) => item.value === profileValue(draft.default_profile))) {
+    options.push(option(profileValue(draft.default_profile), draft.default_profile + " · " + t("unavailable"), true));
+  }
+  const profile = byId("default_profile");
+  profile.replaceChildren(...options);
+  profile.value = profileValue(draft.default_profile);
+  renderDirective();
+}
+
+function renderLanguage() {
+  locale = resolveLocale(localePreference, hostLocale, globalThis.navigator?.language);
+  document.documentElement.lang = locale;
+  document.title = t("title");
+  for (const node of document.querySelectorAll("[data-text]")) node.textContent = t(node.dataset.text);
+  for (const node of document.querySelectorAll("[data-label]")) node.setAttribute("aria-label", t(node.dataset.label));
+  for (const id of ["refresh", "share"]) byId(id).title = t(byId(id).dataset.label);
+  byId("lang-zh").setAttribute("aria-pressed", String(locale === "zh-CN"));
+  byId("lang-en").setAttribute("aria-pressed", String(locale === "en"));
+  renderEffective();
+  if (snapshot) renderChoices();
+  renderPresetLabels();
+  renderMessages();
+  renderRecovery();
+}
+
+function renderSnapshot(next, preserveDraft, observedLocaleSequence) {
+  const edits = preserveDraft && snapshot ? patch() : {};
+  if (preserveDraft) {
+    for (const field of overrideFields) {
+      if (custom[field]) edits[field] = draft[field];
+    }
+  }
+  draft = { ...next.bridge_defaults, ...edits };
+  for (const field of [...codexFields, ...Object.keys(durations)]) {
+    if (preserveDraft && custom[field]) continue;
+    custom[field] = Object.hasOwn(durations, field) && !durations[field].presets.includes(draft[field]);
+    renderCustomInput(field, draft[field]);
+  }
+  if (!preserveDraft) sync.checked = false;
+  hiddenModels.checked = next.include_hidden;
   const warnings = [...next.warnings];
-  if (!live && next.catalog.reason !== "cli_unavailable" && next.catalog.detail) {
+  if (next.catalog.status !== "ok" && next.catalog.reason !== "cli_unavailable" && next.catalog.detail) {
     warnings.unshift(next.catalog.detail);
   }
   const warningList = byId("warnings");
@@ -166,58 +278,79 @@ function renderSnapshot(next, preserveDraft = false) {
   }));
   warningList.hidden = warnings.length === 0;
 
-  renderChoice("model", "Inherit Codex default", next.models.map((entry) => [
-    entry.id,
-    entry.display_name + (entry.display_name === entry.id ? "" : " · " + entry.id)
-      + (entry.is_default ? " (Codex default)" : "") + (entry.hidden ? " (hidden)" : ""),
-  ]));
-  renderEfforts(next);
-  const options = [option("", "Inherit built-in default")];
-  for (const [index, row] of next.profiles.entries()) {
-    const label = row.name + (row.source === "builtin" ? " (built-in)" : "");
-    options.push(row.valid ? option(encoded(row.name), label)
-      : option("invalid:" + index, label + " · " + row.error, true));
+  // A confirmed write or a new selection clears an unconfirmed language intent.
+  if (!localeWriting && !localeFailed && observedLocaleSequence === localeSequence) {
+    localePreference = next.bridge_defaults.ui_locale;
   }
-  if (draft.default_profile !== null && !options.some((item) => item.value === encoded(draft.default_profile))) {
-    options.push(option(encoded(draft.default_profile), draft.default_profile + " (unavailable)", true));
-  }
-  const profile = byId("default_profile");
-  profile.replaceChildren(...options);
-  profile.value = encoded(draft.default_profile);
-  renderDirective(next);
   snapshot = next;
   defaultsAvailable = true;
-  renderRecovery();
+  renderLanguage();
   renderControls();
 }
 
-function changeChoice(field) {
-  revision++;
-  const value = byId(field).value;
-  custom[field] = value === "custom";
-  draft[field] = custom[field] ? draft[field] ?? "" : value ? value.slice(6) : null;
-  const input = byId("custom-" + field);
+function renderCustomInput(field, value) {
+  const input = inputFor(field);
   input.disabled = !custom[field];
   input.required = custom[field];
-  input.value = custom[field] ? draft[field] : "";
+  input.value = custom[field] ? String(value ?? "") : "";
   byId("custom-" + field + "-field").hidden = !custom[field];
-  if (custom[field]) input.focus();
-  if (field === "model") renderEfforts();
-  renderControls();
 }
 
-for (const field of ["model", "thinking"]) {
-  byId(field).addEventListener("change", () => changeChoice(field));
-  byId("custom-" + field).addEventListener("input", (event) => {
+for (const field of codexFields) {
+  byId(field).addEventListener("change", () => {
+    revision++;
+    const value = byId(field).value;
+    custom[field] = value === customValue;
+    const previous = draft[field];
+    draft[field] = custom[field] ? previous ?? "" : value || null;
+    renderCustomInput(field, draft[field]);
+    if (custom[field]) inputFor(field).focus();
+    if (field === "model") renderEfforts();
+    renderControls();
+  });
+  inputFor(field).addEventListener("input", (event) => {
     revision++;
     draft[field] = event.target.value;
     if (field === "model") renderEfforts();
     renderControls();
   });
+  // Check custom text with the same grammar as the Bridge CLI.
+  inputFor(field).pattern = launchIds[field].source;
 }
+
+for (const [field, settings] of Object.entries(durations)) {
+  settings.buttons = new Map();
+  for (const value of [...settings.presets, customValue]) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.addEventListener("click", () => {
+      if (!defaultsAvailable || busy) return;
+      revision++;
+      custom[field] = value === customValue;
+      if (custom[field] && !validField(field, draft[field])) {
+        inputFor(field).focus();
+        return;
+      }
+      draft[field] = custom[field] ? draft[field] ?? settings.fallback ?? NaN : value;
+      renderCustomInput(field, Number.isNaN(draft[field]) ? "" : draft[field]);
+      if (custom[field]) inputFor(field).focus();
+      renderPresetLabels();
+      renderControls();
+    });
+    settings.buttons.set(value, button);
+  }
+  byId(field + "-presets").replaceChildren(...settings.buttons.values());
+  inputFor(field).addEventListener("input", (event) => {
+    revision++;
+    const raw = event.target.value;
+    draft[field] = /^[0-9]+$/.test(raw) ? Number(raw) : NaN;
+    renderControls();
+  });
+}
+
 byId("default_profile").addEventListener("change", (event) => {
   revision++;
-  draft.default_profile = event.target.value ? event.target.value.slice(6) : null;
+  draft.default_profile = event.target.value ? event.target.value.slice("profile:".length) : null;
   renderDirective();
   renderControls();
 });
@@ -226,14 +359,24 @@ sync.addEventListener("change", () => {
   renderControls();
 });
 
-function showStatus(text) { byId("status").textContent = text; }
-function showError(text) { byId("error").textContent = text; }
+function renderMessages() {
+  byId("status").textContent = statusKey ? t(statusKey) : "";
+  byId("error").textContent = [...errorKeys.map((key) => t(key)), errorDetail].filter(Boolean).join("\n");
+  byId("locale-error").textContent = localeFailed ? t("localeFailed") : "";
+  byId("locale-recovery").hidden = !localeRetry;
+  byId("locale-recovery").textContent = localeRetry ? t("localeRetry") + "\n" + localeRetry : "";
+}
+
+function showStatus(key) { statusKey = key; renderMessages(); }
+function showError(keys = [], detail) { errorKeys = keys; errorDetail = detail; renderMessages(); }
+
+function localeObservation() { return localeWriting ? undefined : localeSequence; }
 
 async function withWork(action) {
   revision++;
   busy = true;
   showStatus("");
-  showError("");
+  showError();
   renderControls();
   try {
     await action();
@@ -256,14 +399,10 @@ function renderRecovery() {
   if (!entries.length) {
     recovery.textContent = "";
   } else if (!defaultsAvailable) {
-    recovery.textContent = "Refresh to verify the visible defaults before using the durability retry commands.";
+    recovery.textContent = t("refreshRecovery");
   } else {
-    const labels = {
-      bridge: "Bridge override retry. Use it only if the original change is still intended.",
-      codex: "Codex sync retry. Verify the current Bridge model and effort before syncing them.",
-    };
-    recovery.textContent = ["A refresh confirms visibility. A retry checks durability.",
-      ...entries.map(([scope, entry]) => labels[scope] + "\n" + entry.command)].join("\n\n");
+    recovery.textContent = [t("retryIntro"),
+      ...entries.map(([scope, entry]) => t(scope + "Retry") + "\n" + entry.command)].join("\n\n");
   }
 }
 
@@ -282,20 +421,21 @@ function rememberRecovery(data) {
   renderRecovery();
 }
 
-function showUnavailable(message) {
+function showUnavailable(keys, detail) {
   defaultsAvailable = false;
   renderRecovery();
   hiddenModels.checked = snapshot?.include_hidden ?? false;
-  showError(message + (snapshot ? " Showing the last verified values." : ""));
+  showError(snapshot ? [...keys, "stale"] : keys, detail);
 }
 
 async function refresh(preserveDraft) {
   await withWork(async () => {
+    const observedLocale = localeObservation();
     try {
-      renderSnapshot(await readDefaults(hiddenModels.checked), preserveDraft);
-      showStatus("Defaults refreshed.");
+      renderSnapshot(await readDefaults(hiddenModels.checked), preserveDraft, observedLocale);
+      showStatus("refreshed");
     } catch {
-      showUnavailable("Could not refresh defaults. Use Refresh to retry.");
+      showUnavailable(["refreshFailed"]);
     }
   });
 }
@@ -317,11 +457,13 @@ function matchesMutation(data, args) {
   const synced = receipt.codex_config_synced === true;
   const bridge = receipt.bridge_defaults;
   const codexPath = receipt.codex_config_path ?? null;
-  if (!hasDefaults(bridge, fieldNames) || typeof receipt.exists !== "boolean"
+  if (receipt.bridge_config_observed !== true || !hasDefaults(bridge, allFields, true)
+      || typeof receipt.exists !== "boolean"
       || !configPath(receipt.config_path, "config.json")
-      || (!receipt.exists && (bridgePublished || Object.values(bridge).some(Boolean)))
+      || (!receipt.exists && Object.values(bridge).some((value) => value !== null))
+      || (status !== "error" && receipt.exists && Object.values(bridge).every((value) => value === null))
       || bridgePublished !== (status === "partial")
-      || (bridgePublished && !args.reset_all && !fieldNames.some((field) => Object.hasOwn(args, field)))
+      || (bridgePublished && !args.reset_all && !allFields.some((field) => Object.hasOwn(args, field)))
       || synced !== (syncRequested && status === "ok")
       || (codexPublished && (!syncRequested || status === "ok"))
       || (codexPath !== null && (!syncRequested || !configPath(codexPath, "config.toml")))
@@ -330,8 +472,9 @@ function matchesMutation(data, args) {
       || (status !== "ok" && !isText(receipt.detail))) {
     return false;
   }
-  if ((status !== "error" || codexPublished) && !fieldNames.every((field) =>
-    (!args.reset_all && !Object.hasOwn(args, field)) || bridge[field] === (args[field] || null))) {
+  if ((status !== "error" || codexPublished) && !allFields.every((field) =>
+    !(args.reset_all && field !== "ui_locale") && !Object.hasOwn(args, field)
+      || bridge[field] === (args[field] || null))) {
     return false;
   }
   const scopes = [];
@@ -359,10 +502,58 @@ function updateReceipt(result, args) {
   return data;
 }
 
+async function writeLocale() {
+  if (localeWriting || !connected) return;
+  localeWriting = true;
+  try {
+    while (pendingLocale) {
+      const { preference, sequence } = pendingLocale;
+      pendingLocale = undefined;
+      try {
+        const args = { ui_locale: preference };
+        const result = await app.callServerTool({ name: "app_set_ui_locale", arguments: args });
+        const data = updateReceipt(result, args);
+        const stored = data.receipt_verified ? data.receipt.bridge_defaults.ui_locale : null;
+        const source = data.receipt_verified ? stored === null ? "default" : "bridge_config" : null;
+        const recoveryMatches = data.status === "partial" ? Boolean(data.recovery) : data.recovery === null;
+        if (!recoveryMatches || data.ui_locale !== stored || data.source !== source
+          || data.effective_ui_locale !== (data.receipt_verified ? stored ?? "auto" : null)) throw new Error();
+        if (sequence === localeSequence) {
+          localeFailed = data.status !== "ok";
+          if (!localeFailed) localeRetry = undefined;
+          else if (data.retry_commands.bridge) localeRetry = data.retry_commands.bridge;
+        }
+      } catch {
+        if (sequence === localeSequence) localeFailed = true;
+      }
+    }
+  } finally {
+    localeWriting = false;
+    renderMessages();
+  }
+}
+
+function chooseLocale(preference) {
+  if (preference === localePreference && (!localeFailed || localeWriting) && (pendingLocale || connected)) return;
+  if (preference !== localePreference) {
+    localeFailed = false;
+    localeRetry = undefined;
+  }
+  revision++;
+  localePreference = preference;
+  pendingLocale = { preference, sequence: ++localeSequence };
+  renderLanguage();
+  void writeLocale();
+}
+
+byId("lang-zh").addEventListener("click", () => chooseLocale("zh-CN"));
+byId("lang-en").addEventListener("click", () => chooseLocale("en"));
+
 async function update(args) {
   if (busy || !connected || !defaultsAvailable) return;
   await withWork(async () => {
     sync.checked = false;
+    const observedLocale = localeObservation();
     try {
       const result = await app.callServerTool({
         name: "app_update_defaults",
@@ -374,33 +565,32 @@ async function update(args) {
         next = await readDefaults(hiddenModels.checked).catch(() => null);
       }
       const refreshed = isVerifiedSnapshot(next);
-      if (refreshed) renderSnapshot(next);
+      if (refreshed) renderSnapshot(next, false, observedLocale);
       else defaultsAvailable = false;
       rememberRecovery(data);
 
       let heading;
       if (data.status === "ok") {
-        showStatus(args.reset_all ? "Bridge overrides reset."
-          : data.receipt.codex_config_synced === true ? "Saved and synced to Codex." : "Bridge defaults saved.");
+        showStatus(args.reset_all ? "resetDone"
+          : data.receipt.codex_config_synced === true ? "savedSynced" : "saved");
       } else if (data.receipt.codex_config_published === true) {
-        heading = "Codex TOML may already reflect the update. Its durability is unconfirmed.";
+        heading = "codexDurability";
       } else {
-        heading = data.status === "partial" ? "Bridge overrides published with an incomplete update."
-          : "Could not confirm the Bridge update.";
+        heading = data.status === "partial" ? "bridgePartial" : "updateFailed";
       }
-      const detail = [heading, data.receipt.detail, data.recovery].filter(Boolean).join("\n");
+      const keys = heading ? [heading] : [];
       if (refreshed) {
-        showError(detail);
+        showError(keys, data.receipt.detail);
       } else {
-        showUnavailable(["Could not refresh defaults. Use Refresh to retry.", detail].filter(Boolean).join("\n"));
+        showUnavailable(["refreshFailed", ...keys], data.receipt.detail);
       }
     } catch {
       // The mutation may have persisted even when the host returned a contradictory or missing receipt.
       try {
-        renderSnapshot(await readDefaults(hiddenModels.checked));
-        showError("Could not confirm the update response. Review the refreshed settings before trying again.");
+        renderSnapshot(await readDefaults(hiddenModels.checked), false, observedLocale);
+        showError(["updateUncertain"]);
       } catch {
-        showUnavailable("Could not confirm the update or refresh defaults. Use Refresh to retry.");
+        showUnavailable(["updateRefreshFailed"]);
       }
     }
   });
@@ -408,29 +598,35 @@ async function update(args) {
 
 hiddenModels.addEventListener("change", () => refresh(true));
 byId("refresh").addEventListener("click", () => refresh(false));
-byId("defaults").addEventListener("submit", (event) => {
-  event.preventDefault();
+// The host sandbox may block native submit events before they can be canceled.
+byId("defaults").addEventListener("submit", (event) => event.preventDefault());
+byId("save").addEventListener("click", () => {
   if (!byId("save").disabled) update({ ...patch(), sync_codex_config: sync.checked });
 });
 byId("reset").addEventListener("click", () => {
   dialog.returnValue = "";
   dialog.showModal();
 });
+byId("cancel-reset").addEventListener("click", () => dialog.close());
+byId("confirm-reset").addEventListener("click", () => dialog.close("reset"));
 dialog.addEventListener("close", () => {
   if (dialog.returnValue === "reset") update({ reset_all: true });
 });
 byId("share").addEventListener("click", async () => {
   if (!defaultsAvailable || !app.getHostCapabilities()?.updateModelContext) return;
   await withWork(async () => {
-    const [model, effort, profile] = fieldNames.map((field) => sources[snapshot.sources[field]]);
+    const summary = [...overrideFields].map((field) => {
+      const source = t(snapshot.sources[field]);
+      return t(field) + " · " + (Object.hasOwn(durations, field)
+        ? formatDuration(locale, snapshot.effective_defaults[field]) + " · " : "") + source;
+    });
     try {
       await app.updateModelContext({
-        content: [{ type: "text", text: "Codex Bridge effective defaults. Model " + model
-          + ", effort " + effort + ", workflow profile " + profile + "." }],
+        content: [{ type: "text", text: [t("shareTitle"), ...summary].join("\n") }],
       });
-      showStatus("Summary shared with chat.");
+      showStatus("shared");
     } catch {
-      showError("Could not share the summary with chat.");
+      showError(["shareFailed"]);
     }
   });
 });
@@ -440,21 +636,23 @@ function applyContext(context) {
   if (context?.styles?.variables) applyHostStyleVariables(context.styles.variables);
   const fonts = context?.styles?.css?.fonts;
   if (fonts) applyHostFonts(fonts);
+  if (context?.locale !== undefined) hostLocale = context.locale;
+  renderLanguage();
 }
 
 app.addEventListener("hostcontextchanged", applyContext);
 app.addEventListener("toolinput", ({ arguments: args }) => {
-  hostInputRevision = revision;
+  hostInput = { revision, locale: localeObservation() };
   initialHidden = args?.include_hidden === true;
 });
 app.addEventListener("toolresult", (result) => {
-  const expectedRevision = hostInputRevision ?? 0;
-  hostInputRevision = undefined;
+  const observed = hostInput ?? { revision: 0, locale: 0 };
+  hostInput = undefined;
   const data = result?.structuredContent;
-  if (toolSucceeded(result) && isVerifiedSnapshot(data) && revision === expectedRevision && (!busy || revision === 0)
+  if (toolSucceeded(result) && isVerifiedSnapshot(data) && revision === observed.revision && (!busy || revision === 0)
       && (!snapshot || (!sync.checked && Object.keys(patch()).length === 0))) {
-    renderSnapshot(data);
-    showError("");
+    renderSnapshot(data, false, observed.locale);
+    showError();
   }
 });
 
@@ -463,21 +661,24 @@ async function connect() {
     await app.connect();
     connected = true;
     applyContext(app.getHostContext());
+    if (pendingLocale) void writeLocale();
     byId("share").hidden = !Boolean(app.getHostCapabilities()?.updateModelContext);
     if (!snapshot) {
       await new Promise((resolve) => setTimeout(resolve, 100));
       if (!snapshot) {
+        const observedLocale = localeObservation();
         const next = await readDefaults(initialHidden);
-        if (!snapshot) renderSnapshot(next);
+        if (!snapshot) renderSnapshot(next, false, observedLocale);
       }
     }
   } catch {
-    if (!snapshot) showError(connected ? "Could not load defaults. Use Refresh to retry."
-      : "Could not connect to the Antigravity host.");
+    if (!snapshot) showError([connected ? "loadFailed" : "connectFailed"]);
   } finally {
     busy = false;
+    renderEffective();
     renderControls();
   }
 }
 
+renderLanguage();
 connect();
