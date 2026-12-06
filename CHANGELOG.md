@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.7.0
+
+- Add bounded, read-only subagent telemetry to single-project status and new terminal results.
+- Add a Bridge-only Reviewer limit and Exit 10 recovery for verified active turns. Manual takeover uses Desktop **Stop** and the original turn's terminal record.
+- Add an opt-in version 2 PreToolUse quota for tagged Reviewer spawn attempts. Existing version 1 policies remain supported.
+- Add Reviewer limit presets and custom validation to the bilingual defaults panel. Reset clears Bridge overrides and retains the panel language.
+
 ## v2.6.2
 
 - Submit several answers to one async question call with repeatable `--answer-item` or `--answers-json`. The Bridge delivers the batch through one hook reply or one native queue message.

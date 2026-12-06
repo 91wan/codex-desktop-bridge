@@ -59,7 +59,7 @@ For development, run `bash scripts/install.sh --dev` from a checkout kept outsid
 
 A copy upgrade preserves the installed manifest’s `disabled` setting. A development link uses the linked checkout’s setting, and the installer reports a change when the values differ. Antigravity’s saved plugin preference takes precedence over the manifest.
 
-The v2.3.1 installer can upgrade verified v2.0.0–v2.2.6 copies and v2.3.0 copies with the complete hook templates. To return to v2.2.x, verify and uninstall the v2.3.1 copy before installing the older version. The bundled hook templates require manual activation in Codex. [Optional PreToolUse templates](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md)
+The v2.7.0 installer can upgrade verified v2.0.0–v2.6.2 copy installs. To downgrade, verify and uninstall the v2.7.0 copy before installing the older version. The bundled hook templates require manual activation in Codex. [Optional PreToolUse templates](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md)
 
 With the plugin installed, check readiness.
 
@@ -170,9 +170,17 @@ Submit an async answer with `answer-question --project PROJECT --call-id CALL_ID
 
 The optional trusted `PostToolUse` hook can deliver answers during the active turn. Multi-item delivery requires upgrading the separately copied `question_reply.py` using the hook setup instructions. An older hook yields `active_turn_file_only` for multi-item replies. When `delivery_mode` is `active_turn_hook`, Antigravity should immediately tell the user that Bridge injected the answer into the running turn. If the Desktop card is still visible, leave its options and **Send** alone. Wait for the turn to end or dismiss the card with **Skip** or **×**. Answer blocking questions in Desktop and resume with the receipt's watch command. See the [optional question reply hook](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md#optional-posttooluse-question-reply).
 
-### Codex Defaults panel in Antigravity v2.6.0
+### Reviewer loop guard
 
-In Antigravity App v2.34.0 or later, open **Codex Defaults** from the side panel Plugins menu or **Codex Bridge** from Plugins in the left sidebar. In a conversation, call `open_codex_defaults` to open the side pane. Edit the model, reasoning effort, workflow profile, and background monitoring settings, then select **Save Defaults**. Codex TOML sync is an explicit opt-in for model and effort. In either panel, use **中 | EN** to change the display language and save it immediately without losing form edits. Until you choose a language, the panel follows the host locale, then the browser language. Confirm **Reset Overrides** to clear the five Bridge overrides while keeping the panel language and Codex TOML.
+The Bridge watcher limit is Off by default. Set a per-run limit with `dispatch --max-reviewers N`, `watch --max-reviewers N`, or `answer-question --watch --max-reviewers N`. Use `--no-loop-guard` or `--max-reviewers 0` to turn it off for one run. Set a Bridge-only default of 1–20 with `config set --max-reviewers N` or the panel's **Reviewer limit** control.
+
+When the watcher observes more Reviewers than the limit on the verified active turn, it returns `loop_limit_exceeded` (exit 10, 🟡) and keeps the original round in flight. The Desktop turn may continue. Use the receipt's `resume_watch_command` and follow the [Desktop Stop takeover steps](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/references/recovery.md#take-over-after-a-reviewer-limit-pause). Single-project status and new terminal receipts carry read-only `subagent_telemetry` when the scope is verifiable.
+
+The optional [trusted PreToolUse quota](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md#reviewer-quota) blocks extra tagged Reviewer spawn attempts within one turn. Its quota is independent of the watcher and the rework batch limit.
+
+### Codex Defaults panel in Antigravity
+
+In Antigravity App v2.34.0 or later, open **Codex Defaults** from the side panel Plugins menu or **Codex Bridge** from Plugins in the left sidebar. In a conversation, call `open_codex_defaults` to open the side pane. Edit the model, reasoning effort, workflow profile, and background monitoring settings, then select **Save Defaults**. Codex TOML sync is an explicit opt-in for model and effort. In either panel, use **中 | EN** to change the display language and save it immediately without losing form edits. Until you choose a language, the panel follows the host locale, then the browser language. Confirm **Reset Overrides** to clear all Bridge overrides while keeping the panel language and Codex TOML.
 
 The Antigravity App hides the panel's app-only tools from the conversation model. Refresh, Save, Reset, and language changes call Bridge directly with zero model turns. Where the host supports it, **Share Summary with Chat** adds a summary of where the effective defaults came from. Antigravity CLI connects to the same MCP server as plain-text tools, ignores app-only visibility, and has no visual panel. [Antigravity MCP Apps documentation](https://antigravity.google/docs/mcp-apps/)
 
@@ -308,7 +316,7 @@ git clone https://github.com/91wan/codex-desktop-bridge.git "$plugins_dir/codex-
 
 复制升级会保留已安装清单中的 `disabled` 设置。开发链接使用所指向源码的设置，两者不同时安装器会提示。Antigravity 中已保存的插件设置优先于清单。
 
-v2.3.1 安装器可以升级经校验的 v2.0.0–v2.2.6 复制安装，也可以升级包含完整 hook 模板的 v2.3.0 复制安装。若要退回 v2.2.x，先校验并卸载 v2.3.1，再安装旧版。随包模板需在 Codex 中手动启用。[可选 `PreToolUse` 模板](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md)
+v2.7.0 安装器支持升级经核验的 v2.0.0–v2.6.2 复制安装。降级前先核验并卸载 v2.7.0，再安装旧版。随附的 Hook 模板需要在 Codex 中由操作者手动启用。[可选 PreToolUse 模板](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md)
 
 安装后检查运行条件。
 
@@ -419,9 +427,17 @@ Antigravity 会检查就绪状态，创建并绑定 Desktop 聊天、派发 Mark
 
 启用并信任选配的 `PostToolUse` hook 后，可在当前轮次内交付回答。要在当前轮次内交付多项回答，请按安装说明升级单独复制的 `question_reply.py`。旧 hook 遇到多项回答时，Bridge 会返回 `active_turn_file_only`。当 `delivery_mode` 为 `active_turn_hook` 时，Antigravity 应立即告知用户，Bridge 已把回答注入正在运行的轮次。如果 Desktop 仍显示问题卡片，请不要点选项或 **Send**。可以等轮次结束，或点击 **Skip** 或 **×** 关闭卡片。阻塞式问题请在 Desktop 回答，再按回执中的命令继续观察。[可选问题回复 hook](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md#optional-posttooluse-question-reply)
 
-### Antigravity 的 Codex 默认值面板（v2.6.0）
+### Reviewer 循环防护
 
-使用 Antigravity App v2.34.0 或更高版本，在右侧面板的 Plugins 菜单打开 **Codex Defaults**，或在左侧栏的 Plugins 打开全页视图 **Codex Bridge**。在会话中调用 `open_codex_defaults` 也可打开右侧面板。编辑模型、推理强度、工作流配置和后台监控时间后，点击 **保存默认设置**。如需将模型和推理强度同步至 Codex TOML，请主动勾选。侧栏和全页视图均可通过 **中 | EN** 即时切换并保存语言，同时保留表单中的编辑内容。未指定语言时，面板优先跟随宿主语言，其次跟随浏览器语言。确认 **重置覆盖项** 会清除五个 Bridge 覆盖项，并保留面板语言和 Codex TOML。
+Bridge 监控上限默认关闭。可在 `dispatch`、`watch` 或 `answer-question --watch` 加 `--max-reviewers N`，仅覆盖本次运行。用 `--no-loop-guard` 或 `--max-reviewers 0` 临时关闭。用 `config set --max-reviewers N` 或面板的 **Reviewer 上限** 设置 1–20 的 Bridge 默认值。该设置只保存在 Bridge 中。
+
+核实的活动 turn 超出上限时，watcher 返回 `loop_limit_exceeded`（退出码 10，🟡），保留原轮次。Desktop turn 可能仍在运行。用收据的 `resume_watch_command` 和 [Desktop Stop 接手步骤](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/references/recovery.md#take-over-after-a-reviewer-limit-pause) 处理。可核实作用域时，单项目状态和新结算收据含只读的 `subagent_telemetry`。
+
+可选的[可信 PreToolUse 配额](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md#reviewer-quota)会在同一 turn 中拦截超额的带标签 Reviewer 调用。Hook 配额、watcher 上限和批次返工限制分别设置。
+
+### Antigravity 中的 Codex 默认设置面板
+
+使用 Antigravity App v2.34.0 或更高版本，在右侧面板的 Plugins 菜单打开 **Codex Defaults**，或在左侧栏的 Plugins 打开全页视图 **Codex Bridge**。在会话中调用 `open_codex_defaults` 也可打开右侧面板。编辑模型、推理强度、工作流配置和后台监控时间后，点击 **保存默认设置**。如需将模型和推理强度同步至 Codex TOML，请主动勾选。侧栏和全页视图均可通过 **中 | EN** 即时切换并保存语言，同时保留表单中的编辑内容。未指定语言时，面板优先跟随宿主语言，其次跟随浏览器语言。确认 **重置覆盖项** 会清除所有 Bridge 覆盖项，并保留面板语言和 Codex TOML。
 
 Antigravity App 对会话模型隐藏仅供面板调用的工具。刷新、保存、重置和语言切换直接调用 Bridge，无需消耗模型轮次。宿主支持时，**Share Summary with Chat** 可将当前生效默认值的来源加入会话。Antigravity CLI 将同一 MCP 服务器的工具作为纯文本工具使用，忽略仅供面板使用的可见性标记，且不显示可视化面板。[Antigravity MCP Apps 官方文档](https://antigravity.google/docs/mcp-apps/)
 

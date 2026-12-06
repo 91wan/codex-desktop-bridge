@@ -107,7 +107,7 @@ async function fixture(label, offline = false) {
   });
   try {
     await client.connect(transport);
-    assert.equal(client.getServerVersion().version, "2.6.2");
+    assert.equal(client.getServerVersion().version, "2.7.0");
     const { contents } = await client.readResource({ uri });
     assert.equal(contents[0].text, generated);
     const call = async (params) => client.callTool(params);
@@ -233,6 +233,8 @@ async function assertLayout(frame, width, locale, theme, { compact = false, live
     });
     const sameRow = (elements) => new Set(elements.map((element) => Math.round(rect(element).top))).size === 1;
     const watch = Array.from(html.querySelectorAll("#watch_timeout_sec-presets button"));
+    const reviewerGroup = find("#max_reviewers_per_round-presets");
+    const reviewers = Array.from(reviewerGroup.querySelectorAll("button"));
     const header = find(".panel-header");
     const headerControls = ["h1", "#catalog", ".language", "#refresh"].map(find);
     const catalog = find("#catalog");
@@ -254,6 +256,9 @@ async function assertLayout(frame, width, locale, theme, { compact = false, live
       version: version && { text: version.textContent, visible: rect(version).width > 0,
         tooltip: version.title, label: version.getAttribute("aria-label") },
       watchCount: watch.length, watchSingleRow: sameRow(watch),
+      reviewerCount: reviewers.length,
+      reviewersContained: reviewers.every((button) => inside(button, rect(reviewerGroup))
+        && rect(button).width >= 24 && rect(button).height >= 24),
       watchContained: watch.every((button) => inside(button, rect(find("#watch_timeout_sec-presets")))),
       footerContained: [reset, share, save].every((button) => inside(button, rect(footer))),
       footerSecondaryRow: sameRow([reset, share]),
@@ -274,7 +279,7 @@ async function assertLayout(frame, width, locale, theme, { compact = false, live
   assert.ok(measured.centered, detail);
   assert.equal(measured.columns, width - 28 <= 260 ? 1 : 2);
   assert.equal(measured.colorScheme, theme);
-  assert.equal(measured.boxes.length, 4);
+  assert.equal(measured.boxes.length, 5);
   assert.ok(measured.boxes.every((box) => box.contained && box.cadenceBelow && (!compact || box.sameRow)), detail);
   assert.ok(measured.header, detail);
   assert.equal(measured.statusRole, "status");
@@ -284,6 +289,8 @@ async function assertLayout(frame, width, locale, theme, { compact = false, live
   assert.deepEqual(measured.version,
     live ? { text: "0.174", visible: width >= 378, tooltip: label, label } : null);
   assert.equal(measured.watchCount, 5);
+  assert.equal(measured.reviewerCount, 5);
+  assert.ok(measured.reviewersContained, detail);
   assert.ok(measured.watchContained, detail);
   if (width >= 360) assert.ok(measured.watchSingleRow, detail);
   assert.ok(measured.footerContained && measured.footerSecondaryRow && measured.footerAligned, detail);
@@ -300,24 +307,57 @@ try {
   const live = await fixture("live");
   try {
     const initial = { model: "demo-model", thinking: null, default_profile: "team-review",
-      watch_timeout_sec: 7200, notify_interval_sec: 1800 };
+      watch_timeout_sec: 7200, notify_interval_sec: 1800, max_reviewers_per_round: 3 };
     assert.equal((await callTool(live, "app_update_defaults", initial)).isError, false);
     for (const theme of ["light", "dark"]) {
-      for (const width of [320, 360, 375, 378, 420, 760]) {
+      for (const width of [288, 320, 360, 375, 378, 420, 760]) {
         for (const locale of ["zh-CN", "en"]) {
           const hostLocale = locale === "zh-CN" ? "en" : "zh-Hans";
           assert.equal((await callTool(live, "app_set_ui_locale", { ui_locale: locale })).isError, false);
           await openView(live, width, theme, hostLocale, async ({ page, frame }) => {
             const boxes = await assertLayout(frame, width, locale, theme, { compact: true });
             assert.deepEqual(await frame.locator(".summary dt").allTextContents(),
-              locale === "zh-CN" ? ["模型", "推理强度", "工作流", "监控超时"] : ["Model", "Effort", "Profile", "Timeout"]);
+              locale === "zh-CN" ? ["模型", "推理强度", "工作流", "监控超时", "Reviewer 上限"]
+                                : ["Model", "Effort", "Profile", "Timeout", "Reviewer limit"]);
             assert.equal(boxes[1].badgeText, "Codex");
             if (width === 320 && theme === "dark") console.log("320px summary bounds", locale, JSON.stringify(boxes));
             assert.equal(await frame.locator('#model option[value="demo-model"]').textContent(),
               locale === "zh-CN" ? "DEMO-MODEL · 默认" : "DEMO-MODEL · Default");
             assert.equal(await frame.locator('#thinking option[value="demo-effort"]').textContent(), "demo-effort");
             assert.match(await frame.locator(".cadence").textContent(), /30m/);
+            const presets = frame.locator("#max_reviewers_per_round-presets button");
+            assert.deepEqual(await presets.allTextContents(), locale === "zh-CN"
+              ? ["关闭", "2", "3", "5", "自定义"] : ["Off", "2", "3", "5", "Custom"]);
+            assert.equal(await presets.nth(2).getAttribute("aria-pressed"), "true");
+            assert.equal(await frame.locator("#effective-max_reviewers_per_round .value").textContent(), "3");
             await page.locator("iframe").screenshot({ path: join(screenshots, `${theme}-${width}-${locale}.png`) });
+
+            await presets.first().press("Enter");
+            assert.equal(await presets.first().getAttribute("aria-pressed"), "true");
+            await presets.last().press("Enter");
+            const input = frame.locator("#custom-max_reviewers_per_round");
+            const error = frame.locator("#invalid-max_reviewers_per_round");
+            await input.waitFor();
+            assert.equal(await input.evaluate((element) => element.matches(":focus")), true);
+            assert.deepEqual(await input.evaluate((element) => [element.min, element.max, element.step]), ["1", "20", "1"]);
+            assert.equal(await error.isVisible(), false);
+            await input.fill("21");
+            assert.equal(await input.evaluate((element) => element.validity.rangeOverflow), true);
+            assert.equal(await error.isVisible(), false);
+            assert.equal(await frame.locator("#save").isDisabled(), true);
+            await input.press("Tab");
+            assert.equal(await input.getAttribute("aria-invalid"), "true");
+            assert.equal(await input.getAttribute("aria-describedby"),
+              "reviewer-limit-help invalid-max_reviewers_per_round");
+            await error.waitFor();
+            await input.fill("1");
+            assert.equal(await input.getAttribute("aria-invalid"), "false");
+            assert.equal(await error.isVisible(), false);
+            assert.equal(await frame.locator("#save").isEnabled(), true);
+            await assertLayout(frame, width, locale, theme, { compact: true });
+            if (width === 288 || width === 320) {
+              await page.locator("iframe").screenshot({ path: join(screenshots, `reviewer-custom-${theme}-${width}-${locale}.png`) });
+            }
           });
           console.log("PASS", theme, width, locale);
         }
@@ -375,12 +415,21 @@ try {
       await frame.locator("#custom-watch_timeout_sec").fill("14400");
       await frame.locator("#notify_interval_sec-presets button").last().press("Enter");
       await frame.locator("#custom-notify_interval_sec").fill("75");
+      await frame.locator("#max_reviewers_per_round-presets button").last().press("Enter");
+      const reviewerInput = frame.locator("#custom-max_reviewers_per_round");
+      for (const [value, validity] of [["0", "rangeUnderflow"], ["20.5", "rangeOverflow"], ["1.5", "stepMismatch"], ["", "valueMissing"]]) {
+        await reviewerInput.fill(value);
+        assert.equal(await reviewerInput.evaluate((element, key) => element.validity[key], validity), true);
+        assert.equal(await frame.locator("#save").isDisabled(), true);
+      }
+      await reviewerInput.fill("20");
       await frame.locator("#lang-zh").click();
       assert.equal(await frame.locator("html").getAttribute("lang"), "zh-CN");
       assert.equal(await frame.locator("#custom-model").inputValue(), "other-model");
       assert.equal(await frame.locator("#custom-thinking").inputValue(), "demo-effort");
       assert.equal(await frame.locator("#custom-watch_timeout_sec").inputValue(), "14400");
       assert.equal(await frame.locator("#custom-notify_interval_sec").inputValue(), "75");
+      assert.equal(await reviewerInput.inputValue(), "20");
       assert.equal(await frame.locator("#sync").isChecked(), true);
       assert.equal(await frame.locator("#hidden-models").isChecked(), true);
       assert.equal(await frame.locator("details").getAttribute("open"), "");
@@ -391,14 +440,16 @@ try {
       const saved = await waitForResult(page, calls, "app_update_defaults");
       assert.equal(saved.arguments.watch_timeout_sec, 14400);
       assert.equal(saved.arguments.notify_interval_sec, 75);
+      assert.equal(saved.arguments.max_reviewers_per_round, 20);
       assert.ok(!Object.hasOwn(saved.arguments, "ui_locale"));
       assert.deepEqual(await readConfig(live), { ...initial, model: "other-model", ui_locale: "zh-CN",
-        thinking: "demo-effort", watch_timeout_sec: 14400, notify_interval_sec: 75 });
+        thinking: "demo-effort", watch_timeout_sec: 14400, notify_interval_sec: 75, max_reviewers_per_round: 20 });
       await frame.locator("#share").press("Enter");
       await frame.getByText("已将摘要分享到聊天。").waitFor();
       assert.equal(shared[0].content[0].text, [
         "Codex Bridge 生效设置。", "模型 · Bridge 覆盖", "推理强度 · Bridge 覆盖",
         "工作流配置 · Bridge 覆盖", "监控超时 · 4h · Bridge 覆盖", "进度提醒 · 75s · Bridge 覆盖",
+        "Reviewer 上限 · 20 · Bridge 覆盖",
       ].join("\n"));
     });
     console.log("PASS pressed-state bounds, native custom ID patterns, duration bounds, draft-preserving language toggle, explicit default timeout and full summary share");
@@ -410,15 +461,19 @@ try {
         assert.equal(await frame.locator("#" + field + " option:checked").textContent(), value);
       }
       assert.equal(await frame.locator("#custom-watch_timeout_sec").inputValue(), "14400");
+      assert.equal(await frame.locator("#custom-max_reviewers_per_round").inputValue(), "20");
+      assert.equal(await frame.locator("#effective-max_reviewers_per_round .value").textContent(), "20");
       await frame.locator("#reset").press("Enter");
       await frame.locator("dialog[open]").waitFor();
       await frame.locator("#cancel-reset:focus").waitFor();
-      assert.match(await frame.locator("#reset-detail").textContent(), /五个.*config\.toml.*面板语言/);
+      assert.match(await frame.locator("#reset-detail").textContent(), /所有.*config\.toml.*面板语言/);
       await page.locator("iframe").screenshot({ path: join(screenshots, "reset-dialog-zh-CN.png") });
       await frame.locator("#confirm-reset").press("Enter");
       await waitForResult(page, calls, "app_update_defaults");
       await frame.locator("#reset:disabled").waitFor();
       assert.deepEqual(await readConfig(live), { ui_locale: "zh-CN" });
+      assert.equal(await frame.locator("#max_reviewers_per_round-presets button").first().getAttribute("aria-pressed"), "true");
+      assert.equal(await frame.locator("#effective-max_reviewers_per_round .value").textContent(), "关闭");
       assert.equal(await frame.locator("html").getAttribute("lang"), "zh-CN");
       assert.equal(await readFile(live.toml, "utf8"), live.originalToml);
     });

@@ -99,7 +99,8 @@ for line in sys.stdin:
 '''
 
 
-NEW_DEFAULTS = {"watch_timeout_sec": 14400, "notify_interval_sec": None, "ui_locale": "auto"}
+NEW_DEFAULTS = {"watch_timeout_sec": 14400, "notify_interval_sec": None,
+                "max_reviewers_per_round": None, "ui_locale": "auto"}
 NEW_UNSET = dict.fromkeys(NEW_DEFAULTS)
 NEW_SOURCES = dict.fromkeys(NEW_DEFAULTS, "default")
 
@@ -223,15 +224,54 @@ class ConfigModelsTests(unittest.TestCase):
         result = self.invoke("config", "show")
         self.assertEqual(result["recommended_notification_timeout_sec"], 14400)
         self.assertEqual({key: result["effective_defaults"][key] for key in NEW_DEFAULTS},
-                         {"watch_timeout_sec": 86400, "notify_interval_sec": 14400, "ui_locale": "en"})
+                         {"watch_timeout_sec": 86400, "notify_interval_sec": 14400,
+                          "max_reviewers_per_round": None, "ui_locale": "en"})
         self.assertEqual({key: result["sources"][key] for key in NEW_SOURCES},
-                         dict.fromkeys(NEW_SOURCES, "bridge_config"))
+                         dict.fromkeys(NEW_SOURCES, "bridge_config") | {"max_reviewers_per_round": "default"})
         self.assertEqual(self.invoke("config", "set", "--ui-locale=auto")["bridge_defaults"]["ui_locale"], "auto")
         self.assertEqual(self.invoke("config", "unset", "--watch-timeout", "--notify-interval",
                                      "--ui-locale")["bridge_defaults"], old["bridge_defaults"])
         self.invoke("config", "set", "--ui-locale=en", "--unset=default_profile")
         self.invoke("config", "set", "--unset=ui_locale")
         self.assertEqual(json.loads(self.config.read_bytes()), {"model": "demo-model", "thinking": "demo-effort"})
+
+    def test_reviewer_limit_is_bridge_only_and_cli_override_is_frozen(self):
+        key = "max_reviewers_per_round"
+        original = b'# fixture TOML\n'
+        self.codex_config.write_bytes(original)
+        saved = self.invoke("config", "set", "--max-reviewers=3")
+        self.assertEqual(saved["bridge_defaults"][key], 3)
+        self.assertEqual(self.codex_config.read_bytes(), original)
+        shown = self.invoke("config", "show")
+        self.assertEqual(shown["effective_defaults"][key], 3)
+        self.assertEqual(shown["sources"][key], "bridge_config")
+        self.invoke("config", "set", "--max-reviewers=2", "--model=fixture-model", "--sync-codex-config")
+        self.assertEqual(self.codex_config.read_bytes(), original + b'model = "fixture-model"\n')
+        args = ("answer-question", "--project", "demo-project", "--call-id", "fixture-call", "--answer", "Go")
+        for flags, expected in (((), 2), (("--max-reviewers=42",), 42), (("--no-loop-guard",), 0),
+                                (("--max-reviewers=0",), 0)):
+            self.seed_bridge(b'{"max_reviewers_per_round":2}')
+            def submit(*unused):
+                self.config.write_bytes(b'{"max_reviewers_per_round":6}')
+                return 0, {"delivery_mode": "active_turn_hook"}, None, None
+
+            with (mock.patch.object(bridge, "_submit_question", side_effect=submit),
+                  mock.patch.object(bridge, "cmd_watch", return_value=0) as watch):
+                self.invoke(*args, "--watch", *flags)
+                self.assertEqual(watch.call_args.args[0].max_reviewers, expected)
+        with mock.patch.object(bridge, "_submit_question") as submit, contextlib.redirect_stderr(io.StringIO()):
+            for flags in (("--max-reviewers=1",), ("--no-loop-guard",), ("--watch", "--max-reviewers=-1"),
+                          ("--watch", "--max-reviewers=1.5"), ("--watch", "--max-reviewers=2", "--no-loop-guard")):
+                with self.assertRaisesRegex(SystemExit, "2"):
+                    self.invoke(*args, *flags)
+            submit.assert_not_called()
+        self.assertIsNone(self.invoke("config", "set", f"--unset={key}")["bridge_defaults"][key])
+        self.seed_bridge(b'{"max_reviewers_per_round":null}')
+        self.assertIsNone(self.invoke("config", "show")["effective_defaults"][key])
+        for value in (True, "3", 3.0, 0, 21):
+            self.seed_bridge(json.dumps({key: value}).encode())
+            with self.assertRaises(ValueError):
+                bridge._read_bridge_config(self.root)
 
     def test_answer_watch_resolves_timeout_before_delivery(self):
         arguments = ("answer-question", "--project", "demo-project", "--call-id", "demo-call", "--answer", "Continue")
@@ -285,9 +325,15 @@ class ConfigModelsTests(unittest.TestCase):
             with self.subTest(flag=flag), self.assertRaises(SystemExit) as exc:
                 self.invoke("config", "set", flag)
             self.assertEqual(exc.exception.code, 2)
-        conflicts = ("--watch-timeout=60", "--notify-interval=60", "--ui-locale=en")
-        for key, flag in zip(NEW_DEFAULTS, conflicts, strict=True):
-            self.assertEqual(self.invoke("config", "set", flag, "--unset=" + key, expected=1)["status"], "error")
+        conflicts = (
+            ("watch_timeout_sec", "--watch-timeout=60"),
+            ("notify_interval_sec", "--notify-interval=60"),
+            ("max_reviewers_per_round", "--max-reviewers=3"),
+            ("ui_locale", "--ui-locale=en"),
+        )
+        for key, flag in conflicts:
+            with self.subTest(key=key):
+                self.assertEqual(self.invoke("config", "set", flag, "--unset=" + key, expected=1)["status"], "error")
         self.assertFalse(self.config.exists())
 
     def test_clearing_absent_config_records_observed_absence_without_creating_root(self):

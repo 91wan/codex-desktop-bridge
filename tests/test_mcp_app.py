@@ -150,7 +150,7 @@ class McpAppTests(unittest.TestCase):
         self.assertEqual(len(replies), 9)
         initialize = replies[0]["result"]
         self.assertEqual(initialize["protocolVersion"], "2026-01-01")
-        self.assertEqual(initialize["serverInfo"], {"name": "codex-desktop-bridge-defaults", "version": "2.6.2"})
+        self.assertEqual(initialize["serverInfo"], {"name": "codex-desktop-bridge-defaults", "version": "2.7.0"})
         self.assertEqual(initialize["capabilities"], {
             "tools": {}, "resources": {}, "extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": [MIME]}},
         })
@@ -340,11 +340,14 @@ class McpAppTests(unittest.TestCase):
                 self.assertNotIn("snapshot", data)
         self.assertFalse(self.log.exists())
         changes = {"model": "demo-model", "thinking": "demo-effort", "default_profile": "team-review",
-                   "watch_timeout_sec": 86400, "notify_interval_sec": 14400}
+                   "watch_timeout_sec": 86400, "notify_interval_sec": 14400, "max_reviewers_per_round": 20}
         update = self.update(changes)["structuredContent"]
         self.assertTrue(update["receipt_verified"])
         self.assertEqual(update["snapshot"]["bridge_defaults"], changes | {"ui_locale": "zh-CN"})
-        self.update({"watch_timeout_sec": None})
+        self.assertEqual(update["snapshot"]["sources"]["max_reviewers_per_round"], "bridge_config")
+        cleared = self.update({"max_reviewers_per_round": None})["structuredContent"]
+        self.assertIsNone(cleared["snapshot"]["effective_defaults"]["max_reviewers_per_round"])
+        self.update({"max_reviewers_per_round": 1})
         reset = self.update({"reset_all": True})["structuredContent"]
         self.assertTrue(reset["receipt_verified"])
         self.assertIs(reset["receipt"]["exists"], True)
@@ -441,6 +444,7 @@ class McpAppTests(unittest.TestCase):
         invalid_args = (
             ("app_update_defaults", {}), ("app_update_defaults", {"include_hidden": True}),
             ("app_update_defaults", {"reset_all": True, "model": None}),
+            *[("app_update_defaults", {"max_reviewers_per_round": value}) for value in (True, "3", 3.5, 0, 21)],
             ("app_update_defaults", {"reset_all": True, "sync_codex_config": True}),
             ("app_update_defaults", {"other": "demo"}), ("app_update_defaults", {"model": 7}),
             ("app_update_defaults", {"thinking": "one\ntwo"}), ("app_update_defaults", {"default_profile": "\u200f"}),
@@ -1106,7 +1110,11 @@ class McpAppTests(unittest.TestCase):
         for tag in ("main", "form", "dialog", "script", "style", "progress"):
             self.assertIn(tag, tags)
         roles = [attrs["role"] for _, attrs in parser.tags if "role" in attrs]
-        self.assertCountEqual(roles, ["status", "group", "status", "alert", "status"])
+        self.assertCountEqual(roles, ["status"] * 4 + ["group", "alert"])
+        reviewer_status = [(tag, attrs) for tag, attrs in parser.tags if attrs.get("id") == "reviewer-validation-status"]
+        self.assertEqual(reviewer_status, [
+            ("p", {"id": "reviewer-validation-status", "class": "visually-hidden", "role": "status"}),
+        ])
         for _, attrs in parser.tags:
             for attr in ("src", "href", "srcset", "action", "poster"):
                 self.assertNotRegex(attrs.get(attr, ""), r"(?i)(?:https?:)?//")

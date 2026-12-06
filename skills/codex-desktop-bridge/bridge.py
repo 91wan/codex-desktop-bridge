@@ -87,11 +87,12 @@ try:
 except ImportError:  # Python 3.10
     tomllib = None
 
-BRIDGE_VERSION = "2.6.2"
+BRIDGE_VERSION = "2.7.0"
 SIDEBAR_BADGE_RUNNING = "🟢 "
 SIDEBAR_BADGE_ERROR = "🔴 "
 SIDEBAR_BADGE_QUESTION = "🟡 "
 EXIT_QUESTION_PENDING = 9
+EXIT_LOOP_LIMIT = 10
 _SIDEBAR_REQUEST_TIMEOUT = 1.5
 _SIDEBAR_FINISH_GRACE = 0.25
 _SIDEBAR_RESPONSE_LIMIT = 1024 * 1024
@@ -346,7 +347,9 @@ def _sqlite_snapshot_parent(source: Path, *, excluded_roots: tuple[Path, ...] = 
 
 
 @contextlib.contextmanager
-def open_ro_sqlite_snapshot(path: Path, *, byte_limit: Optional[int] = None) -> Iterator[sqlite3.Connection]:
+def open_ro_sqlite_snapshot(
+    path: Path, *, byte_limit: Optional[int] = None, query_deadline: Optional[float] = None,
+) -> Iterator[sqlite3.Connection]:
     """Read a stable, private copy of SQLite and WAL without opening the source in SQLite."""
     # Pick an external parent without tempfile.gettempdir() probing inside the live source directory.
     temp_parent = _sqlite_snapshot_parent(path)
@@ -368,6 +371,8 @@ def open_ro_sqlite_snapshot(path: Path, *, byte_limit: Optional[int] = None) -> 
                 timeout = min(1.0, _relay_wait_budget(_RELAY_LOCK_DEADLINE.get(), 1.0)) if limits else 1.0
                 connection = sqlite3.connect(f"{target.as_uri()}?mode=ro", uri=True, timeout=timeout)
                 closer.enter_context(contextlib.closing(connection))
+                if query_deadline is not None:
+                    connection.set_progress_handler(lambda: int(time.monotonic() >= query_deadline), 100)
                 connection.execute("PRAGMA query_only = ON")
                 connection.execute("SELECT name FROM sqlite_schema LIMIT 1").fetchone()
             except sqlite3.Error as exc:
@@ -2058,7 +2063,7 @@ class _SidebarBadge:
         if not base.strip():
             return
         prefix = SIDEBAR_BADGE_RUNNING if running else (
-            SIDEBAR_BADGE_QUESTION if self.exit_code == EXIT_QUESTION_PENDING else
+            SIDEBAR_BADGE_QUESTION if self.exit_code in (EXIT_QUESTION_PENDING, EXIT_LOOP_LIMIT) else
             SIDEBAR_BADGE_ERROR if 1 <= self.exit_code <= 8 else ""
         )
         if prefix + base != title:
@@ -2767,6 +2772,7 @@ class _OpenRolloutTurn:
     started_at: Optional[str]
     opening_sha256: str
     turn_trigger: Optional[str] = None
+    root_turn_id: Optional[str] = None
 
 
 class _OpenRolloutHistory:
@@ -2808,7 +2814,7 @@ class _OpenRolloutHistory:
             self.active[key] = _OpenRolloutTurn(
                 turn_id, offset, _rollout_timestamp(obj.get("timestamp"), payload.get("started_at")),
                 hashlib.sha256(line).hexdigest() if line else "",
-                _rollout_turn_trigger(payload),
+                _rollout_turn_trigger(payload), _subagent_opening_root(payload, turn_id),
             )
         return key
 
@@ -3330,6 +3336,8 @@ class TurnWatchState:
     active_turns: set[str] = field(default_factory=set)
     active_queue_turns: list[str] = field(default_factory=list)
     turn_start_times: dict[str, str] = field(default_factory=dict)
+    turn_root_ids: dict[str, str] = field(default_factory=dict)
+    loop_limit_observation: Optional[tuple[str, dict[str, Any]]] = None
     foreign_turn_ids: set[str] = field(default_factory=set)
     pending_null_aborts: list[tuple[dict[str, Any], set[str]]] = field(default_factory=list)
     requires_explicit_abort: bool = False
@@ -3391,6 +3399,8 @@ class TurnWatchState:
                 turn_id: timestamp for turn_id, timestamp in self.turn_start_times.items()
                 if turn_id in self.active_turns or turn_id == self.target_turn_id
             },
+            **({"turn_root_ids": {self.target_turn_id: self.turn_root_ids[self.target_turn_id]}}
+               if self.target_turn_id in self.turn_root_ids else {}),
             "foreign_turn_ids": sorted(self.foreign_turn_ids),
             "pending_null_aborts": serialize_pending_null_aborts(self.pending_null_aborts),
             "requires_explicit_abort": self.requires_explicit_abort,
@@ -3428,6 +3438,7 @@ class TurnWatchState:
             {remembered: self.turn_start_times[remembered]}
             if remembered is not None and remembered in self.turn_start_times else {}
         )
+        self.turn_root_ids.clear()
         self.pending_null_aborts.clear()
         self.requires_explicit_abort = True
         self.unassigned_headers.clear()
@@ -3676,6 +3687,8 @@ def _process_attached_turn_event(obj: dict[str, Any], event: str, st: TurnWatchS
             first = st.attached_turn
             if first.turn_id is not None and first.started_at is not None:
                 st.turn_start_times[first.turn_id] = first.started_at
+                if first.root_turn_id is not None:
+                    st.turn_root_ids[first.turn_id] = first.root_turn_id
         return False
     if st.requires_explicit_abort and _question_wire().lifecycle_turn_id(obj["payload"]) is None:
         return False
@@ -3727,6 +3740,9 @@ def process_rollout_object(obj: Any, st: TurnWatchState) -> bool:
             started_at = _rollout_timestamp(obj.get("timestamp"), payload.get("started_at"))
             if started_at is not None:
                 st.turn_start_times.setdefault(turn_id, started_at)
+                root_turn = _subagent_opening_root(payload, turn_id)
+                if root_turn is not None:
+                    st.turn_root_ids.setdefault(turn_id, root_turn)
             st.active_turns.add(turn_id)
             attr = payload.get("turn_attribution")
             is_queue = isinstance(attr, dict) and attr.get("turn_trigger") == "queue"
@@ -4502,6 +4518,7 @@ class RolloutFollower:
         self.anchor_sha256: str = ""
         self.pending_reopen: bool = False
         self.boundary_verified = False
+        self.guard_checkpoint_verified = False
         self.replay_initial_archives = False
         self.seen_inodes: set[tuple[int, int]] = set()
         self.recovery_successors: set[tuple[int, int]] = set()
@@ -4513,6 +4530,7 @@ class RolloutFollower:
         self.replay_opening: Optional[_OpenRolloutTurn] = None
         self.observation_window: Optional[_TerminalWindow] = None
         self.terminal_checkpoint: Optional[dict[str, Any]] = None
+        self.wait_deadline: Optional[float] = None
 
     def open(self, *, snapshot_fd: Optional[int] = None, storage: _PlaintextStorage = _PlaintextStorage()) -> None:
         self.watcher = KqueueWatcher()
@@ -4646,6 +4664,12 @@ class RolloutFollower:
             turn_id: timestamp for turn_id, timestamp in stored_starts.items()
             if isinstance(turn_id, str) and _parse_timing_timestamp(timestamp) is not None
         } if current_checkpoint else {}
+        stored_roots = checkpoint.get("turn_root_ids")
+        turn_root_ids = {
+            target: stored_roots[target]
+        } if isinstance(target, str) and isinstance(stored_roots, dict) and (
+            stored_roots.get(target) == "" or _question_wire().identity_text(stored_roots.get(target))
+        ) else {}
         event = checkpoint.get("terminal_event")
         terminal = _checkpoint_terminal_status(checkpoint, inflight.get("target_turn_id"))
         if terminal:
@@ -4660,7 +4684,7 @@ class RolloutFollower:
                 self._validate_unread_sessions()
             return TurnWatchState(
                 run_token=inflight.get("run_token"), target_turn_id=target, saw_target_marker=True,
-                terminal_status=terminal, terminal_event=event, turn_start_times=turn_start_times,
+                terminal_status=terminal, terminal_event=event, turn_start_times=turn_start_times, turn_root_ids=turn_root_ids,
                 terminal_observation=_validated_terminal_observation(inflight, checkpoint, self.thread_id),
                 compactions=checkpoint.get("compactions", 0),
                 non_object_lines_skipped=checkpoint.get("non_object_lines_skipped", 0),
@@ -4695,6 +4719,10 @@ class RolloutFollower:
             if self.rollout_path == self.live_path:
                 self._recover_copied_fd((inflight.get("run_token"), target))
             self._allow_newer_unstamped_segments(cp_fp, paths)
+            self.guard_checkpoint_verified = (
+                not requires_explicit_abort and self.fd is not None
+                and self.copied_cursor_proof is None and verify_fd_fingerprint(self.fd, cp_fp)
+            )
             saved_history = checkpoint.get("question_history_v1")
             restored = None
             if isinstance(saved_history, dict) or isinstance(entries, dict):
@@ -4710,7 +4738,7 @@ class RolloutFollower:
                 run_token=inflight.get("run_token"), target_turn_id=target, saw_target_marker=True,
                 active_turns=set(active or [target]), question_tracker=restored,
                 active_queue_turns=list(checkpoint.get("active_queue_turns") or []),
-                turn_start_times=turn_start_times,
+                turn_start_times=turn_start_times, turn_root_ids=turn_root_ids,
                 foreign_turn_ids=set(checkpoint.get("foreign_turn_ids") or []),
                 pending_null_aborts=deserialize_pending_null_aborts(checkpoint.get("pending_null_aborts")),
                 requires_explicit_abort=requires_explicit_abort,
@@ -5351,6 +5379,8 @@ class RolloutFollower:
         on_wait: Optional[Callable[[], None]] = None,
         dispatch_seq: Optional[int] = None,
         question_probe: Optional[Callable[[_QuestionTracker, Optional[str]], list[dict[str, Any]]]] = None,
+        max_reviewers: Optional[int] = None,
+        sample_subagents: Optional[Callable[[str, str, Optional[str], float], Optional[dict[str, Any]]]] = None,
     ) -> str:
         """
         Block via macOS kqueue until terminal event, watchdog failure, or timeout.
@@ -5359,15 +5389,22 @@ class RolloutFollower:
           'queue_consumed_uncorrelated', 'dispatch_outcome_unknown', 'timeout'.
         """
         assert self.watcher is not None
+        started_monotonic = time.monotonic()
+        deadline = self.wait_deadline = started_monotonic + timeout_sec
         if watch_state.terminal_status in TERMINAL_STATUSES:
             return watch_state.terminal_status
-        started_monotonic = time.monotonic()
-        deadline = started_monotonic + timeout_sec
         self._begin_observation(watch_state)
         was_busy = bool(watch_state.active_turns)
         idle_since: Optional[float] = None if was_busy else started_monotonic
         consumed_seen_at: Optional[float] = None
         last_queue_check: float = 0.0
+        next_sample = started_monotonic
+        guard_enabled = max_reviewers is not None and timeout_sec > 0
+        checkpoint_owned = self.guard_checkpoint_verified
+        if guard_enabled and sample_subagents is None:
+            def sample_subagents(turn: str, opening: str, root: Optional[str], end: float) -> Optional[dict[str, Any]]:
+                return _subagent_telemetry(self.codex_home, self.thread_id, scope="active_turn", turn=turn,
+                                           opening=opening, root_turn=root, deadline=end)
 
         def _probe_queue() -> str:
             nonlocal queued_msg_id, dispatch_phase
@@ -5411,7 +5448,7 @@ class RolloutFollower:
             return False
 
         def _drain_and_process() -> Optional[str]:
-            nonlocal was_busy, idle_since, consumed_seen_at
+            nonlocal was_busy, idle_since, consumed_seen_at, checkpoint_owned
             for obj in self.iter_new_objects(watch_state):
                 prev_tid = watch_state.target_turn_id
                 had_start = prev_tid in watch_state.turn_start_times
@@ -5419,10 +5456,10 @@ class RolloutFollower:
                 requires_explicit_abort = watch_state.requires_explicit_abort
                 watch_state.requires_explicit_abort = requires_explicit_abort or proof_pending
                 try:
-                    if (question_probe is not None or watch_state.expected_queue_reply is not None
+                    if (question_probe is not None or guard_enabled or watch_state.expected_queue_reply is not None
                             or watch_state.question_tracker is not None):
                         if watch_state.question_tracker is None and (
-                            watch_state.question_observation_enabled or watch_state.expected_queue_reply is not None
+                            guard_enabled or watch_state.question_observation_enabled or watch_state.expected_queue_reply is not None
                         ):
                             prefix = watch_state.attached_history or watch_state.question_history
                             history = deepcopy(prefix) if prefix is not None else _question_watch_history(
@@ -5460,7 +5497,7 @@ class RolloutFollower:
                     self._validate_unread_sessions()
                     self._finish_observation(obj, watch_state, dispatch_seq, deadline, checkpoint=on_checkpoint is not None)
                 if checkpoint_ready and not proof_pending:
-                    _persist_checkpoint_with_retry()
+                    checkpoint_owned = _persist_checkpoint_with_retry()
 
                 if done_flag:
                     return watch_state.terminal_status or "task_complete"
@@ -5483,8 +5520,66 @@ class RolloutFollower:
                     return "question_pending"
             return None
 
-        # Always drain first before blocking (EV_CLEAR safety)
-        done = _drain_and_process()
+        def _guard_target() -> Optional[tuple[str, str, Optional[str]]]:
+            if (not guard_enabled or not self.session_verified
+                    or not (self.boundary_verified or self.guard_checkpoint_verified)
+                    or self.copied_cursor_proof is not None or self.pending_reopen or self.explicit_terminal_only
+                    or watch_state.requires_explicit_abort or watch_state.pending_correlation):
+                return None
+            tracker = watch_state.question_tracker
+            history = watch_state.attached_history or (tracker.history if tracker is not None else None)
+            if history is None or not history.prefix_complete or len(history.active) != 1 or history.pending:
+                return None
+            turn = watch_state.target_turn_id
+            if watch_state.run_token:
+                if not (watch_state.saw_target_marker and type(dispatch_seq) is int and dispatch_seq > 0
+                        and on_checkpoint is not None and checkpoint_owned and turn not in watch_state.foreign_turn_ids):
+                    return None
+            elif (turn is None and watch_state.attached_turn is None and watch_state.expected_queue_reply is None):
+                latest = history.latest()
+                turn = latest.turn_id if latest is not None else None
+            if (not turn or turn in history.uncertain_terminals or history.open_turn(turn) is None
+                    or watch_state.active_turns != {turn} or watch_state.checkpoint_warning):
+                return None
+            started = watch_state.turn_start_times.get(turn)
+            if started is None or watch_state.turn_root_ids.get(turn) == "":
+                return None
+            return turn, started, watch_state.turn_root_ids.get(turn)
+
+        def _drain_and_check_guard() -> Optional[str]:
+            nonlocal next_sample
+            done = _drain_and_process()
+            if done is not None:
+                return done
+            now = time.monotonic()
+            if not next_sample <= now < deadline:
+                return None
+            target = _guard_target()
+            if target is None:
+                return None
+            assert sample_subagents is not None and max_reviewers is not None
+            next_sample = now + _REVIEWER_POLL_SEC
+            sampled = sample_subagents(*target, deadline)
+            if (sampled is None or sampled["scope"] != "active_turn"
+                    or sampled["role_counts"]["reviewer"] <= max_reviewers):
+                return None
+            # The advisory can take time. Reduce anything that arrived while it ran
+            # before considering a pause, without ever reusing this sample for another turn.
+            done = _drain_and_process()
+            if done is not None:
+                return done
+            if time.monotonic() >= deadline or _guard_target() != target:
+                return None
+            self._revalidate_attached_twin()
+            if not _persist_checkpoint_with_retry():
+                raise RuntimeError("Cannot pause safely because the in-flight reviewer checkpoint was not saved.")
+            watch_state.loop_limit_observation = target[0], sampled
+            if on_wait is not None:
+                on_wait()
+            return "loop_limit_exceeded"
+
+        # Always drain first before blocking (EV_CLEAR safety).
+        done = _drain_and_check_guard()
         if done:
             return done
 
@@ -5496,7 +5591,7 @@ class RolloutFollower:
                 return "timeout"
 
             if self.pending_reopen:
-                done = _drain_and_process()
+                done = _drain_and_check_guard()
                 if done:
                     return done
 
@@ -5512,7 +5607,7 @@ class RolloutFollower:
             ):
                 rem_pend = correlation_grace_sec - (now - watch_state.pending_since)
                 if rem_pend <= 0:
-                    done = _drain_and_process()
+                    done = _drain_and_check_guard()
                     if done:
                         return done
                     if watch_state.target_turn_id is None and (
@@ -5536,7 +5631,7 @@ class RolloutFollower:
                     if idle_elapsed >= start_timeout_sec:
                         if consumed_seen_at is not None:
                             if (now - consumed_seen_at) >= correlation_grace_sec:
-                                done = _drain_and_process()
+                                done = _drain_and_check_guard()
                                 if done:
                                     return done
                                 if not watch_state.is_correlated:
@@ -5570,6 +5665,8 @@ class RolloutFollower:
                         rem_start = start_timeout_sec - idle_elapsed
                         wait_slice = min(wait_slice, rem_start)
 
+            if _guard_target() is not None:
+                wait_slice = min(wait_slice, max(0.0, next_sample - time.monotonic()))
             if self.pending_reopen:
                 wait_slice = min(wait_slice, 0.5)
 
@@ -5588,7 +5685,7 @@ class RolloutFollower:
             if any(event.invalidated for event in events):
                 self.pending_reopen = True
 
-            done = _drain_and_process()
+            done = _drain_and_check_guard()
             if done:
                 return done
 
@@ -5657,6 +5754,8 @@ def build_result_summary(
     note: Optional[str] = None,
     relay: Optional[dict[str, Any]] = None,
     report_root: Optional[Path] = None,
+    telemetry_home: Optional[Path] = None,
+    telemetry_deadline: Optional[float] = None,
 ) -> dict[str, Any]:
     terminal_event = watch_state.terminal_event or {}
     term_payload = terminal_event.get("payload", {})
@@ -5683,6 +5782,14 @@ def build_result_summary(
     if turn_started_at is None:
         turn_started_at = (attached.started_at if attached else None) or _rollout_timestamp(None, term_payload.get("started_at"))
     turn_completed_at = _rollout_timestamp(terminal_event.get("timestamp"), term_payload.get("completed_at"))
+    telemetry = None
+    if (telemetry_home is not None and status in TERMINAL_STATUSES and timing_turn_id and terminal_event
+            and _question_event_identity_agrees(terminal_event, thread_id)):
+        telemetry = _subagent_telemetry(
+            telemetry_home, thread_id, scope="turn", turn=timing_turn_id,
+            opening=watch_state.turn_start_times.get(timing_turn_id), terminal=turn_completed_at,
+            root_turn=watch_state.turn_root_ids.get(timing_turn_id), deadline=telemetry_deadline,
+        )
 
     report_exists, report_updated, report_text, report_after_meta = evaluate_report_freshness(
         report_path, report_before_meta, relay=relay, require_valid_relay_report=status != "task_error",
@@ -5739,6 +5846,7 @@ def build_result_summary(
         "run_token": watch_state.run_token,
         "turn_id": turn_id,
         "duration_ms": term_payload.get("duration_ms"),
+        "subagent_telemetry": telemetry,
         "abort_reason": term_payload.get("reason") if status == "turn_aborted" else None,
         **error,
         "token_usage": observation.get("token_usage") if status in TERMINAL_STATUSES else None,
@@ -6251,6 +6359,285 @@ def _table_columns(connection: sqlite3.Connection, name: str) -> set[str]:
     return {row[0] for row in rows}
 
 
+_REVIEWER_POLL_SEC = 15
+_SUBAGENT_ROLE = re.compile(r"^\s*\[ROLE:\s*(PLANNER|CODER|REVIEWER)\]", re.ASCII | re.IGNORECASE)
+_SUBAGENT_MAX_NODES = 1024
+_SUBAGENT_PREFIX_BYTES = 128 * 1024
+_SUBAGENT_TREE_PREFIX_BYTES = 2 * 1024 * 1024
+
+
+def _subagent_opening_root(payload: dict[str, Any], turn: Optional[str]) -> Optional[str]:
+    if not turn:
+        return None
+    attr = payload.get("turn_attribution")
+    root = payload.get("root_turn_id")
+    if attr is not None:
+        if not isinstance(attr, dict) or attr.get("turn_id") not in (None, turn):
+            return ""  # An explicit conflict must never use the legacy fallback.
+        attributed_root = attr.get("root_turn_id")
+        if attributed_root is not None:
+            if root is not None and root != attributed_root:
+                return ""
+            root = attributed_root
+    if root is not None and not _question_wire().identity_text(root):
+        return ""
+    return root
+
+
+def _subagent_clock(seconds: Any, millis: Any) -> tuple[int, int]:
+    """Return the start and width of the observed creation/update bucket in milliseconds."""
+    if seconds is not None and type(seconds) is not int:
+        raise ValueError("Invalid child clock.")
+    if millis is None and seconds is not None:
+        return seconds * 1000, 1000
+    if type(millis) is not int or (seconds is not None and millis // 1000 != seconds):
+        raise ValueError("Invalid child clock.")
+    return millis, 1
+
+
+def _subagent_clock_iso(millis: int) -> str:
+    stamp = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc) + dt.timedelta(milliseconds=millis)
+    return stamp.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _subagent_first_attribution(
+    home: Path, path_value: Any, child: str, budget: int, deadline: float,
+) -> tuple[tuple[str, str, str], int]:
+    if budget <= 4 or not _absolute_text_path(path_value):
+        raise ValueError("Missing child rollout.")
+    path = (_rollout_in_sessions(home, path_value) or _rollout_in_sessions(home, path_value, archived=True))
+    if path is None or not path_value.endswith(".jsonl"):
+        raise ValueError("Child rollout is outside the verified home.")
+    with _open_plaintext_rollout(path) as (fd, size, _):
+        initial = os.fstat(fd)
+        if initial.st_nlink != 1 or _compressed_twin(path) is not None:
+            raise ValueError("Child rollout is not an independent plaintext file.")
+        limit = min(size, budget - 4, _SUBAGENT_PREFIX_BYTES - 4)
+        prefix = bytearray()
+        offset = 0
+
+        def next_record() -> tuple[str, dict[str, Any], Any]:
+            nonlocal offset
+            _relay_wait_budget(deadline, 0.0)
+            end = prefix.find(b"\n", offset)
+            start = len(prefix)
+            while end < 0 and len(prefix) < limit:
+                _relay_wait_budget(deadline, 0.0)
+                block = os.pread(fd, min(4096, limit - len(prefix)), len(prefix))
+                if not block:
+                    break
+                prefix.extend(block)
+                end = prefix.find(b"\n", start)
+                start = len(prefix)
+            if end < 0:
+                raise ValueError("Incomplete child rollout prefix.")
+            line = bytes(prefix[offset:end + 1])
+            offset = end + 1
+            return _direct_rollout_record(line)
+
+        kind, header, _ = next_record()
+        if (kind != "session_meta" or header.get("id") != child or header.get("history_base") is not None
+                or header.get("history_mode") not in (None, "legacy", "paginated")):
+            raise ValueError("Unverified child rollout header.")
+        while offset < limit:
+            kind, payload, _ = next_record()
+            event = _rollout_event_type(payload.get("type")) if kind == "event_msg" else None
+            if kind in ("session_meta", "compacted") or event in _ROLLOUT_TERMINAL_EVENTS:
+                break
+            if event != "task_started":
+                continue
+            attr = payload.get("turn_attribution")
+            turn = _question_wire().lifecycle_turn_id(payload)
+            if not isinstance(attr, dict) or attr.get("turn_id") != turn:
+                break
+            parent, root = attr.get("parent_turn_id"), attr.get("root_turn_id")
+            if (not all(_question_wire().identity_text(value) for value in (turn, parent, root))
+                    or not _question_wire().rollout_identity_agrees(payload, child)
+                    or payload.get("root_turn_id", root) != root):
+                break
+            after = os.fstat(fd)
+            consumed = len(prefix) + 4
+            if _file_identity(after) != _file_identity(initial):
+                # A child may write more output while we sample. Prove the opening
+                # bytes still agree before accepting a descriptor that has grown.
+                if (after.st_size <= initial.st_size or consumed + offset > min(budget, _SUBAGENT_PREFIX_BYTES)
+                        or os.pread(fd, offset, 0) != prefix[:offset]):
+                    break
+                consumed += offset
+            current = _rollout_lstat(path)
+            if (current.st_nlink != 1 or after.st_nlink != 1
+                    or _file_identity(current) != _file_identity(after)
+                    or _file_identity(os.fstat(fd)) != _file_identity(after)
+                    or _compressed_twin(path) is not None):
+                break
+            _relay_wait_budget(deadline, 0.0)
+            return (turn, parent, root), consumed
+    raise ValueError("No verified first child opening.")
+
+
+def _subagent_rows(snapshot: sqlite3.Connection, thread: str, deadline: float):
+    columns = _table_columns(snapshot, "threads")
+    required = {"id", "rollout_path", "first_user_message", "title"}
+    edge_columns = {"parent_thread_id", "child_thread_id", "status"}
+    if not required <= columns or not edge_columns <= _table_columns(snapshot, "thread_spawn_edges"):
+        raise ValueError("Subagent schema unavailable.")
+    root_tokens = "tokens_used" if "tokens_used" in columns else "NULL"
+    root_query = f"SELECT {root_tokens} FROM threads WHERE id = ? LIMIT 2"
+    plan = snapshot.execute("EXPLAIN QUERY PLAN " + root_query, (thread,))
+    if not any(detail.startswith("SEARCH threads USING ") and "(id=?)" in detail for *_, detail in plan):
+        raise ValueError("Subagent thread index unavailable.")
+    roots = snapshot.execute(root_query, (thread,)).fetchall()
+    if len(roots) != 1:
+        raise ValueError("Missing or ambiguous root thread.")
+    fields = ("created_at", "created_at_ms", "updated_at", "updated_at_ms", "tokens_used")
+    if any(not columns.intersection(pair) for pair in (fields[:2], fields[2:4])):
+        raise ValueError("Subagent clock columns unavailable.")
+    projection = ", ".join(f"t.{name}" if name in columns else "NULL" for name in fields)
+    query = (
+        "SELECT e.child_thread_id, e.status, t.id, t.rollout_path, t.first_user_message, t.title, "
+        f"{projection} FROM thread_spawn_edges AS e LEFT JOIN threads AS t ON t.id = e.child_thread_id "
+        "WHERE e.parent_thread_id = ? LIMIT ?"
+    )
+    plan = snapshot.execute("EXPLAIN QUERY PLAN " + query, (thread, 1))
+    searches = [detail for *_, detail in plan]
+    if not (any(detail.startswith("SEARCH e USING ") and "(parent_thread_id=?)" in detail for detail in searches)
+            and any(detail.startswith("SEARCH t USING ") and "(id=?)" in detail for detail in searches)):
+        raise ValueError("Subagent parent or thread index unavailable.")
+    reverse_query = "SELECT parent_thread_id FROM thread_spawn_edges WHERE child_thread_id = ? LIMIT 2"
+    plan = snapshot.execute("EXPLAIN QUERY PLAN " + reverse_query, (thread,))
+    if not any(detail.startswith("SEARCH thread_spawn_edges USING ") and "(child_thread_id=?)" in detail
+               for *_, detail in plan):
+        raise ValueError("Subagent child index unavailable.")
+    visited = {thread}
+    parents = [(thread, 0)]
+    rows = []
+    for parent, depth in parents:
+        _relay_wait_budget(deadline, 0.0)
+        for row in snapshot.execute(query, (parent, _SUBAGENT_MAX_NODES + 2 - len(visited))):
+            child, status, joined = row[:3]
+            if (not _is_uuid(child) or joined != child or child in visited or status not in ("open", "closed")
+                    or len(visited) > _SUBAGENT_MAX_NODES or depth >= 32
+                    or snapshot.execute(reverse_query, (child,)).fetchall() != [(parent,)]):
+                raise ValueError("Unverified subagent edge.")
+            visited.add(child)
+            parents.append((child, depth + 1))
+            rows.append((parent, row))
+    return roots[0][0], rows, snapshot.execute(reverse_query, (thread,)).fetchone() is not None
+
+
+@dataclass(frozen=True)
+class _SubagentSample:
+    sampled_at: dt.datetime
+    deadline: float
+    root_tokens: Any
+    rows: list[tuple[str, tuple[Any, ...]]]
+    has_parent: bool
+
+
+def _read_subagent_sample(
+    snapshot: sqlite3.Connection, thread: str, sampled_at: dt.datetime, deadline: float,
+) -> _SubagentSample:
+    _relay_wait_budget(deadline, 0.0)
+    # A catalog read on this connection may have installed its own progress handler.
+    snapshot.set_progress_handler(lambda: int(time.monotonic() >= deadline), 100)
+    try:
+        root_tokens, rows, has_parent = _subagent_rows(snapshot, thread, deadline)
+        return _SubagentSample(sampled_at, deadline, root_tokens, rows, has_parent)
+    finally:
+        snapshot.set_progress_handler(None, 0)
+
+
+def _subagent_telemetry(
+    home: Path, thread: str, *, scope: str, turn: Optional[str] = None,
+    opening: Optional[str] = None, terminal: Optional[str] = None, root_turn: Optional[str] = None,
+    deadline: Optional[float] = None, sample: Optional[_SubagentSample] = None,
+) -> Optional[dict[str, Any]]:
+    now = dt.datetime.now(dt.timezone.utc) if sample is None else sample.sampled_at
+    end = time.monotonic() + 0.25 if sample is None else sample.deadline
+    end = min(bound for bound in (end, deadline, _RELAY_LOCK_DEADLINE.get()) if bound is not None)
+    if not _is_uuid(thread) or time.monotonic() >= end:
+        return None
+    lower, upper = None, None
+    if scope != "thread_total":
+        lower = _parse_timing_timestamp(opening)
+        upper = now if scope == "active_turn" else _parse_timing_timestamp(terminal)
+        if not turn or root_turn == "" or lower is None or upper is None or upper <= lower:
+            return None
+    context = _RELAY_LOCK_DEADLINE.set(end)
+    try:
+        if sample is None:
+            if not _sqlite_home_is_local(home, _root_codex_config(home)):
+                return None
+            with open_ro_sqlite_snapshot(
+                home / "state_5.sqlite", byte_limit=32 * 1024 * 1024, query_deadline=end,
+            ) as snapshot:
+                sample = _read_subagent_sample(snapshot, thread, now, end)
+        if lower is not None and root_turn is None:
+            if sample.has_parent:
+                return None
+            root_turn = turn
+        root_tokens, rows = sample.root_tokens, sample.rows
+        counts = dict.fromkeys(("planner", "coder", "reviewer", "other"), 0)
+        active = 0
+        latest = None
+        latest_key = None
+        tokens = root_tokens if type(root_tokens) is int and root_tokens >= 0 else None
+        first_turns = {thread: turn}
+        budget = _SUBAGENT_TREE_PREFIX_BYTES
+        for parent, row in rows:
+            _relay_wait_budget(end, 0.0)
+            child, status, _, path, message, title, seconds, millis, updated_s, updated_ms, used = row
+            created, width = _subagent_clock(seconds, millis)
+            updated, updated_width = _subagent_clock(updated_s, updated_ms)
+            if updated + updated_width <= created:
+                raise ValueError("Subagent clocks moved backwards.")
+            created_iso = _subagent_clock_iso(created)
+            updated_iso = _subagent_clock_iso(updated)
+            if lower is not None:
+                if parent not in first_turns:
+                    continue
+                assert upper is not None
+                left = _parse_timing_timestamp(created_iso)
+                right = _parse_timing_timestamp(_subagent_clock_iso(created + width))
+                assert left is not None and right is not None
+                if right <= lower or left >= upper:
+                    continue
+                (first, parent_turn, child_root), consumed = _subagent_first_attribution(home, path, child, budget, end)
+                budget -= consumed
+                if parent_turn != first_turns[parent]:
+                    if parent == thread and root_turn == turn and child_root == root_turn:
+                        raise ValueError("Contradictory direct-child ancestry.")
+                    continue
+                if child_root != root_turn or left < lower or right > upper:
+                    raise ValueError("Unverified child turn window.")
+                first_turns[child] = first
+            if message is not None and not isinstance(message, str) or title is not None and not isinstance(title, str):
+                raise ValueError("Invalid child role metadata.")
+            source = message if message and message.strip() else title or ""
+            match = _SUBAGENT_ROLE.match(source.split("\n", 1)[0].split("\r", 1)[0])
+            role = match[1].lower() if match else "other"
+            counts[role] += 1
+            active += status == "open"
+            used = used if type(used) is int and used >= 0 else None
+            tokens = tokens + used if tokens is not None and used is not None else None
+            key = (-created, child)
+            if role == "reviewer" and (latest_key is None or key < latest_key):
+                latest_key = key
+                latest = {"thread_id": child, "created_at": created_iso, "updated_at": updated_iso,
+                          "status": status, "tokens_used": used}
+        _relay_wait_budget(end, 0.0)
+        return {
+            "scope": scope, "spawned_total": sum(counts.values()), "thread_spawned_total": len(rows),
+            "active_children": active, "role_counts": counts, "latest_reviewer": latest,
+            "active_turn_elapsed_sec": (now - lower).total_seconds() if scope == "active_turn" else None,
+            "observed_tree_tokens": tokens,
+        }
+    except (DesktopTaskError, SQLiteSnapshotError, sqlite3.Error, OSError, ValueError, OverflowError, RecursionError):
+        return None
+    finally:
+        _RELAY_LOCK_DEADLINE.reset(context)
+
+
 class DesktopTaskError(RuntimeError):
     def __init__(self, reason: str, detail: str, **fields: Any):
         super().__init__(detail)
@@ -6279,11 +6666,16 @@ class _RolloutCatalog:
     thread: str
     checked: bool = False
     history: Optional[_CatalogHistory] = None
+    include_subagents: bool = False
+    subagent_sample: Optional[_SubagentSample] = None
 
     def read(self) -> Optional[_CatalogHistory]:
         if not self.checked:
             self.checked = True
-            self.history = _bounded_thread_history(self.home, self.thread)
+            if self.include_subagents:
+                self.history, self.subagent_sample = _bounded_thread_catalog(self.home, self.thread, include_subagents=True)
+            else:
+                self.history = _bounded_thread_history(self.home, self.thread)
         return self.history
 
 
@@ -6330,20 +6722,36 @@ def _thread_history_from_snapshot(
     return None
 
 
-def _bounded_thread_history(home: Path, thread: str) -> Optional[_CatalogHistory]:
+def _bounded_thread_catalog(
+    home: Path, thread: str, *, include_subagents: bool = False,
+) -> tuple[Optional[_CatalogHistory], Optional[_SubagentSample]]:
+    sampled_at = dt.datetime.now(dt.timezone.utc)
     deadline = time.monotonic() + 0.25
     enclosing = _RELAY_LOCK_DEADLINE.get()
-    scope = _RELAY_LOCK_DEADLINE.set(min(deadline, enclosing) if enclosing is not None else deadline)
+    if enclosing is not None:
+        deadline = min(deadline, enclosing)
+    scope = _RELAY_LOCK_DEADLINE.set(deadline)
     try:
         if _sqlite_home_is_local(home, _root_codex_config(home)):
             with open_ro_sqlite_snapshot(home / "state_5.sqlite", byte_limit=32 * 1024 * 1024) as snapshot:
-                _relay_wait_budget(_RELAY_LOCK_DEADLINE.get(), 0.0)
-                return _thread_history_from_snapshot(snapshot, thread)
+                _relay_wait_budget(deadline, 0.0)
+                history = _thread_history_from_snapshot(snapshot, thread)
+                sample = None
+                if include_subagents and _is_uuid(thread):
+                    # Missing telemetry schema or a telemetry timeout leaves the catalog usable.
+                    with contextlib.suppress(DesktopTaskError, sqlite3.Error, OSError, ValueError):
+                        sample = _read_subagent_sample(snapshot, thread, sampled_at, deadline)
+                return history, sample
     except (SQLiteSnapshotError, DesktopTaskError, OSError, sqlite3.Error, ValueError):
         pass
     finally:
         _RELAY_LOCK_DEADLINE.reset(scope)
-    return None
+    return None, None
+
+
+def _bounded_thread_history(home: Path, thread: str) -> Optional[_CatalogHistory]:
+    history, _ = _bounded_thread_catalog(home, thread)
+    return history
 
 
 def _catalog_uses_pagination(history: Optional[_CatalogHistory]) -> bool:
@@ -7076,11 +7484,12 @@ _MONITOR_BOUNDS = {"watch_timeout_sec": (60, 86400), "notify_interval_sec": (60,
 _MONITOR_FLAGS = {"watch_timeout_sec": "--watch-timeout", "notify_interval_sec": "--notify-interval"}
 _WATCH_TIMEOUT_DEFAULT = 14400
 _UI_LOCALES = ("auto", "zh-CN", "en")
-_BRIDGE_CONFIG_FIELDS = ("model", "thinking", "default_profile", *_MONITOR_BOUNDS, "ui_locale")
+_BRIDGE_CONFIG_FIELDS = ("model", "thinking", "default_profile", *_MONITOR_BOUNDS, "max_reviewers_per_round", "ui_locale")
 _BRIDGE_ONLY_DEFAULTS = {
     "default_profile": DEFAULT_PROFILE,
     "watch_timeout_sec": _WATCH_TIMEOUT_DEFAULT,
     "notify_interval_sec": None,
+    "max_reviewers_per_round": None,
     "ui_locale": "auto",
 }
 _BRIDGE_CONFIG_LIMIT = 16 * 1024
@@ -7107,6 +7516,9 @@ def _validate_bridge_config(root: Path, config: Any, *, resolve_profile: bool = 
     for key, (minimum, maximum) in _MONITOR_BOUNDS.items():
         if key in config and (type(config[key]) is not int or not minimum <= config[key] <= maximum):
             raise ValueError(f"{key} must be an integer between {minimum} and {maximum}.")
+    limit = config.get("max_reviewers_per_round")
+    if limit is not None and (type(limit) is not int or not 1 <= limit <= 20):
+        raise ValueError("max_reviewers_per_round must be null or an integer between 1 and 20.")
     if "ui_locale" in config and config["ui_locale"] not in _UI_LOCALES:
         raise ValueError("ui_locale must be auto, zh-CN or en.")
     if "default_profile" in config:
@@ -7173,7 +7585,7 @@ def _read_config_file(
 
 
 def _read_bridge_config_at(
-    root: Path, directory: int, *, resolve_profile: bool = True,
+    root: Path, directory: int, *, resolve_profile: bool = True, ignore_watch_timeout: bool = False,
 ) -> tuple[dict[str, Any], Optional[os.stat_result]]:
     raw, info = _read_config_file(directory, "config.json", _BRIDGE_CONFIG_LIMIT, mode=0o600)
     if info is None:
@@ -7183,18 +7595,23 @@ def _read_bridge_config_at(
         config = _strict_json(raw.decode("utf-8"))
     except (ValueError, RecursionError) as exc:
         raise ValueError("Bridge config.json contains invalid JSON.") from exc
+    if ignore_watch_timeout and isinstance(config, dict):
+        config.pop("watch_timeout_sec", None)
     _validate_bridge_config(root, config, resolve_profile=resolve_profile)
     _check_config_directory(root / "config.json", directory)
     return config, info
 
 
-def _read_bridge_config(root: Path, *, resolve_profile: bool = True) -> Optional[dict[str, Any]]:
+def _read_bridge_config(
+    root: Path, *, resolve_profile: bool = True, ignore_watch_timeout: bool = False,
+) -> Optional[dict[str, Any]]:
     with contextlib.ExitStack() as closer:
         try:
             directory = closer.enter_context(_config_directory(root / "config.json"))
         except FileNotFoundError:
             return None
-        config, info = _read_bridge_config_at(root, directory, resolve_profile=resolve_profile)
+        config, info = _read_bridge_config_at(root, directory, resolve_profile=resolve_profile,
+                                              ignore_watch_timeout=ignore_watch_timeout)
         return config if info is not None else None
 
 
@@ -11535,6 +11952,9 @@ def _status_summary(state: dict[str, Any], codex_home_arg: Optional[str], *, liv
     rollout_size = None
     open_turn_count = None
     latest_turn = None
+    telemetry = None
+    telemetry_scope = None
+    recorded_home = state.get("codex_home")
     pending_questions = None
     observation = _rollout_observation("unavailable") if live and state["bound"] else None
     if live and state["bound"] and tid:
@@ -11542,7 +11962,9 @@ def _status_summary(state: dict[str, Any], codex_home_arg: Optional[str], *, liv
             with contextlib.suppress(OSError):
                 rollout_size = rpath.stat().st_size
         try:
-            catalog = _RolloutCatalog(codex_home, tid)
+            catalog = _RolloutCatalog(
+                codex_home, tid, include_subagents=not recorded_home or normalize_path_str(recorded_home) == str(codex_home),
+            )
             rollout = _resolve_rollout_path(codex_home, tid, raw_rollout, catalog=catalog)
             with _open_plaintext_rollout(
                 rollout, codex_home, tid, catalog=catalog, require_header=rollout != rpath, require_current_path=True,
@@ -11550,16 +11972,33 @@ def _status_summary(state: dict[str, Any], codex_home_arg: Optional[str], *, liv
                 end = _line_boundary_on_fd(fd, size)
                 _validate_rollout_session_range(fd, 0, end, tid)
                 history = _check_rollout_turns(fd, end, storage, identity_thread=tid)
+                header = _rollout_header(fd)
+                verified = header is not None and _question_wire().session_header_matches({"payload": header}, tid)
                 if root is not None:
-                    with contextlib.suppress(OSError, ValueError, DesktopTaskError):
+                    try:
                         tracker, _ = _scan_questions(fd, size, tid)
                         history = tracker.history
+                    except (OSError, ValueError, DesktopTaskError):
+                        verified = False
+                    else:
                         latest = history.latest()
-                        pending_questions = _pending_questions(
-                            root, state["project"], tid, tracker.pending(latest.turn_id if latest else None),
-                        )
+                        with contextlib.suppress(OSError, ValueError, DesktopTaskError):
+                            pending_questions = _pending_questions(
+                                root, state["project"], tid, tracker.pending(latest.turn_id if latest else None),
+                            )
             open_turn_count = history.count
             latest_turn = history.latest()
+            if verified and history.idle:
+                telemetry_scope = "thread_total"
+            elif (verified and history.prefix_complete and len(history.active) == 1 and not history.pending
+                  and latest_turn and latest_turn.turn_id and latest_turn.turn_id not in history.uncertain_terminals):
+                telemetry_scope = "active_turn"
+            if telemetry_scope is not None and catalog.subagent_sample is not None:
+                telemetry = _subagent_telemetry(
+                    codex_home, tid, scope=telemetry_scope, turn=latest_turn.turn_id if latest_turn else None,
+                    opening=latest_turn.started_at if latest_turn else None,
+                    root_turn=latest_turn.root_turn_id if latest_turn else None, sample=catalog.subagent_sample,
+                )
             if observation is not None:
                 observation = _rollout_observation(storage.state)
         except _RolloutFormatError as exc:
@@ -11575,10 +12014,12 @@ def _status_summary(state: dict[str, Any], codex_home_arg: Optional[str], *, liv
             reason = exc.reason
             if observation is not None:
                 observation = _rollout_observation(exc.state)
-                open_turn_count = latest_turn = pending_questions = None
+                open_turn_count = latest_turn = pending_questions = telemetry = None
         except (sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
             reason = getattr(exc, "reason", getattr(exc, "code", "unsafe_or_unavailable"))
         eligible = path is not None
+    if reason in ("binding_mismatch", "binding_conflict"):
+        telemetry = None
     return {
         "direct_archive_eligible": eligible,
         "direct_archive_path": path,
@@ -11590,6 +12031,7 @@ def _status_summary(state: dict[str, Any], codex_home_arg: Optional[str], *, liv
         "codex_home": str(codex_home),
         "rollout_path": raw_rollout,
         "rollout_observation": observation,
+        "subagent_telemetry": telemetry,
         "pending_questions": pending_questions,
         "rollout_exists": rollout_size is not None if live else None,
         "rollout_size_bytes": rollout_size,
@@ -11835,9 +12277,9 @@ def _status_all(args: argparse.Namespace) -> int:
                 summary = _status_summary(state, args.codex_home, live=False)
                 rows.append({**_status_egress(summary), "status": "ok"})
         except BlockingIOError:
-            rows.append({"project": pdir.name, "status": "busy", "reason": "project lock is held", "rollout_observation": None, "pending_questions": None})
+            rows.append({"project": pdir.name, "status": "busy", "reason": "project lock is held", "rollout_observation": None, "pending_questions": None, "subagent_telemetry": None})
         except (OSError, ValueError, RuntimeError) as exc:
-            rows.append({"project": pdir.name, "status": "inconsistent", "reason": str(exc), "rollout_observation": None, "pending_questions": None})
+            rows.append({"project": pdir.name, "status": "inconsistent", "reason": str(exc), "rollout_observation": None, "pending_questions": None, "subagent_telemetry": None})
     _print_rows(rows, "projects", args.json)
     return int(any(row["status"] != "ok" for row in rows))
 
@@ -12115,7 +12557,7 @@ def _reconcile_inflight(
                     report_path=report, report_root=root, report_before_meta=owner.get("report_before_meta"),
                     git_snapshot=capture_git_snapshot(owner.get("repo_path"), owner.get("pre_head")),
                     watch_elapsed_sec=time.monotonic() - started, dispatched_at=owner.get("dispatched_at"),
-                    queued_msg_id=owner.get("queued_message_id"),
+                    queued_msg_id=owner.get("queued_message_id"), telemetry_home=home, telemetry_deadline=deadline,
                 )
             finally:
                 _RELAY_LOCK_DEADLINE.reset(remaining)
@@ -12916,6 +13358,10 @@ def _make_checkpoint_callback(
                     or current.get("phase") in ("finalized", "rejected") or not _nonempty_text(tid)
                     or current.get("target_turn_id") not in (None, tid)):
                 return False
+            if cp.get("terminal_event") is None:
+                settled = _read_runtime_json(active / "result.json")
+                if settled and _terminal_receipt(settled) and not _conflicting_run_ownership(settled, current):
+                    return False
             if "terminal_observation_v1" in cp and _validated_terminal_observation(
                 current, cp, current.get("thread_id"),
             ) is None:
@@ -13313,9 +13759,39 @@ def _resolve_watch_timeout(explicit: Optional[float], config: dict[str, Any]) ->
     return explicit if explicit is not None else config.get("watch_timeout_sec", float(_WATCH_TIMEOUT_DEFAULT))
 
 
-def _command_watch_timeout(args: argparse.Namespace) -> float:
-    config = (_read_bridge_config(args.bridges_dir, resolve_profile=False) or {}) if args.timeout is None else {}
-    return _resolve_watch_timeout(args.timeout, config)
+def _resolve_reviewer_limit(args: argparse.Namespace, config: dict[str, Any]) -> Optional[int]:
+    override = getattr(args, "max_reviewers", None)
+    return config.get("max_reviewers_per_round") if override is None else override or None
+
+
+def _watch_defaults(args: argparse.Namespace) -> tuple[float, Optional[int]]:
+    needs_limit = getattr(args, "max_reviewers", None) is None
+    config = {}
+    if args.timeout is None or needs_limit:
+        config = _read_bridge_config(args.bridges_dir, resolve_profile=False,
+                                     ignore_watch_timeout=args.timeout is not None) or {}
+    return _resolve_watch_timeout(args.timeout, config), _resolve_reviewer_limit(args, config)
+
+
+def _reviewer_limit_arg(value: str) -> int:
+    if not re.fullmatch(r"[0-9]+", value):
+        raise argparse.ArgumentTypeError("Expected a non-negative decimal integer.")
+    try:
+        return int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("Reviewer limit is too large.") from exc
+
+
+def _add_reviewer_limit_args(command: argparse.ArgumentParser) -> None:
+    options = command.add_mutually_exclusive_group()
+    options.add_argument("--max-reviewers", type=_reviewer_limit_arg, metavar="N",
+                         help="Pause after more than N reviewers have spawned (0 disables)")
+    options.add_argument("--no-loop-guard", dest="max_reviewers", action="store_const", const=0,
+                         help="Disable the watcher reviewer limit for this invocation")
+
+
+def _reviewer_limit_flag(limit: Optional[int]) -> str:
+    return "--no-loop-guard" if limit is None else f"--max-reviewers={limit}"
 
 
 def _print_dispatch_preview(args: argparse.Namespace, plan: DispatchPlan, notify: Optional[int]) -> None:
@@ -13328,12 +13804,14 @@ def _print_dispatch_preview(args: argparse.Namespace, plan: DispatchPlan, notify
             "profile": plan.profile, "profile_source": plan.profile_source, "inline_directive": plan.inline_directive,
             "rework": args.rework, "message": plan.message,
             "watch_timeout_sec": args.timeout, "notify_interval_sec": notify,
+            "max_reviewers_per_round": args.reviewer_limit,
             "recommended_notification_timeout_sec": notify,
         }, ensure_ascii=False, indent=2))
     else:
         round_note = " (provisional round ID)" if args.round_id is None else ""
         print(f"Dry run for {args.project}/{plan.round_id}{round_note}, mode {plan.mode}, profile {plan.profile['name']}.")
         print(f"Monitor timeout: {args.timeout:g}s. Reminder cadence: {str(notify) + 's' if notify is not None else 'Auto'}.")
+        print(f"Reviewer limit: {args.reviewer_limit if args.reviewer_limit is not None else 'Off'}.")
         print("Run token is provisional.")
         print(plan.message)
 
@@ -13393,6 +13871,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                 profile_metadata = {}
         config = _read_bridge_config(bridges_dir, resolve_profile=False) or {}
         args.timeout = _resolve_watch_timeout(args.timeout, config)
+        args.reviewer_limit = _resolve_reviewer_limit(args, config)
         profile, directive, profile_source = _round_profile(
             bridges_dir, state, args.profile, profile_metadata, bridge_config=config,
         )
@@ -13522,20 +14001,30 @@ def _standalone_report_args(path: Optional[Path], baseline: Optional[dict[str, A
 def _question_watch_command(
     args: argparse.Namespace, round_id: Optional[str], turn_id: str,
     *, report_path: Optional[Path] = None, report_before_meta: Optional[dict[str, Any]] = None,
+    disable_guard: bool = False, codex_home: Optional[Path] = None,
 ) -> str:
-    command = _question_cli(args, "watch")
+    command = _question_cli(args, "watch", codex_home=codex_home)
     if round_id:
         command.extend(("--resume-inflight", "--round-id=" + round_id))
     else:
         command.extend(("--attach-active", "--turn-id=" + turn_id))
         command.extend(_standalone_report_args(report_path, report_before_meta))
-    return shlex.join(command + ["--json"])
+    paused_limit = getattr(args, "reviewer_limit", None) if not disable_guard else None
+    command.extend((_reviewer_limit_flag(paused_limit), "--json"))
+    if disable_guard:
+        if getattr(args, "no_question_pause", False):
+            command.append("--no-question-pause")
+        command.extend("--ignore-call-id=" + call for call in getattr(args, "ignore_call_id", ()))
+        if getattr(args, "no_sidebar_badge", False):
+            command.append("--no-sidebar-badge")
+    return shlex.join(command)
 
 
-def _question_cli(args: argparse.Namespace, command: str) -> list[str]:
+def _question_cli(args: argparse.Namespace, command: str, *, codex_home: Optional[Path] = None) -> list[str]:
     result = [sys.executable, "-B", str(SOURCE_FILE), "--bridges-dir=" + str(args.bridges_dir)]
-    if args.codex_home is not None:
-        result.append("--codex-home=" + str(args.codex_home))
+    home = codex_home or args.codex_home
+    if home is not None:
+        result.append("--codex-home=" + str(home))
     return result + [command, "--project=" + args.project]
 
 
@@ -13576,7 +14065,7 @@ def _print_question_pause(
             command.append("--answer=<ANSWER>")
         else:
             command.extend(f"--answer-item={index}=<ANSWER_{index}>" for index in range(len(question["questions"])))
-        command.extend(("--watch", "--json"))
+        command.extend(("--watch", "--json", _reviewer_limit_flag(getattr(args, "reviewer_limit", None))))
         if round_id is None:
             command.extend(_standalone_report_args(report_path, report_before_meta))
         answer_command = shlex.join(command)
@@ -13592,6 +14081,38 @@ def _print_question_pause(
         out["answer_receipt"] = answer_receipt
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return EXIT_QUESTION_PENDING
+
+
+def _print_loop_limit(
+    args: argparse.Namespace, watch_state: TurnWatchState, round_id: Optional[str],
+    badge: Optional[_SidebarBadge], home: Path, thread: str,
+    *, answer_receipt: Optional[dict[str, Any]] = None, report_path: Optional[Path] = None,
+    report_before_meta: Optional[dict[str, Any]] = None,
+) -> int:
+    assert watch_state.loop_limit_observation is not None and args.reviewer_limit is not None
+    turn, sampled = watch_state.loop_limit_observation
+    observed = sampled["role_counts"]["reviewer"]
+    resume = _question_watch_command(
+        args, round_id, turn, report_path=report_path, report_before_meta=report_before_meta,
+        disable_guard=True, codex_home=home,
+    )
+    if badge is not None:
+        badge.exit_code = EXIT_LOOP_LIMIT
+    out = {
+        "status": "loop_limit_exceeded", "reason": "max_reviewers_exceeded",
+        "project": args.project, "thread_id": thread, "turn_id": turn, "round_id": round_id,
+        "observed_reviewers": observed, "max_reviewers": args.reviewer_limit,
+        "subagent_telemetry": sampled, "resume_watch_command": resume,
+    }
+    if answer_receipt is not None:
+        out["answer_receipt"] = answer_receipt
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print(f"loop_limit_exceeded: {observed} Reviewers (limit {args.reviewer_limit}) for "
+              f"{args.project} / {thread} / {turn}" + (f" / {round_id}" if round_id else ""))
+        print(f"Resume the same turn with {resume}")
+    return EXIT_LOOP_LIMIT
 
 
 def _run_dispatch(
@@ -13810,6 +14331,7 @@ def _run_dispatch(
             dispatch_phase=effective_phase,
             on_checkpoint=on_cp,
             question_probe=_question_probe(args, thread_id),
+            max_reviewers=getattr(args, "reviewer_limit", None) if deadline is None else None,
             dispatch_seq=dispatch_seq,
             queue_probe=lambda: _observe_round_queue(
                 bridges_dir, args.project, round_id, rdir, codex_home, thread_id, run_token, queued_msg_id
@@ -13817,6 +14339,8 @@ def _run_dispatch(
         )
         if status == "question_pending":
             return _print_question_pause(args, watch_state, round_id, badge, emit=deadline is None)
+        if status == "loop_limit_exceeded":
+            return _print_loop_limit(args, watch_state, round_id, badge, codex_home, thread_id)
         queued_msg_id = watch_state.queued_message_id or queued_msg_id
         git_snap = capture_git_snapshot(repo_path, pre_head=pre_head)
         note_for_queue_id = functools.partial(
@@ -13847,6 +14371,7 @@ def _run_dispatch(
             dispatched_at=dispatched_at,
             queued_msg_id=queued_msg_id,
             note=note_for_queue_id(queued_msg_id=queued_msg_id),
+            telemetry_home=codex_home, telemetry_deadline=follower.wait_deadline,
         )
         final_result, result_path = commit_round_result(
             bridges_dir=bridges_dir,
@@ -14496,7 +15021,7 @@ def _submit_question(
 def cmd_answer_question(args: argparse.Namespace) -> int:
     with contextlib.ExitStack() as cleanup:
         try:
-            timeout = _command_watch_timeout(args) if args.watch else None
+            timeout, limit = _watch_defaults(args) if args.watch else (None, None)
             code, receipt, reserve, prepared = _submit_question(args, cleanup)
         except (OSError, RuntimeError, ValueError, RecursionError) as exc:
             code, receipt = _answer_error("rejected", str(exc), call_id=args.call_id)
@@ -14511,7 +15036,7 @@ def cmd_answer_question(args: argparse.Namespace) -> int:
             report_file=getattr(args, "report_file", None) if standalone_active else None,
             report_baseline=getattr(args, "report_baseline", None) if standalone_active else None,
             correlation_grace=30, start_timeout=120, no_sidebar_badge=args.no_sidebar_badge, json=True,
-            ignore_call_id=[args.call_id],
+            ignore_call_id=[args.call_id], max_reviewers=limit or 0,
         )
         try:
             return cmd_watch(watch_args, answer_receipt=receipt, prepared=prepared, expected_reservation=reserve)
@@ -14528,7 +15053,10 @@ def cmd_watch(
 ) -> int:
     started_monotonic = time.monotonic()
     bridges_dir = args.bridges_dir
-    timeout = _command_watch_timeout(args) if args.timeout is None else args.timeout
+    if deadline is None:
+        timeout, args.reviewer_limit = _watch_defaults(args)
+    else:
+        timeout, args.reviewer_limit = args.timeout, None
     attach_active = getattr(args, "attach_active", False)
     turn_id = getattr(args, "turn_id", None)
     observe_questions = not getattr(args, "no_question_pause", False)
@@ -14704,6 +15232,7 @@ def cmd_watch(
             dispatch_phase=dispatch_phase,
             on_checkpoint=on_cp,
             question_probe=_question_probe(args, thread_id),
+            max_reviewers=getattr(args, "reviewer_limit", None) if deadline is None else None,
             dispatch_seq=dispatch_seq,
             queue_probe=(
                 lambda: _observe_round_queue(
@@ -14714,6 +15243,11 @@ def cmd_watch(
         if status == "question_pending":
             return _print_question_pause(
                 args, watch_state, round_id, badge, emit=deadline is None, answer_receipt=answer_receipt,
+                report_path=report_path, report_before_meta=report_before_meta,
+            )
+        if status == "loop_limit_exceeded":
+            return _print_loop_limit(
+                args, watch_state, round_id, badge, codex_home, thread_id, answer_receipt=answer_receipt,
                 report_path=report_path, report_before_meta=report_before_meta,
             )
         queued_msg_id = watch_state.queued_message_id or queued_msg_id
@@ -14746,6 +15280,7 @@ def cmd_watch(
             dispatched_at=dispatched_at,
             queued_msg_id=queued_msg_id,
             note=note_for_queue_id(queued_msg_id=queued_msg_id),
+            telemetry_home=codex_home, telemetry_deadline=follower.wait_deadline,
         )
 
         final_result, result_path = commit_round_result(
@@ -14842,13 +15377,15 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("--default-profile", metavar="NAME")
             for key, flag in _MONITOR_FLAGS.items():
                 command.add_argument(flag, dest=key, type=int, metavar="SEC")
+            command.add_argument("--max-reviewers", dest="max_reviewers_per_round", type=_reviewer_limit_arg, metavar="N")
             command.add_argument("--ui-locale", choices=_UI_LOCALES)
             command.add_argument("--unset", action="append", choices=_BRIDGE_CONFIG_FIELDS, metavar="FIELD",
                                  help="Remove this override in the same update (repeatable)")
             command.add_argument("--sync-codex-config", action="store_true")
         elif action == "unset":
             for key in _BRIDGE_CONFIG_FIELDS:
-                flag = _MONITOR_FLAGS.get(key, "--" + key.replace("_", "-"))
+                flag = ("--max-reviewers" if key == "max_reviewers_per_round"
+                        else _MONITOR_FLAGS.get(key, "--" + key.replace("_", "-")))
                 command.add_argument(flag, dest=key, action="store_true")
 
     p_models = sub.add_parser("models", help="Read the Codex model catalog")
@@ -15005,6 +15542,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_disp.add_argument("--start-timeout", type=float, default=120.0, help="Idle queue-not-consumed watchdog seconds")
     p_disp.add_argument("--correlation-grace", type=float, default=30.0, help="Grace seconds after queue drain before reporting uncorrelated")
     p_disp.add_argument("--json", action="store_true")
+    _add_reviewer_limit_args(p_disp)
     p_disp.set_defaults(func=cmd_dispatch)
 
     p_watch = sub.add_parser("watch", help="Passively watch for next Codex completion or resume an in-flight round")
@@ -15028,6 +15566,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--start-timeout", type=float, default=120.0)
     p_watch.add_argument("--correlation-grace", type=float, default=30.0)
     p_watch.add_argument("--json", action="store_true")
+    _add_reviewer_limit_args(p_watch)
     p_watch.set_defaults(func=cmd_watch)
 
     p_answer = sub.add_parser("answer-question", help="Answer an async Codex Desktop question")
@@ -15048,6 +15587,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_answer.add_argument("--bridges-dir", default=argparse.SUPPRESS, metavar="DIR")
     p_answer.add_argument("--codex-home", default=argparse.SUPPRESS, metavar="DIR")
     p_answer.add_argument("--json", action="store_true")
+    _add_reviewer_limit_args(p_answer)
     p_answer.set_defaults(func=cmd_answer_question, answer_usage_error=p_answer.error)
 
     return p
@@ -15056,6 +15596,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "answer-question" and not args.watch and args.max_reviewers is not None:
+        args.answer_usage_error("Reviewer limit options require --watch.")
     try:
         if args.command not in ("doctor", "projects", "new-task", "archive", "models", "profiles") and (args.command != "list" or args.bridges_dir is not None):
             args.bridges_dir = _resolve_runtime_root(

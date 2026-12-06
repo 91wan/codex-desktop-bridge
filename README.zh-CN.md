@@ -57,7 +57,7 @@ git clone https://github.com/91wan/codex-desktop-bridge.git "$plugins_dir/codex-
 
 复制升级会保留已安装清单中的 `disabled` 设置。开发链接使用所指向源码的设置，两者不同时安装器会提示。Antigravity 中已保存的插件设置优先于清单。
 
-v2.3.1 安装器可以升级经校验的 v2.0.0–v2.2.6 复制安装，也可以升级包含完整 hook 模板的 v2.3.0 复制安装。若要退回 v2.2.x，先校验并卸载 v2.3.1，再安装旧版。随包模板需在 Codex 中手动启用。[可选 `PreToolUse` 模板](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md)
+v2.7.0 安装器支持升级经核验的 v2.0.0–v2.6.2 复制安装。降级前先核验并卸载 v2.7.0，再安装旧版。随附的 Hook 模板需要在 Codex 中由操作者手动启用。[可选 PreToolUse 模板](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md)
 
 安装后检查运行条件。
 
@@ -168,9 +168,17 @@ Antigravity 会检查就绪状态，创建并绑定 Desktop 聊天、派发 Mark
 
 启用并信任选配的 `PostToolUse` hook 后，可在当前轮次内交付回答。要在当前轮次内交付多项回答，请按安装说明升级单独复制的 `question_reply.py`。旧 hook 遇到多项回答时，Bridge 会返回 `active_turn_file_only`。当 `delivery_mode` 为 `active_turn_hook` 时，Antigravity 应立即告知用户，Bridge 已把回答注入正在运行的轮次。如果 Desktop 仍显示问题卡片，请不要点选项或 **Send**。可以等轮次结束，或点击 **Skip** 或 **×** 关闭卡片。阻塞式问题请在 Desktop 回答，再按回执中的命令继续观察。[可选问题回复 hook](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md#optional-posttooluse-question-reply)
 
-### Antigravity 的 Codex 默认值面板（v2.6.0）
+### Reviewer 循环防护
 
-使用 Antigravity App v2.34.0 或更高版本，在右侧面板的 Plugins 菜单打开 **Codex Defaults**，或在左侧栏的 Plugins 打开全页视图 **Codex Bridge**。在会话中调用 `open_codex_defaults` 也可打开右侧面板。编辑模型、推理强度、工作流配置和后台监控时间后，点击 **保存默认设置**。如需将模型和推理强度同步至 Codex TOML，请主动勾选。侧栏和全页视图均可通过 **中 | EN** 即时切换并保存语言，同时保留表单中的编辑内容。未指定语言时，面板优先跟随宿主语言，其次跟随浏览器语言。确认 **重置覆盖项** 会清除五个 Bridge 覆盖项，并保留面板语言和 Codex TOML。
+Bridge 监控上限默认关闭。可在 `dispatch`、`watch` 或 `answer-question --watch` 加 `--max-reviewers N`，仅覆盖本次运行。用 `--no-loop-guard` 或 `--max-reviewers 0` 临时关闭。用 `config set --max-reviewers N` 或面板的 **Reviewer 上限** 设置 1–20 的 Bridge 默认值。该设置只保存在 Bridge 中。
+
+核实的活动 turn 超出上限时，watcher 返回 `loop_limit_exceeded`（退出码 10，🟡），保留原轮次。Desktop turn 可能仍在运行。用收据的 `resume_watch_command` 和 [Desktop Stop 接手步骤](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/references/recovery.md#take-over-after-a-reviewer-limit-pause) 处理。可核实作用域时，单项目状态和新结算收据含只读的 `subagent_telemetry`。
+
+可选的[可信 PreToolUse 配额](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md#reviewer-quota)会在同一 turn 中拦截超额的带标签 Reviewer 调用。Hook 配额、watcher 上限和批次返工限制分别设置。
+
+### Antigravity 中的 Codex 默认设置面板
+
+使用 Antigravity App v2.34.0 或更高版本，在右侧面板的 Plugins 菜单打开 **Codex Defaults**，或在左侧栏的 Plugins 打开全页视图 **Codex Bridge**。在会话中调用 `open_codex_defaults` 也可打开右侧面板。编辑模型、推理强度、工作流配置和后台监控时间后，点击 **保存默认设置**。如需将模型和推理强度同步至 Codex TOML，请主动勾选。侧栏和全页视图均可通过 **中 | EN** 即时切换并保存语言，同时保留表单中的编辑内容。未指定语言时，面板优先跟随宿主语言，其次跟随浏览器语言。确认 **重置覆盖项** 会清除所有 Bridge 覆盖项，并保留面板语言和 Codex TOML。
 
 Antigravity App 对会话模型隐藏仅供面板调用的工具。刷新、保存、重置和语言切换直接调用 Bridge，无需消耗模型轮次。宿主支持时，**Share Summary with Chat** 可将当前生效默认值的来源加入会话。Antigravity CLI 将同一 MCP 服务器的工具作为纯文本工具使用，忽略仅供面板使用的可见性标记，且不显示可视化面板。[Antigravity MCP Apps 官方文档](https://antigravity.google/docs/mcp-apps/)
 

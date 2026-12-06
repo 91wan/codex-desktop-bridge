@@ -6,7 +6,7 @@ After an interruption to a bridge dispatch, inspect `status --all`, then select 
 
 Live `dispatch` and `dispatch --dry-run` refuse by default with exit `1` when the bound rollout has an active or unresolved open turn. With `--json`, the response includes reason `active_turn_in_progress`, `active_turn_*` fields, and the attach command. Use `--allow-queue-while-active` only to intentionally queue behind the existing turn.
 
-From Antigravity, live waits show 🟢 in the sidebar. Success or explicit cancellation clears the badge. Failures and timeouts show 🔴. Use `--no-sidebar-badge` or `CODEX_BRIDGE_SIDEBAR_BADGE=0` to disable it.
+From Antigravity, live waits show 🟢 in the sidebar. Success or explicit cancellation clears the badge. Pending questions and Reviewer pauses show 🟡. Failures and timeouts show 🔴. Use `--no-sidebar-badge` or `CODEX_BRIDGE_SIDEBAR_BADGE=0` to disable it.
 
 | Exit code | Result | Next action |
 | --- | --- | --- |
@@ -18,6 +18,16 @@ From Antigravity, live waits show 🟢 in the sidebar. Success or explicit cance
 | `6` | Dispatch acceptance uncertain | Resume the existing round by ID and check for acknowledgement |
 | `7` | Design or review report missing or stale | Ask for the expected report and recheck that round with `--reverify-report` |
 | `8` | Turn ended with `task_error` | Check the error classification, HTTP status, and local receipt |
+| `9` | Question pending | Answer the original question or resume observation |
+| `10` | Reviewer limit exceeded | Pause automation and verify the original turn for operator takeover |
+
+## Take over after a Reviewer limit pause
+
+1. On Exit `10`, pause automated rework, further dispatches, and Reviewer spawning. Record the original project, thread, turn, and round IDs, the observed Reviewer count, and the limit. Run single-project `status --json` to verify that the bound chat has exactly one active turn and that it is the original turn. Open that same chat in Desktop. Leave **Stop** alone if the identity or active turn is ambiguous, the turn has ended, or the active count is unavailable.
+2. For a managed round, resume with the original `--resume-inflight --round-id ROUND_ID --no-loop-guard`. For standalone watch, use `--attach-active --turn-id TURN_ID --no-loop-guard` and retain the report baseline. When you intend to stop, start the exact watcher first if possible, then click **Stop** in the verified Desktop chat. If the turn has ended, check its exact terminal and project state. Resume or reconcile a managed round by its original ID. For a standalone turn that ended before attachment, check the original bound rollout read-only for that exact turn's terminal.
+3. A matching `turn_aborted` follows Exit `4`. Report `abort_reason`, the original result, and the working tree state. At zero active turns, pause retry, redispatch, replacement, and archive until the operator decides. Record normal completion if it came first. If the abort cannot be verified, keep its status unconfirmed. To continue observing the same active turn, you may replace `--no-loop-guard` with a higher `--max-reviewers N`.
+
+A separate app-server process cannot take over a running turn held by the Desktop writer. Use Desktop **Stop** after verifying the exact active turn. The matching rollout terminal is the evidence of an abort.
 
 ## Recover a turn-level error
 

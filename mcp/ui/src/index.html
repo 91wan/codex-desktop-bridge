@@ -32,6 +32,7 @@
         <div><dt data-text="summary_thinking">Effort</dt><dd id="effective-thinking">—</dd></div>
         <div><dt data-text="summary_default_profile">Profile</dt><dd id="effective-default_profile">—</dd></div>
         <div><dt data-text="summary_watch_timeout_sec">Timeout</dt><dd id="effective-watch_timeout_sec">—</dd></div>
+        <div class="reviewer-summary"><dt data-text="max_reviewers_per_round">Reviewer limit</dt><dd id="effective-max_reviewers_per_round">—</dd></div>
       </dl>
     </section>
 
@@ -87,7 +88,7 @@
 
           <label class="check sync" for="sync">
             <input id="sync" type="checkbox" disabled>
-            <span data-text="sync">Sync model and effort to Codex config.toml. Timeouts and language stay in Bridge.</span>
+            <span data-text="sync">Sync model and effort to Codex config.toml. Monitoring settings and language stay in Bridge.</span>
           </label>
         </section>
 
@@ -113,6 +114,18 @@
               <p id="invalid-notify_interval_sec" class="validation" data-text="invalidReminder" hidden>Enter a whole number from 60 to 14400.</p>
             </div>
           </fieldset>
+          <fieldset class="field reviewer-limit">
+            <legend data-text="max_reviewers_per_round">Reviewer limit</legend>
+            <div class="presets" id="max_reviewers_per_round-presets"></div>
+            <div id="custom-max_reviewers_per_round-field" class="custom" hidden>
+              <label for="custom-max_reviewers_per_round" data-text="reviewerNumber">Custom Reviewer limit</label>
+              <p id="reviewer-limit-help" class="field-help" data-text="reviewerHelp">Whole number from 1 to 20.</p>
+              <input id="custom-max_reviewers_per_round" name="max_reviewers_per_round" type="number"
+                     min="1" max="20" step="1" inputmode="numeric" aria-describedby="reviewer-limit-help" disabled>
+              <p id="invalid-max_reviewers_per_round" class="validation" data-text="invalidReviewer" hidden>Enter a whole number from 1 to 20.</p>
+            </div>
+          </fieldset>
+          <p id="reviewer-validation-status" class="visually-hidden" role="status"></p>
         </section>
       </fieldset>
 
@@ -128,7 +141,7 @@
 
     <dialog id="reset-dialog" aria-labelledby="reset-title" aria-describedby="reset-detail">
       <h2 id="reset-title" data-text="resetTitle">Reset Bridge overrides?</h2>
-      <p id="reset-detail" data-text="resetDetail">This clears all five Bridge overrides and keeps your Codex config.toml and panel language.</p>
+      <p id="reset-detail" data-text="resetDetail">This clears all Bridge overrides and keeps your Codex config.toml and panel language.</p>
       <div class="actions">
         <button id="cancel-reset" type="button" data-text="cancel">Cancel</button>
         <button id="confirm-reset" type="button" class="danger" data-text="reset">Reset Overrides</button>

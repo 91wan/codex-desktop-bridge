@@ -10,17 +10,26 @@ Use this as an input guard for trusted tool implementations. Host trust, matchin
 
 ## Policy schema
 
-The example enables all three guards in `design` mode with empty allowlists. Set `mode` explicitly to `design`, `review`, `impl`, or `custom`. Each enabled guard must permit a call. Use canonical names from hook stdin. A tool may hold only one declared role. Declarations attest to tool behavior and should only name tools you control or have verified.
+The version 2 example enables the original three guards in `design` mode with empty allowlists and a null Reviewer quota. Version 1 retains the original strict ten-key schema. Version 2 adds exactly one key, `max_reviewers_per_turn`. It requires a whole number from 1 to 20 when `reviewer_loop` is enabled, and null otherwise. Set `mode` explicitly to `design`, `review`, `impl`, or `custom`. Each enabled guard must permit a call. Use canonical names from hook stdin. A tool may hold only one declared role. Declarations attest to tool behavior and should only name tools you control or have verified.
 
 | Guard | Declaration and accepted input |
 | --- | --- |
 | `read_only` | During `design` and `review`, requires an exact `read_tools` match. A row has `name`, `path_arg`, and `root`. Give one path key and a canonical absolute directory root, or set both fields to `null` for a static empty-argument read. Relative paths are anchored to hook `cwd`. The path must exist under the root, with no symlink components, traversal, or hard-linked regular file. The tool must use the same path semantics and recheck containment when it opens the entry. |
 | `protected_branch` | Blocks raw shell, interpreter, patch, generic dispatch, and tools outside the explicit allowlists. All commit and push calls, including those for `refs/heads/main` and `refs/heads/master`, need an exact grant. Set `repository` to a canonical checkout root and `git_tool` to `{"name": "mcp__example__structured_git"}`. The tool must take exactly `operation`, `repo_path`, `target_ref`, and `expected_head`, plus `remote` and `source_oid` for push. A grant has `operation`, `repository`, `target_ref`, and `remote` (`null` for commit). The tool must verify repository identity, HEAD, full target ref, and push source and remote at execution. Branch switching, extra operands, and implicit refspecs fall outside the contract. |
 | `upload_privacy` | Without an explicit declaration, blocks calls outside the read and local Git allowlists. An `upload_tools` row names one verified inline-text sender using `name`, `text_arg`, and a nonempty `fixed_args` object of literal scalar routing values. The tool must transmit the field as literal UTF-8 to the pinned destination. It must have no indirect sources, attachment resolution, recipient inference, or hidden uploads. File, URL, blob, directory, and archive arguments are unsupported. Git push is blocked while this guard is enabled. |
+| `reviewer_loop` | A version 2 guard for tagged Reviewer spawn attempts. See the [Reviewer quota](#reviewer-quota) below. |
 
 For an upload, both raw and NFC-normalized text are checked. Text is limited to 32 KiB. Each of `deny_literals` and `deny_regex` accepts up to 32 nonempty entries of at most 256 UTF-8 bytes each. Regex matching has a half-second budget across the call. The command accepts at most 128 KiB of JSON stdin and 64 KiB for the regular, single-link policy file. Duplicate keys, unrecognized schema fields, malformed patterns, and incompatible declarations fail closed.
 
 Exit `0` with empty stdout permits the call. Exit `2` returns a fixed rule identifier on stderr. Invalid input, runtime failure, and regex timeout exit `1` with a fixed diagnostic. The command never prints policy text, tool arguments, or matched values. For hosts in scope, `onFailure: "block"` must enforce error and timeout results.
+
+## Reviewer quota
+
+For a quota-only policy, copy the version 2 example, set `mode` to `"custom"`, set `guards` to `["reviewer_loop"]`, and set `max_reviewers_per_turn` to a number such as `3`. When other guards are enabled, their existing restrictions also apply. Use a trusted synchronous handler and the canonical `CODEX_HOME` for the watched session. Pass the home in the handler environment if the host uses a nondefault home.
+
+The handler recognizes exactly `spawn_agent` and `collaborationspawn_agent`. A first-line ASCII `[ROLE: REVIEWER]` label qualifies, case-insensitively. The handler checks the plain rollout under the home's `sessions/` tree for the original turn and matches the current call's route, ID and message. Calls count in published file order, including unsuccessful and previously denied attempts. Parallel calls use their positions in the published batch. Closing a child does not restore its slot. Other tool routes, untagged messages, and descendants' own turns use their own scope.
+
+An exceeded quota returns exit 2 with `BRIDGE_LOOP_LIMIT`. An opaque spawn or unverifiable history returns exit 2 with `BRIDGE_LOOP_UNVERIFIED`. Both messages ask the model to stop spawning and return control to the operator. The scan uses one captured prefix, with limits of 32 MiB, 1 MiB per retained record, 200,000 records, and 750 ms. It can skip typed oversized records proven unrelated to the quota. A partial tail is admissible only after the complete current call is found. The hook writes no counter or receipt and sends no interrupt. Test trust, route, durable call ordering, and denied side effects in an isolated home after CLI upgrades.
 
 ## Verified host behavior
 

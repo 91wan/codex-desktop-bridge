@@ -4,7 +4,7 @@ import {
 
 import { formatDuration, resolveLocale, translate } from "./i18n.js";
 
-const app = new App({ name: "Codex Bridge Defaults", version: "2.6.2" });
+const app = new App({ name: "Codex Bridge Defaults", version: "2.7.0" });
 const byId = (id) => document.getElementById(id);
 const codexFields = ["model", "thinking"];
 const launchIds = {
@@ -12,17 +12,21 @@ const launchIds = {
   thinking: /^[A-Za-z0-9][A-Za-z0-9._\-]{0,63}$/,
 };
 const builtinProfiles = ["default", "pr-review-loop"];
-const durations = {
+const reviewerField = "max_reviewers_per_round";
+const presetFields = {
   watch_timeout_sec: { bounds: [60, 86400], presets: [3600, 7200, null, 28800], fallback: 14400, label: "defaultWatch" },
   notify_interval_sec: { bounds: [60, 14400], presets: [null, 1200, 1800, 3600], fallback: null, label: "auto" },
+  [reviewerField]: { bounds: [1, 20], presets: [null, 2, 3, 5], fallback: null, label: "off" },
 };
-const summaryFields = [...codexFields, "default_profile", "watch_timeout_sec"];
-const overrideFields = [...summaryFields, "notify_interval_sec"];
+const coreFields = [...codexFields, "default_profile", "watch_timeout_sec"];
+const summaryFields = [...coreFields, reviewerField];
+const overrideFields = [...coreFields, "notify_interval_sec", reviewerField];
 const allFields = [...overrideFields, "ui_locale"];
 const bridgeOnlyDefaults = { default_profile: "default", watch_timeout_sec: 14400,
-  notify_interval_sec: null, ui_locale: "auto" };
+  notify_interval_sec: null, [reviewerField]: null, ui_locale: "auto" };
 const customValue = ":custom";
 const custom = {};
+let reviewerInputState = "pristine";
 const inputFor = (field) => byId("custom-" + field);
 const hiddenModels = byId("hidden-models");
 const sync = byId("sync");
@@ -97,8 +101,8 @@ const matchesKeys = (value, fields) => isRecord(value) && Object.keys(value).len
   && fields.every((field) => Object.hasOwn(value, field));
 function validField(field, value, stored = false) {
   if (value === null) return true;
-  if (Object.hasOwn(durations, field)) {
-    const [min, max] = durations[field].bounds;
+  if (Object.hasOwn(presetFields, field)) {
+    const [min, max] = presetFields[field].bounds;
     return Number.isInteger(value) && min <= value && value <= max;
   }
   if (field === "ui_locale") return ["auto", "zh-CN", "en"].includes(value);
@@ -148,12 +152,26 @@ function isVerifiedSnapshot(data) {
       && typeof profile.valid === "boolean" && nullableText(profile.inline_directive) && nullableText(profile.error));
 }
 
+function presetValueLabel(field, value) {
+  if (value === null && field === reviewerField) return t("off");
+  return field === reviewerField ? String(value) : formatDuration(locale, value);
+}
+
 function checkCustomFields() {
   let valid = true;
-  for (const field of [...codexFields, ...Object.keys(durations)]) {
+  for (const field of [...codexFields, ...Object.keys(presetFields)]) {
     const invalid = custom[field] && !validField(field, draft[field], true);
-    inputFor(field).setAttribute("aria-invalid", String(Boolean(invalid)));
-    byId("invalid-" + field).hidden = !invalid;
+    const showError = Boolean(invalid) && (field !== reviewerField || reviewerInputState === "committed");
+    const input = inputFor(field);
+    const errorId = "invalid-" + field;
+    input.setAttribute("aria-invalid", String(showError));
+    byId(errorId).hidden = !showError;
+    if (field === reviewerField) {
+      input.setAttribute("aria-describedby", "reviewer-limit-help" + (showError ? " " + errorId : ""));
+      const announcement = byId("reviewer-validation-status");
+      const message = showError ? t("invalidReviewer") : "";
+      if (announcement.textContent !== message) announcement.textContent = message;
+    }
     valid &&= !invalid;
   }
   return valid;
@@ -174,9 +192,12 @@ function renderControls() {
 }
 
 function renderPresetLabels() {
-  for (const [field, { buttons, label }] of Object.entries(durations)) {
+  for (const [field, { buttons, label }] of Object.entries(presetFields)) {
     for (const [value, button] of buttons) {
-      button.textContent = value === customValue ? t("custom") : value === null ? t(label) : formatDuration(locale, value);
+      button.textContent = value === customValue ? t("custom") : value === null ? t(label) : presetValueLabel(field, value);
+      if (field === reviewerField && value === customValue) {
+        button.setAttribute("aria-expanded", String(Boolean(custom[field])));
+      }
       button.setAttribute("aria-pressed", String(custom[field] ? value === customValue : value === draft[field]));
     }
   }
@@ -207,7 +228,7 @@ function renderEffective() {
     const value = document.createElement("span");
     value.className = "value";
     const effective = snapshot.effective_defaults[field];
-    value.textContent = field === "watch_timeout_sec" ? formatDuration(locale, effective) : effective ?? "—";
+    value.textContent = Object.hasOwn(presetFields, field) ? presetValueLabel(field, effective) : effective ?? "—";
     const badge = document.createElement("span");
     const source = snapshot.sources[field];
     const fullSource = t(source);
@@ -275,9 +296,10 @@ function renderSnapshot(next, preserveDraft, observedLocaleSequence) {
     }
   }
   draft = { ...next.bridge_defaults, ...edits };
-  for (const field of [...codexFields, ...Object.keys(durations)]) {
+  for (const field of [...codexFields, ...Object.keys(presetFields)]) {
     if (preserveDraft && custom[field]) continue;
-    custom[field] = Object.hasOwn(durations, field) && !durations[field].presets.includes(draft[field]);
+    if (field === reviewerField) reviewerInputState = "pristine";
+    custom[field] = Object.hasOwn(presetFields, field) && !presetFields[field].presets.includes(draft[field]);
     renderCustomInput(field, draft[field]);
   }
   if (!preserveDraft) sync.checked = false;
@@ -334,11 +356,14 @@ for (const field of codexFields) {
   inputFor(field).pattern = launchIds[field].source;
 }
 
-for (const [field, settings] of Object.entries(durations)) {
+for (const [field, settings] of Object.entries(presetFields)) {
   settings.buttons = new Map();
   for (const value of [...settings.presets, customValue]) {
     const button = document.createElement("button");
     button.type = "button";
+    if (field === reviewerField && value === customValue) {
+      button.setAttribute("aria-controls", "custom-" + field + "-field");
+    }
     button.addEventListener("click", () => {
       if (!defaultsAvailable || busy) return;
       revision++;
@@ -347,6 +372,7 @@ for (const [field, settings] of Object.entries(durations)) {
         inputFor(field).focus();
         return;
       }
+      if (field === reviewerField) reviewerInputState = "pristine";
       draft[field] = custom[field] ? draft[field] ?? settings.fallback ?? NaN : value;
       renderCustomInput(field, Number.isNaN(draft[field]) ? "" : draft[field]);
       if (custom[field]) inputFor(field).focus();
@@ -360,9 +386,28 @@ for (const [field, settings] of Object.entries(durations)) {
     revision++;
     const raw = event.target.value;
     draft[field] = /^[0-9]+$/.test(raw) ? Number(raw) : NaN;
+    if (field === reviewerField && (reviewerInputState !== "committed" || validField(field, draft[field]))) {
+      reviewerInputState = "edited";
+    }
     renderControls();
   });
 }
+
+const reviewerInput = inputFor(reviewerField);
+function commitReviewerInput() {
+  reviewerInputState = "committed";
+  renderControls();
+}
+reviewerInput.addEventListener("blur", () => {
+  if (reviewerInputState === "edited") commitReviewerInput();
+});
+reviewerInput.addEventListener("invalid", commitReviewerInput);
+reviewerInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.isComposing && !validField(reviewerField, draft[reviewerField])) {
+    event.preventDefault();
+    commitReviewerInput();
+  }
+});
 
 byId("default_profile").addEventListener("change", (event) => {
   revision++;
@@ -633,8 +678,8 @@ byId("share").addEventListener("click", async () => {
   await withWork(async () => {
     const summary = [...overrideFields].map((field) => {
       const source = t(snapshot.sources[field]);
-      return t(field) + " · " + (Object.hasOwn(durations, field)
-        ? formatDuration(locale, snapshot.effective_defaults[field]) + " · " : "") + source;
+      return t(field) + " · " + (Object.hasOwn(presetFields, field)
+        ? presetValueLabel(field, snapshot.effective_defaults[field]) + " · " : "") + source;
     });
     try {
       await app.updateModelContext({

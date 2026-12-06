@@ -30,14 +30,14 @@ class Element {
 
 function verified(model = "demo-model") {
   const bridge = { model, thinking: null, default_profile: null, watch_timeout_sec: null,
-    notify_interval_sec: null, ui_locale: null };
+    notify_interval_sec: null, max_reviewers_per_round: null, ui_locale: null };
   return {
     defaults_status: "verified",
     bridge_defaults: bridge,
     codex_defaults: { model: null, thinking: null },
     effective_defaults: { ...bridge, default_profile: "default", watch_timeout_sec: 14400, ui_locale: "auto" },
     sources: { model: model === null ? "unset" : "bridge_config", thinking: "unset", default_profile: "default",
-      watch_timeout_sec: "default", notify_interval_sec: "default", ui_locale: "default" },
+      watch_timeout_sec: "default", notify_interval_sec: "default", max_reviewers_per_round: "default", ui_locale: "default" },
     catalog: { status: "unavailable" },
     models: [],
     profiles: [],
@@ -325,12 +325,12 @@ test("compact provenance and catalog labels leave the shared summary intact", as
     ["en", "Live", ["Override", "Codex", "Built-in", "Unset"],
       ["Bridge override", "Codex default", "Built-in", "Unset"], [
         "Codex Bridge effective defaults.", "Model · Bridge override", "Reasoning effort · Codex default",
-        "Workflow profile · Built-in", "Monitor timeout · 4h · Built-in", "Check-in reminder · Auto · Built-in",
+        "Workflow profile · Built-in", "Monitor timeout · 4h · Built-in", "Check-in reminder · Auto · Built-in", "Reviewer limit · Off · Built-in",
       ]],
     ["zh-CN", "在线", ["覆盖", "Codex", "内置", "未设置"],
       ["Bridge 覆盖", "Codex 默认", "内置", "未设置"], [
         "Codex Bridge 生效设置。", "模型 · Bridge 覆盖", "推理强度 · Codex 默认",
-        "工作流配置 · 内置", "监控超时 · 4h · 内置", "进度提醒 · 自动 · 内置",
+        "工作流配置 · 内置", "监控超时 · 4h · 内置", "进度提醒 · 自动 · 内置", "Reviewer 上限 · 关闭 · 内置",
       ]],
   ]) {
     const data = withLocale(verified(), locale);
@@ -542,11 +542,46 @@ test("invalid custom durations cannot save and explicit 14400 does not collapse 
   assert.equal(view.documentElement.lang, "en");
 });
 
+test("reviewer custom bounds defer errors and save a Bridge-only override", async () => {
+  const initial = verified();
+  const field = "max_reviewers_per_round";
+  const saved = withLocale(verified(), "en");
+  saved.bridge_defaults[field] = saved.effective_defaults[field] = 20;
+  saved.sources[field] = "bridge_config";
+  const view = await panel([read(initial), mutation("ok", saved)]);
+  await view.fallback();
+  const presets = view.id(field + "-presets").children;
+  assert.deepEqual(Array.from(presets, (chip) => chip.textContent), ["Off", "2", "3", "5", "Custom"]);
+  assert.equal(presets[0].attributes["aria-pressed"], "true");
+  presets.at(-1).listeners.click();
+  assert.equal(presets.at(-1).attributes["aria-expanded"], "true");
+  const input = view.id("custom-" + field);
+  const error = view.id("invalid-" + field);
+  assert.equal(error.hidden, true);
+  type(view, field, "21");
+  assert.equal(error.hidden, true);
+  assert.equal(view.id("save").disabled, true);
+  input.listeners.blur();
+  assert.equal(input.attributes["aria-describedby"], "reviewer-limit-help invalid-" + field);
+  assert.equal(input.attributes["aria-invalid"], "true");
+  assert.equal(error.hidden, false);
+  type(view, field, "20");
+  assert.equal(input.attributes["aria-invalid"], "false");
+  assert.equal(input.attributes["aria-describedby"], "reviewer-limit-help");
+  assert.equal(error.hidden, true);
+  await view.save(false);
+  assert.deepEqual(view.sent[1], { [field]: 20, sync_codex_config: false, include_hidden: false });
+  assert.equal(view.id("effective-" + field).children[0].textContent, "20");
+});
+
 test("monitor and locale snapshot fields must have valid types and agree with their provenance", async () => {
   const initial = verified();
   const view = await panel([read(initial)]);
   for (const invalid of [
     { bridge_defaults: { ...initial.bridge_defaults, notify_interval_sec: true } },
+    { bridge_defaults: { ...initial.bridge_defaults, max_reviewers_per_round: 21 } },
+    { bridge_defaults: Object.fromEntries(Object.entries(initial.bridge_defaults)
+      .filter(([field]) => field !== "max_reviewers_per_round")) },
     { effective_defaults: { ...initial.effective_defaults, watch_timeout_sec: "14400" } },
     { bridge_defaults: { ...initial.bridge_defaults, watch_timeout_sec: 60.5 } },
     { bridge_defaults: { ...initial.bridge_defaults, ui_locale: "fr" } },

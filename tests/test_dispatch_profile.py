@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from _loader import PACKAGE_DIR, bridge
-from test_bridge import _seed_queue_db, _seed_state_db
+from test_bridge import _add_subagent, _seed_queue_db, _seed_state_db, _seed_subagent_schema
 
 
 def profile_record(name, text):
@@ -1351,15 +1351,32 @@ class DispatchProfileTests(unittest.TestCase):
         stored.write_text(json.dumps(header) + "\n")
         twin = stored.with_suffix(".jsonl.zst")
         twin.touch()
-        with contextlib.closing(sqlite3.connect(self.codex / "state_5.sqlite")) as conn, conn:
+        database = self.codex / "state_5.sqlite"
+        with contextlib.closing(sqlite3.connect(database)) as conn, conn:
             conn.execute("CREATE UNIQUE INDEX fixture_id ON threads(id)")
             conn.execute("UPDATE threads SET rollout_path=? WHERE id=?", (str(twin), self.tid))
         self.json_ok(self.dry("--task-text", "Fixture"))
-        with mock.patch.object(bridge, "_copy_sqlite_snapshot", wraps=bridge._copy_sqlite_snapshot) as copies:
-            result = self.json_ok(self.invoke("status", "--json"))
-        self.assertEqual(result["rollout_observation"]["state"], "plain_with_compressed_twin")
-        self.assertEqual([call.kwargs["byte_limit"] for call in copies.call_args_list if "byte_limit" in call.kwargs],
-                         [32 * 1024 * 1024])
+
+        def read_status():
+            with mock.patch.object(bridge, "_copy_sqlite_snapshot", wraps=bridge._copy_sqlite_snapshot) as copies:
+                result = self.json_ok(self.invoke("status", "--json"))
+            self.assertEqual(result["rollout_observation"]["state"], "plain_with_compressed_twin")
+            self.assertEqual([call.kwargs["byte_limit"] for call in copies.call_args_list if "byte_limit" in call.kwargs],
+                             [32 * 1024 * 1024])
+            return result
+
+        legacy = read_status()
+        self.assertIsNone(legacy["subagent_telemetry"])
+        with contextlib.closing(sqlite3.connect(database)) as conn, conn:
+            _seed_subagent_schema(conn)
+            conn.execute("UPDATE threads SET tokens_used=15 WHERE id=?", (self.tid,))
+            child, _ = _add_subagent(conn, self.codex, self.tid, None, None)
+        observed = read_status()
+        telemetry = observed["subagent_telemetry"]
+        self.assertEqual(telemetry["scope"], "thread_total")
+        self.assertEqual(telemetry["role_counts"]["reviewer"], 1)
+        self.assertEqual(telemetry["latest_reviewer"]["thread_id"], child)
+        self.assertEqual(telemetry["observed_tree_tokens"], 22)
 
     def test_twin_requires_a_nonempty_event_type_before_dispatch(self):
         header = {"type": "session_meta", "payload": {"id": self.tid, "history_mode": "legacy"}}

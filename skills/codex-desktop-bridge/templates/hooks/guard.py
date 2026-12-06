@@ -1,5 +1,6 @@
 """Opt-in local Codex PreToolUse command. Run with Python 3.10+ in isolated mode."""
 
+import codecs
 from contextlib import ExitStack
 import json
 import math
@@ -9,6 +10,7 @@ import re
 import signal
 import stat
 import sys
+import time
 import unicodedata
 
 
@@ -41,6 +43,27 @@ INDIRECT_UPLOAD_FIELDS = {
 OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 REF_PART = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
 GIT_ARGS = {"operation", "repo_path", "target_ref", "expected_head"}
+
+
+REVIEWER_ROUTES = {"spawn_agent": "multi_agent_v1", "collaborationspawn_agent": "collaboration"}
+REVIEWER_ROLE = re.compile(r"^\s*\[ROLE:\s*REVIEWER\]", re.ASCII | re.IGNORECASE)
+LOOP_LIMIT = ("BRIDGE_LOOP_LIMIT: Reviewer limit reached for this turn. Do not spawn another Reviewer. "
+              "Stop the review loop, report STATUS: BLOCKED, and return control to the operator.")
+LOOP_UNVERIFIED = ("BRIDGE_LOOP_UNVERIFIED: Reviewer history could not be verified. "
+                   "Stop spawning Reviewers and return control to the operator.")
+TRANSCRIPT_LIMIT = 32 * 1024 * 1024
+LINE_LIMIT = 1024 * 1024
+CHUNK_SIZE = 64 * 1024
+REVIEWER_SECONDS = 0.75
+RECORD_LIMIT = 200_000
+TERMINALS = {"task_complete", "turn_complete", "turn_aborted"}
+TRANSCRIPT_METADATA = {"turn_context", "world_state", "token_usage_record", "inter_agent_communication_metadata"}
+JSON_TOKEN = re.compile(r'["{}\[\],:]')
+HEX = r"[0-9a-fA-F]"
+JSON_STRING_RUN = re.compile(
+    r'(?:[^"\\\x00-\x1f]+|\\(?:["\\/bfnrt]|u(?:[dD][89aAbB]' + HEX + r'{2}\\u[dD][c-fC-F]'
+    + HEX + r'{2}|(?:[0-9a-cA-Ce-fE-F]' + HEX + r'|[dD][0-7])' + HEX + r'{2})))*'
+)
 
 
 class RegexTimeout(Exception):
@@ -235,11 +258,16 @@ def pattern_list(entries):
 
 
 def validate_policy(policy):
-    exact_object(policy, POLICY_KEYS)
-    require(type(policy["version"]) is int and policy["version"] == 1)
+    require(isinstance(policy, dict))
+    version = policy.get("version")
+    require(type(version) is int and version in (1, 2))
+    exact_object(policy, POLICY_KEYS if version == 1 else POLICY_KEYS | {"max_reviewers_per_turn"})
     require(isinstance(policy["mode"], str) and policy["mode"] in MODES)
     guards = policy["guards"]
-    require(isinstance(guards, list) and guards and all(isinstance(rule, str) and rule in GUARDS for rule in guards))
+    allowed = GUARDS if version == 1 else GUARDS | {"reviewer_loop"}
+    require(isinstance(guards, list) and guards and all(isinstance(rule, str) and rule in allowed for rule in guards))
+    reviewers = policy.get("max_reviewers_per_turn")
+    require((type(reviewers) is int and 1 <= reviewers <= 20) if "reviewer_loop" in guards else reviewers is None)
     require(len(guards) == len(set(guards)))
     reads = read_rules(policy["read_tools"])
     git, repo, grants = git_rules(policy)
@@ -326,10 +354,264 @@ def upload_denial(rule, args, literals, regex):
     return None
 
 
-def evaluate(policy, event):
-    reads, (git, repo, grants), uploads, literals, regex = validate_policy(policy)
-    cwd = validate_event(event)
+def reviewer_message(message):
+    return REVIEWER_ROLE.match(message.split("\n", 1)[0].split("\r", 1)[0]) is not None
+
+
+class OversizedRecord:
+    """Keep JSON structure, keys and short classifiers, dropping only long value strings."""
+
+    def __init__(self):
+        self.decoder = codecs.getincrementaldecoder("utf-8")()
+        self.stack = []
+        self.last_token = ""
+        self.string = None
+        self.key = False
+        self.tail = ""
+        self.parts = []
+        self.size = 0
+
+    def append(self, text):
+        self.size += len(text)
+        require(self.size < LINE_LIMIT)
+        self.parts.append(text)
+
+    def feed(self, data, *, final=False):
+        text = self.tail + self.decoder.decode(data, final=final)
+        self.tail = ""
+        pos = 0
+        while pos < len(text):
+            if self.string is not None:
+                end = JSON_STRING_RUN.match(text, pos).end()
+                if len(self.string) <= 16384:
+                    self.string += text[pos:min(end, pos + 16385 - len(self.string))]
+                if end == len(text):
+                    break
+                if text[end] == "\\" and not final and len(text) - end < 12:
+                    self.tail = text[end:]
+                    break
+                require(text[end] == '"')
+                require(not self.key or len(self.string) <= 16384)
+                self.append('"' + (self.string if len(self.string) <= 16384 else "") + '"')
+                self.string = None
+                self.last_token = '"'
+                pos = end + 1
+                continue
+            match = JSON_TOKEN.search(text, pos)
+            if match is None:
+                self.append(text[pos:])
+                break
+            token = match[0]
+            self.append(text[pos:match.start()])
+            pos = match.end()
+            if token == '"':
+                self.string = ""
+                self.key = self.stack and self.stack[-1] == "}" and self.last_token in ("{", ",")
+                continue
+            self.append(token)
+            if token in ("{", "["):
+                require(len(self.stack) < 128)
+                self.stack.append("}" if token == "{" else "]")
+            elif token in ("}", "]"):
+                require(self.stack and self.stack.pop() == token)
+            self.last_token = token
+
+    def finish(self):
+        self.feed(b"", final=True)
+        require(self.string is None and not self.stack and not self.tail)
+        return parse_json("".join(self.parts).encode("utf-8"), LINE_LIMIT)
+
+
+def transcript_records(fd, size, deadline):
+    partial = bytearray()
+    large = None
+    count = 0
+    malformed_large = False
+    for offset in range(0, size, CHUNK_SIZE):
+        require(time.monotonic() < deadline)
+        length = min(CHUNK_SIZE, size - offset)
+        block = os.pread(fd, length, offset)
+        require(len(block) == length)
+        start = 0
+        while start < len(block):
+            newline = block.find(b"\n", start)
+            end = len(block) if newline < 0 else newline + 1
+            piece = block[start:end]
+            start = end
+            if large is None and len(partial) + len(piece) <= LINE_LIMIT:
+                partial.extend(piece)
+            else:
+                if large is None:
+                    large = OversizedRecord()
+                    try:
+                        large.feed(bytes(partial))
+                    except (ValueError, RecursionError):
+                        malformed_large = True
+                    partial.clear()
+                if not malformed_large:
+                    try:
+                        large.feed(piece)
+                    except (ValueError, RecursionError):
+                        malformed_large = True
+            if newline >= 0:
+                count += 1
+                require(count <= RECORD_LIMIT and time.monotonic() < deadline)
+                if large is None:
+                    yield parse_json(partial, LINE_LIMIT), False
+                    partial.clear()
+                else:
+                    require(not malformed_large)
+                    yield large.finish(), True
+                    large = None
+
+
+def transcript_identity(path, before):
+    require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and 0 < before.st_size <= TRANSCRIPT_LIMIT)
+    require(path.suffix == ".jsonl")
+    try:
+        path.with_suffix(".jsonl.zst").lstat()
+    except FileNotFoundError:
+        return
+    raise ValueError("Ambiguous transcript history")
+
+
+def lifecycle_id(payload, session):
+    # Recognize the recorded explicit identities, and reject conflicting projections.
+    attribution = payload.get("turn_attribution")
+    require(attribution is None or isinstance(attribution, dict))
+    claims = [part[key] for part in (payload, attribution or {}) for key in ("turn_id", "turnId")
+              if key in part and part[key] is not None]
+    require(claims and isinstance(claims[0], str) and claims[0] and all(claim == claims[0] for claim in claims))
+    require(all(payload[key] == session for key in ("thread_id", "threadId", "session_id") if key in payload))
+    return claims[0]
+
+
+def call_route(payload):
+    namespace, name = payload.get("namespace"), payload.get("name")
+    require(identifier(name))
+    if name == "spawn_agent":
+        require(isinstance(namespace, str) and namespace in REVIEWER_ROUTES.values())
+        return namespace
+    require(name != "collaborationspawn_agent")
+    return None
+
+
+def verified_reviewer_ordinal(fd, size, deadline, event, message):
+    target, current, session = (event[key] for key in ("turn_id", "tool_use_id", "session_id"))
+    active = None
+    seen_turns = set()
+    seen_calls = set()
+    attempts = 0
+    ordinal = None
+    for index, (item, oversized) in enumerate(transcript_records(fd, size, deadline)):
+        require(isinstance(item, dict) and isinstance(item.get("type"), str) and isinstance(item.get("payload"), dict))
+        kind, payload = item["type"], item["payload"]
+        event_type = payload.get("type")
+        if index == 0:
+            require(not oversized and kind == "session_meta" and payload.get("id") == session
+                    and payload.get("history_base") is None and payload.get("history_mode") in (None, "legacy", "paginated"))
+            continue
+        require(kind not in ("session_meta", "compacted"))
+        if kind == "event_msg":
+            require(not oversized or event_type in ("agent_message", "agent_reasoning", "user_message"))
+            if event_type in ("task_started", "turn_started"):
+                require(active is None)
+                active = lifecycle_id(payload, session)
+                require(active not in seen_turns)
+                seen_turns.add(active)
+            elif event_type in TERMINALS:
+                require(active == lifecycle_id(payload, session) and active != target)
+                active = None
+        elif kind == "response_item":
+            if oversized:
+                require(event_type in ("function_call", "function_call_output", "custom_tool_call_output", "message"))
+            if event_type not in ("function_call", "custom_tool_call"):
+                continue
+            call = payload.get("call_id")
+            require(isinstance(call, str) and 0 < len(call) <= 256 and call.isprintable() and call not in seen_calls)
+            seen_calls.add(call)
+            route = call_route(payload)
+            if call == current:
+                require(active == target and route == REVIEWER_ROUTES[event["tool_name"]])
+            if route is None:
+                continue
+            require(not oversized and event_type == "function_call" and active is not None)
+            if active != target:
+                continue
+            arguments = payload.get("arguments")
+            require(isinstance(arguments, str))
+            args = parse_json(arguments.encode("utf-8"), LINE_LIMIT)
+            require(isinstance(args, dict) and isinstance(args.get("message"), str))
+            if call == current:
+                require(args["message"] == message)
+                ordinal = attempts + 1
+            if ordinal is None and reviewer_message(args["message"]):
+                attempts += 1
+        else:
+            require(not oversized and kind in TRANSCRIPT_METADATA)
+            if kind == "world_state":
+                require(type(payload.get("full")) is bool and isinstance(payload.get("state"), dict))
+            elif kind == "token_usage_record":
+                require(active == lifecycle_id(payload, session))
+            elif kind == "inter_agent_communication_metadata":
+                require(type(payload.get("trigger_turn")) is bool)
+    require(ordinal is not None and active == target)
+    return ordinal
+
+
+def reviewer_denial(event, limit):
     name, args = event["tool_name"], event["tool_input"]
+    if name not in REVIEWER_ROUTES:
+        return None
+    message = args.get("message")
+    if not isinstance(message, str):
+        return LOOP_UNVERIFIED
+    if not reviewer_message(message):
+        return None
+    signal.signal(signal.SIGALRM, timed_out)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, REVIEWER_SECONDS)
+        deadline = time.monotonic() + REVIEWER_SECONDS
+        path = path_syntax(event.get("transcript_path"))
+        home = local_path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
+        require(path.is_absolute() and home / "sessions" in path.parents)
+        directories = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        with ExitStack() as opened:
+            parent = os.open(path.anchor, directories)
+            opened.callback(os.close, parent)
+            for part in path.parts[1:-1]:
+                parent = os.open(part, directories, dir_fd=parent)
+                opened.callback(os.close, parent)
+            fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+            opened.callback(os.close, fd)
+            before = os.fstat(fd)
+            transcript_identity(path, before)
+            size = before.st_size
+            span = min(size, 4096)
+            head = os.pread(fd, span, 0)
+            anchor = os.pread(fd, span, size - span)
+            require(len(head) == len(anchor) == span)
+            ordinal = verified_reviewer_ordinal(fd, size, deadline, event, message)
+            current = path.lstat()
+            after = os.fstat(fd)
+            require(stat.S_ISREG(current.st_mode) and current.st_nlink == after.st_nlink == 1
+                    and fingerprint(current)[:4] == fingerprint(before)[:4] == fingerprint(after)[:4]
+                    and current.st_size >= after.st_size >= size
+                    and (after.st_size > size or fingerprint(before) == fingerprint(after))
+                    and os.pread(fd, span, 0) == head and os.pread(fd, span, size - span) == anchor)
+            # A second path lookup after the anchors rules out a replaced leaf or ancestor.
+            require(path.resolve(strict=True) == path and fingerprint(path.lstat())[:4] == fingerprint(before)[:4])
+            transcript_identity(path, before)
+            require(time.monotonic() < deadline)
+            return LOOP_LIMIT if ordinal > limit else None
+    except (OSError, ValueError, TypeError, RecursionError, RegexTimeout):
+        return LOOP_UNVERIFIED
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+def access_denial(policy, name, args, cwd, reads, git_ruleset, uploads, literals, regex):
+    git, repo, grants = git_ruleset
     guards = policy["guards"]
     if "read_only" in guards and policy["mode"] in {"design", "review"}:
         return None if name in reads and read_allowed(reads[name], args, cwd) else "read_only.tool"
@@ -347,6 +629,15 @@ def evaluate(policy, event):
     if name in uploads:
         return upload_denial(uploads[name], args, literals, regex)
     return "protected_branch.tool" if protected else "upload.tool"
+
+
+def evaluate(policy, event):
+    declarations = validate_policy(policy)
+    cwd = validate_event(event)
+    denied = access_denial(policy, event["tool_name"], event["tool_input"], cwd, *declarations)
+    if denied is not None or "reviewer_loop" not in policy["guards"]:
+        return denied
+    return reviewer_denial(event, policy["max_reviewers_per_turn"])
 
 
 def main():

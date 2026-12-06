@@ -22,6 +22,14 @@
 * { box-sizing: border-box; }
 body { margin: 0; }
 [hidden] { display: none !important; }
+.visually-hidden {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 main { max-width: 460px; margin-inline: auto; padding: 12px 14px 16px; container-type: inline-size; }
 .panel-header, .header-actions, .actions, .secondary-actions, .label-row {
   display: flex;
@@ -61,6 +69,7 @@ button.icon { padding: 0; min-height: 28px; }
 .summary { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 0; }
 .summary > div:nth-child(even) { border-inline-start: 1px solid var(--subtle); }
 .summary > div:nth-child(n+3) { border-block-start: 1px solid var(--subtle); }
+.reviewer-summary { grid-column: 1 / -1; }
 @container (max-width: 260px) {
   .summary { grid-template-columns: 1fr; }
   .summary > div:nth-child(even) { border-inline-start: 0; }
@@ -102,6 +111,11 @@ select, input[type="text"], input[type="number"], button {
 }
 select, input[type="text"], input[type="number"] { width: 100%; padding: 4px 8px; min-width: 0; }
 .custom { margin-top: 6px; }
+.field-help { margin: 0 0 3px; color: var(--muted); font-size: .8rem; }
+.reviewer-limit .presets button { min-inline-size: 24px; }
+@media (pointer: coarse) {
+  .reviewer-limit .presets button, .reviewer-limit input { min-block-size: 44px; min-inline-size: 44px; }
+}
 .validation { color: var(--danger); margin: 3px 0 0; font-size: .8rem; }
 [aria-invalid="true"] { border-color: var(--danger); }
 .check, .field .check { display: flex; align-items: flex-start; gap: 5px; font-size: .8rem; font-weight: 400; }

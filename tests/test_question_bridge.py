@@ -408,6 +408,62 @@ def begin(turn):
                     self.assertFalse(pending[call]["hook_active"])
                     self.assertTrue(pending[call]["hook_acknowledged"])
 
+    def test_answer_watch_uses_the_same_reviewer_guard_on_all_delivery_routes(self):
+        for index, route in enumerate(("prepared", "reserved", "idle")):
+            with self.subTest(route=route):
+                call = f"reviewer-question-{index}"
+                turn = f"reviewer-turn-{index}"
+                if route == "reserved":
+                    records = [event("task_started", turn, START), function_call(call), completion(call, turn)]
+                    self.queue_script(f"""
+with rollout.open("a") as stream:
+    print(json.dumps({records[0]!r}), file=stream)
+item({turn!r}, payload)
+with rollout.open("a") as stream:
+    for row in {records[1:]!r}:
+        print(json.dumps(row), file=stream)
+print("Queued message aaaa for thread " + thread + ".")
+""")
+                    paused = self.result(self.dispatch("--max-reviewers=1"), 9)
+                    for field in ("watch_command", "answer_command"):
+                        self.assertIn("--max-reviewers=1", shlex.split(paused[field]))
+                    target = turn
+                elif route == "idle":
+                    self.open_card(call, turn)
+                    self.append(event("task_complete", turn))
+                    target = "queued-answer"
+                    opening = event("task_started", target, START, turn_attribution={"turn_trigger": "queue"})
+                    self.queue_script(f"""
+with rollout.open("a") as stream:
+    print(json.dumps({opening!r}), file=stream)
+item({target!r}, payload)
+print("Queued message bbbb for thread " + thread + ".")
+""")
+                else:
+                    self.open_card(call, turn)
+                    target = turn
+
+                with (mock.patch.dict(os.environ, self.env),
+                      mock.patch.object(bridge, "_subagent_telemetry", return_value={
+                          "scope": "active_turn", "role_counts": {"reviewer": 2},
+                      }) as sample,
+                      contextlib.redirect_stdout(io.StringIO()) as out):
+                    code = bridge.main([
+                        *self.cli[3:], "answer-question", "--project", "fixture", "--call-id", call,
+                        "--answer", "Yes", "--watch", "--timeout", "0.75", "--max-reviewers=1", "--json",
+                    ])
+                self.assertEqual(code, 10, out.getvalue())
+                receipt = json.loads(out.getvalue())
+                self.assertEqual((receipt["turn_id"], sample.call_args.kwargs["turn"]), (target, target))
+                self.assertEqual(receipt["answer_receipt"]["call_id"], call)
+                resume = shlex.split(receipt["resume_watch_command"])
+                self.assertIn("--no-loop-guard", resume)
+                self.assertIn("--ignore-call-id=" + call, resume)
+                self.assertIn("--resume-inflight" if route == "reserved" else "--attach-active", resume)
+                self.append(event("task_complete", target))
+                if route == "reserved":
+                    self.result(self.watch("--resume-inflight", "--no-loop-guard"))
+
     def test_watch_ignores_selected_or_submitted_call_and_pauses_on_second(self):
         self.open_card()
         self.append(function_call(OTHER), completion(OTHER))

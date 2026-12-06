@@ -933,6 +933,26 @@ class RuntimeStateTests(unittest.TestCase):
                     self.assertNotIn(code, json.dumps(view))
                 self.assertEqual(receipt.read_bytes(), before)
 
+    def test_checkpoint_cannot_pause_after_a_competing_result_is_visible(self):
+        project = self.bind()
+        rdir = self.round(project, "pending", phase="queued")
+        sidecar, state_path = rdir / "dispatch.json", project / "state.json"
+        record = {**self.read(sidecar), "thread_id": "thread-a", "target_turn_id": "ours"}
+        bridge._write_json_atomic(sidecar, record)
+        bridge._write_json_atomic(state_path, {**self.read(state_path), "in_flight_rounds": {rdir.name: record}})
+        checkpoint = {"target_turn_id": "ours", "offset": 12, "fingerprint": {"dev": 1, "ino": 2}}
+        callback = bridge._make_checkpoint_callback(self.root, "alpha", rdir.name, rdir, record["run_token"], dispatch_seq=3)
+        self.assertTrue(callback(checkpoint))
+        # The winning watcher published the receipt before its dispatch/index updates.
+        result = rdir / "result.json"
+        bridge._write_json_atomic(result, {
+            "status": "turn_aborted", "project": "alpha", "round_id": rdir.name, "thread_id": "thread-a",
+            "dispatch_seq": 3, "run_token": record["run_token"], "turn_id": "ours",
+        })
+        before = [path.read_bytes() for path in (sidecar, state_path, result)]
+        self.assertFalse(callback({**checkpoint, "offset": 35}))
+        self.assertEqual([path.read_bytes() for path in (sidecar, state_path, result)], before)
+
     def test_checkpoint_callback_and_reconciliation_keep_the_terminal_snapshot_whole(self):
         project = self.bind()
         rdir = self.round(project, "pending", phase="queued")

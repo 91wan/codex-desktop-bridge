@@ -9,17 +9,19 @@ import os
 import shlex
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
 from _loader import PACKAGE_DIR, bridge
-from test_bridge import _seed_queue_db, _seed_state_db
+from test_bridge import _add_subagent, _seed_queue_db, _seed_state_db, _seed_subagent_schema
 from test_dispatch_profile import tree_image
 
 
@@ -299,6 +301,170 @@ class ActiveTurnTests(LiveWatchFixture):
             self.assertEqual(state.active_turns, {"prior"})
             self.assertEqual(follower.wait_for_terminal(state, 1, 0), "task_complete")
             self.assertEqual(state.terminal_event["payload"]["turn_id"], "selected")
+
+
+class ReviewerLoopTests(LiveWatchFixture):
+    def configure_real_tree(self):
+        thread = str(uuid.uuid4())
+        self.rollout.write_text(json.dumps({"type": "session_meta", "payload": {"id": thread}}) + "\n")
+        state = json.loads(self.state_file.read_bytes())
+        bridge._write_json_atomic(self.state_file, {**state, "thread_id": thread})
+        db_path = _seed_state_db(self.home, [(thread, "Fixture", str(self.rollout), str(self.repo))])
+        with contextlib.closing(sqlite3.connect(db_path)) as db, db:
+            _seed_subagent_schema(db)
+            for _ in range(2):
+                _add_subagent(db, self.home, thread, "queued", "queued", created=1767225602000, status="closed")
+        return thread
+
+    def test_repeat_guarded_resume_keeps_owner_and_original_quota_until_terminal(self):
+        thread = self.configure_real_tree()
+        self.fixture_queue()
+        preview = self.result(self.dispatch("--dry-run", "--max-reviewers", "2"))
+        self.assertEqual(preview["max_reviewers_per_round"], 2)
+        self.assertFalse(self.round_dir.exists())
+        paused = self.result(self.dispatch("--max-reviewers=1", "--rework", "--batch-id=batch"), 10)
+        self.assertEqual((paused["turn_id"], paused["thread_id"], paused["observed_reviewers"]), ("queued", thread, 2))
+        self.assertEqual(paused["subagent_telemetry"]["active_children"], 0)
+        self.assertNotIn("interrupt_command", paused)
+        resume = shlex.split(paused["resume_watch_command"])
+        self.assertIn("--no-loop-guard", resume)
+        self.assertIn("--round-id=round-001", resume)
+        before = json.loads(self.state_file.read_bytes())
+        dispatch = json.loads((self.round_dir / "dispatch.json").read_bytes())
+        self.assertIsNone(dispatch["checkpoint"]["terminal_status"])
+        self.assertFalse((self.round_dir / "result.json").exists())
+        for _ in range(2):
+            again = self.result(self.watch("--resume-inflight", "--round-id", "round-001", "--max-reviewers=1"), 10)
+            self.assertEqual((again["round_id"], again["turn_id"]), ("round-001", "queued"))
+            self.assertEqual(json.loads(self.state_file.read_bytes()), before)
+        self.append(event("turn_aborted", "queued", END, reason="interrupted"))
+        stopped = self.result(self.watch("--resume-inflight", "--round-id", "round-001", "--no-loop-guard"), 4)
+        self.assertEqual(stopped["abort_reason"], "interrupted")
+        self.assertEqual(stopped["subagent_telemetry"]["scope"], "turn")
+        self.assertEqual(stopped["subagent_telemetry"]["spawned_total"], 2)
+        after = json.loads(self.state_file.read_bytes())
+        self.assertEqual(after["batch_loops"], before["batch_loops"])
+        self.assertFalse(after["in_flight_rounds"])
+
+    def guard_follow(self, samples, *, action=None, timeout=0.12, managed=False, checkpoint=None,
+                     question_probe=None, prefix=None, limit=1):
+        token = "fixture-run"
+        self.rollout.write_bytes(b"")
+        self.append({"type": "session_meta", "payload": {"id": "fixture-thread"}})
+        fp = bridge.compute_file_fingerprint(self.rollout, self.rollout.stat().st_size)
+        follower = bridge.RolloutFollower(self.rollout, fp["offset"], self.home, "fixture-thread", expected_fingerprint=fp)
+        state = bridge.TurnWatchState(run_token=token if managed else None, observation_prefix_idle=True)
+        if prefix is None:
+            prefix = [event("task_started", "ours", START)]
+            if managed:
+                prefix.append({"type": "response_item", "payload": {
+                    "type": "message", "role": "user", "content": bridge.format_run_marker(token),
+                    "internal_chat_message_metadata_passthrough": {"turn_id": "ours"},
+                }})
+
+        def sample(turn, opening, root, deadline):
+            samples.append((turn, opening))
+            if action is not None:
+                action()
+            return {"scope": "active_turn", "role_counts": {"reviewer": 2}}
+
+        try:
+            follower.open()
+            self.append(*prefix)
+            return follower.wait_for_terminal(state, timeout, 0, max_reviewers=limit, sample_subagents=sample,
+                                              on_checkpoint=checkpoint, dispatch_seq=1 if managed else None,
+                                              question_probe=question_probe)
+        finally:
+            follower.close()
+
+    def test_terminal_then_pending_question_win_over_sampling_and_a_second_drain(self):
+        for same_batch in (False, True):
+            calls = []
+            terminal = event("task_complete", "ours", END)
+            outcome = self.guard_follow(
+                calls, prefix=[event("task_started", "ours", START), terminal] if same_batch else None,
+                action=None if same_batch else lambda: self.append(terminal),
+                question_probe=lambda _tracker, _turn: [],
+            )
+            self.assertEqual(outcome, "task_complete")
+            self.assertEqual(len(calls), 0 if same_batch else 1)
+        for same_batch in (False, True):
+            calls = []
+            ready = same_batch
+
+            def pending(_tracker, target):
+                return [{"call_id": "fixture-question"}] if ready and target == "ours" else []
+
+            def submitted():
+                nonlocal ready
+                ready = True
+
+            self.assertEqual(self.guard_follow(calls, action=submitted, question_probe=pending), "question_pending")
+            self.assertEqual(len(calls), 0 if same_batch else 1)
+        # With a pending question and terminal in the second drain, terminal wins.
+        ready = False
+        def after_sample():
+            nonlocal ready
+            ready = True
+            self.append(event("turn_aborted", "ours", END))
+
+        self.assertEqual(self.guard_follow([], action=after_sample, question_probe=pending), "turn_aborted")
+
+    def test_timeout_noop_ambiguous_unowned_and_threshold_equal_do_not_pause(self):
+        for timeout, prefix, expected_calls, limit in (
+            (0, None, 0, 1),
+            (0.05, [event("task_started", "ours", START), event("task_started", None, START)], 0, 1),
+            (0.05, [event("task_started", "ours", START)], 0, None),
+            (0.05, [event("task_started", "ours", START)], 1, 2),
+        ):
+            with self.subTest(timeout=timeout, prefix=prefix, limit=limit):
+                calls = []
+                self.assertEqual(self.guard_follow(calls, timeout=timeout, prefix=prefix, limit=limit), "timeout")
+                self.assertEqual(len(calls), expected_calls)
+        calls = []
+        self.assertEqual(self.guard_follow(calls, managed=True, checkpoint=lambda _: True,
+                                           prefix=[event("task_started", "ours", START)]), "timeout")
+        self.assertFalse(calls)
+
+    def test_guard_requires_checkpoint_after_sample_and_rejects_a_competing_watcher(self):
+        checkpoint = mock.Mock(side_effect=(True, False))
+        samples = []
+        with self.assertRaisesRegex(RuntimeError, "reviewer checkpoint was not saved"):
+            self.guard_follow(samples, managed=True, checkpoint=checkpoint)
+        self.assertEqual(samples, [("ours", START)])
+        self.assertEqual(checkpoint.call_count, 2)
+        self.assertFalse(self.round_dir.exists())
+
+    def test_guard_debounces_unavailable_samples_and_activity(self):
+        self.rollout.write_text(json.dumps({"type": "session_meta", "payload": {"id": "fixture-thread"}}) + "\n")
+        fp = bridge.compute_file_fingerprint(self.rollout, self.rollout.stat().st_size)
+        follower = bridge.RolloutFollower(self.rollout, fp["offset"], self.home, "fixture-thread", expected_fingerprint=fp)
+        self.append(event("task_started", "ours", START))
+        state = bridge.TurnWatchState(observation_prefix_idle=True)
+        waits, samples = [], []
+        now = 0.0
+
+        def wait(seconds):
+            nonlocal now
+            waits.append(seconds)
+            now += min(seconds, 5)
+            self.append(event("agent_message", "ours"))
+            return []
+
+        def sample(*_):
+            samples.append(now)
+            return None
+
+        try:
+            follower.open()
+            with (mock.patch.object(bridge.time, "monotonic", side_effect=lambda: now),
+                  mock.patch.object(follower.watcher, "wait", side_effect=wait)):
+                self.assertEqual(follower.wait_for_terminal(state, 31, 0, max_reviewers=1,
+                                                              sample_subagents=sample), "timeout")
+        finally:
+            follower.close()
+        self.assertEqual(samples, [0, 15, 30])
+        self.assertEqual(waits[0], 15)
 
 
 class TerminalObservationTests(LiveWatchFixture):

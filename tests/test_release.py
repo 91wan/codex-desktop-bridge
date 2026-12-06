@@ -166,7 +166,7 @@ class ReleaseLayoutTests(unittest.TestCase):
             manifest["description"],
             "Orchestrate and review tasks in live Codex Desktop chats from Antigravity via codex queue and macOS kqueue.",
         )
-        self.assertEqual(manifest["version"], "2.6.2")
+        self.assertEqual(manifest["version"], "2.7.0")
         self.assertEqual(manifest["author"], {"name": "91wan", "url": "https://github.com/91wan"})
         self.assertEqual(manifest["homepage"], PROJECT_URL)
         self.assertEqual(manifest["repository"], PROJECT_URL)
@@ -197,6 +197,16 @@ class ReleaseLayoutTests(unittest.TestCase):
             self.assertIn("references/" + name, skill)
             self.assertTrue((PACKAGE_DIR / "references" / name).is_file())
         self.assertIn("Copyright (c) 2026 91wan", (ROOT / "LICENSE").read_text(encoding="utf-8"))
+
+    def test_mcp_versions_match_the_release_manifest(self):
+        version = json.loads((ROOT / "plugin.json").read_bytes())["version"]
+        ui = ROOT / "mcp" / "ui"
+        self.assertEqual(json.loads((ui / "package.json").read_bytes())["version"], version)
+        locked = json.loads((ui / "package-lock.json").read_bytes())
+        self.assertEqual((locked["version"], locked["packages"][""]["version"]), (version, version))
+        self.assertIn(f'VERSION = "{version}"', (ROOT / "mcp" / "server.py").read_text())
+        self.assertIn(f'name: "Codex Bridge Defaults", version: "{version}"', (ui / "src" / "app.js").read_text())
+        self.assertIn(f'name:"Codex Bridge Defaults",version:"{version}"', (ROOT / "mcp" / "app.html").read_text())
 
     def test_readme_has_in_page_language_switch_and_identical_chinese_body(self):
         readme = (ROOT / "README.md").read_bytes().decode("utf-8")
@@ -360,7 +370,7 @@ class ReleaseLayoutTests(unittest.TestCase):
                     )
                     self.assertEqual(run.returncode, 0, run.stderr)
                 wheel, = wheels.glob("*.whl")
-                self.assertTrue(wheel.name.startswith("codex_desktop_bridge-2.6.2-"))
+                self.assertTrue(wheel.name.startswith("codex_desktop_bridge-2.7.0-"))
                 with zipfile.ZipFile(wheel) as archive:
                     metadata, = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
                     self.assertIn(f"Version: {manifest['version']}", archive.read(metadata).decode("utf-8").splitlines())
@@ -503,7 +513,7 @@ class InstallerTests(unittest.TestCase):
                         result = self.install()
                         self.assertEqual(result.returncode, 0, result.stderr)
                         data = json.loads((self.target / "plugin.json").read_bytes())
-                        self.assertEqual(data["version"], "2.6.2")
+                        self.assertEqual(data["version"], "2.7.0")
                         self.assertIs(data["disabled"], True)
                         self.assertEqual({p.relative_to(self.target) for p in self.target.rglob("*") if p.is_file()},
                                          PLUGIN_FILES)
@@ -537,6 +547,9 @@ class InstallerTests(unittest.TestCase):
     def test_copy_upgrade_from_v261_with_compact_panel(self):
         self.assert_copy_upgrade_with_full_hooks("2.6.1", PLUGIN_FILES)
 
+    def test_copy_upgrade_from_v262_with_compact_panel(self):
+        self.assert_copy_upgrade_with_full_hooks("2.6.2", PLUGIN_FILES)
+
     def test_question_hook_layout_rejects_mixed_or_malformed_copies(self):
         for version, files, malformed in (
             ("2.3.3", PROFILE_PLUGIN_FILES | QUESTION_HOOK_FILES, None),
@@ -560,8 +573,12 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual((self.target / PROFILES_GUIDE).exists(), PROFILES_GUIDE in fixture_files)
         installed_bridge = self.target / SKILL_PATH / "bridge.py"
         prior = f'BRIDGE_VERSION = "{version}"'.encode()
-        installed_bridge.write_bytes(installed_bridge.read_bytes().replace(b'BRIDGE_VERSION = "2.6.2"', prior))
+        installed_bridge.write_bytes(installed_bridge.read_bytes().replace(b'BRIDGE_VERSION = "2.7.0"', prior))
         self.assertIn(prior, installed_bridge.read_bytes())
+        policy = self.target / HOOK_DIR / "guard-policy.example.json"
+        original_policy = json.loads(policy.read_bytes())
+        original_policy.pop("max_reviewers_per_turn")
+        policy.write_text(json.dumps({**original_policy, "version": 1}), encoding="utf-8")
         older_assets = [SKILL_PATH / "bridge.py", HOOK_DIR / "README.md"]
         if PROFILES_GUIDE in fixture_files:
             older_assets.append(PROFILES_GUIDE)
@@ -571,7 +588,7 @@ class InstallerTests(unittest.TestCase):
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
         manifest = json.loads((self.target / "plugin.json").read_bytes())
-        self.assertEqual(manifest["version"], "2.6.2")
+        self.assertEqual(manifest["version"], "2.7.0")
         self.assertIs(manifest["disabled"], True)
         self.assertEqual({p.relative_to(self.target) for p in self.target.rglob("*") if p.is_file()}, PLUGIN_FILES)
         for path in PLUGIN_FILES - {Path("plugin.json")}:
@@ -771,7 +788,7 @@ class InstallerTests(unittest.TestCase):
         self.fixture_layout(old_source, "2.2.6", HISTORICAL_PLUGIN_FILES)
         denied = self.install("--source", str(old_source))
         self.assertNotEqual(denied.returncode, 0)
-        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.6.2")
+        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.7.0")
 
     def test_historical_installer_refuses_direct_copy_downgrade(self):
         previous = subprocess.run(["git", "show", f"{PREVIOUS_RELEASE}:scripts/install.sh"], cwd=ROOT, capture_output=True)
@@ -791,7 +808,7 @@ class InstallerTests(unittest.TestCase):
         blocked = downgrade()
         self.assertNotEqual(blocked.returncode, 0)
         self.assertIn("Unexpected or missing files", blocked.stderr)
-        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.6.2")
+        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.7.0")
         self.assertEqual(self.install("--uninstall").returncode, 0)
         installed = downgrade()
         self.assertEqual(installed.returncode, 0, installed.stderr)

@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "mode": "design",
   "guards": ["read_only", "protected_branch", "upload_privacy"],
   "read_tools": [],
@@ -8,5 +8,6 @@
   "protected_grants": [],
   "upload_tools": [],
   "deny_literals": [],
-  "deny_regex": []
+  "deny_regex": [],
+  "max_reviewers_per_turn": null
 }

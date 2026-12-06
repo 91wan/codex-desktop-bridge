@@ -14,7 +14,7 @@ import time
 import unicodedata
 
 
-VERSION = "2.6.2"
+VERSION = "2.7.0"
 APP_DIR = Path(__file__).resolve().parent
 BRIDGE_PY = APP_DIR.parent / "skills" / "codex-desktop-bridge" / "bridge.py"
 LINE_LIMIT = 1024 * 1024
@@ -22,13 +22,15 @@ CLI_STDOUT_LIMIT = 512 * 1024
 TOOL_RESULT_LIMIT = 1024 * 1024
 RESOURCE_LIMIT = 10 * 1024 * 1024
 CODEX_FIELDS = ("model", "thinking")
-MONITOR_BOUNDS = {"watch_timeout_sec": (60, 86400), "notify_interval_sec": (60, 14400)}
+MONITOR_BOUNDS = {"watch_timeout_sec": (60, 86400), "notify_interval_sec": (60, 14400),
+                  "max_reviewers_per_round": (1, 20)}
 OVERRIDE_FIELDS = (*CODEX_FIELDS, "default_profile", *MONITOR_BOUNDS)
 ALL_FIELDS = (*OVERRIDE_FIELDS, "ui_locale")
 BRIDGE_ONLY_DEFAULTS = {"default_profile": "default", "watch_timeout_sec": 14400,
-                        "notify_interval_sec": None, "ui_locale": "auto"}
+                        "notify_interval_sec": None, "max_reviewers_per_round": None, "ui_locale": "auto"}
 LOCALES = ("auto", "zh-CN", "en", None)
-CONFIG_FLAGS = {"watch_timeout_sec": "--watch-timeout", "notify_interval_sec": "--notify-interval"}
+CONFIG_FLAGS = {"watch_timeout_sec": "--watch-timeout", "notify_interval_sec": "--notify-interval",
+                "max_reviewers_per_round": "--max-reviewers"}
 BUILTIN_PROFILES = ("default", "pr-review-loop")
 LAUNCH_IDS = {"model": re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"),
               "thinking": re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")}

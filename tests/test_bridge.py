@@ -745,6 +745,113 @@ class TestLiveSQLiteSnapshots(unittest.TestCase):
                     self.assertIn(condition, error)
 
 
+def _seed_subagent_schema(db):
+    db.executescript("""
+        CREATE UNIQUE INDEX telemetry_thread_id ON threads(id);
+        ALTER TABLE threads ADD COLUMN created_at INTEGER;
+        ALTER TABLE threads ADD COLUMN created_at_ms INTEGER;
+        ALTER TABLE threads ADD COLUMN updated_at_ms INTEGER;
+        ALTER TABLE threads ADD COLUMN tokens_used INTEGER;
+        CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT PRIMARY KEY, status TEXT);
+        CREATE INDEX spawn_parent_status ON thread_spawn_edges(parent_thread_id, status);
+    """)
+
+
+def _add_subagent(db, home, parent, parent_turn, root_turn, *, created=2000, status="closed",
+                  label="[ROLE: REVIEWER]", title="", tokens=7, ms=True):
+    child = str(uuid.uuid4())
+    path = home / "sessions" / f"rollout-{child}.jsonl"
+    turn = "opening-" + child
+    records = [{"type": "session_meta", "payload": {"id": child}}]
+    if parent_turn is not None:
+        records.append({"type": "event_msg", "payload": {"type": "task_started", "turn_id": turn,
+                        "turn_attribution": {"turn_id": turn, "parent_turn_id": parent_turn,
+                                             "root_turn_id": root_turn}}})
+    path.write_bytes(b"".join((json.dumps(record) + "\n").encode() for record in records))
+    db.execute(
+        "INSERT INTO threads(id,rollout_path,first_user_message,title,created_at,created_at_ms,"
+        "updated_at,updated_at_ms,tokens_used,archived) VALUES (?,?,?,?,?,?,?,?,?,0)",
+        (child, str(path), label, title, created // 1000, created if ms else None,
+         (created + 1000) // 1000, created + 1000 if ms else None, tokens),
+    )
+    db.execute("INSERT INTO thread_spawn_edges VALUES (?,?,?)", (parent, child, status))
+    return child, turn
+
+
+class TestSubagentTelemetry(unittest.TestCase):
+    setUp = TestLiveSQLiteSnapshots.setUp
+    def setup_tree(self):
+        self.thread = str(uuid.uuid4())
+        self.rollout = self.rollout.with_name(f"rollout-{self.thread}.jsonl")
+        self.rollout.write_text(json.dumps({"type": "session_meta", "payload": {"id": self.thread}}) + "\n")
+        self.db = _seed_state_db(self.home, [(self.thread, "Fixture", str(self.rollout), str(self.repo))])
+        _seed_queue_db(self.home, [])
+        with contextlib.closing(sqlite3.connect(self.db)) as db, db:
+            _seed_subagent_schema(db)
+            db.execute("UPDATE threads SET tokens_used = 15 WHERE id = ?", (self.thread,))
+
+    def sample(self, *, scope="turn", turn="ours", opening="1970-01-01T00:00:01.100Z", **options):
+        return bridge._subagent_telemetry(self.home, self.thread, scope=scope, turn=turn,
+                                          opening=opening, terminal="1970-01-01T00:00:07.000Z", **options)
+
+    def test_subagent_scopes_use_wal_time_buckets_and_first_turn_ancestry(self):
+        self.setup_tree()
+        with contextlib.closing(sqlite3.connect(self.db)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA wal_autocheckpoint=0")
+            prev, prev_turn = _add_subagent(db, self.home, self.thread, "previous", "previous", created=1099)
+            _add_subagent(db, self.home, prev, prev_turn, "previous", created=3000)
+            first, child_turn = _add_subagent(db, self.home, self.thread, "ours", "ours", created=2205)
+            coder, _ = _add_subagent(db, self.home, first, child_turn, "ours", created=3000,
+                                    status="open", label="  ", title=" [ROLE: CODER]", tokens=-1)
+            _add_subagent(db, self.home, first, "continued-child-turn", "ours", created=4100,
+                          label="[ROLE: REVIEWER] another child turn")
+            _add_subagent(db, self.home, self.thread, "ours", "ours", created=5000,
+                          label="unmarked\n[ROLE: REVIEWER]", title="[ROLE: REVIEWER]")
+            db.commit()
+            with mock.patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
+                actual = self.sample()
+            connect.assert_called_once()
+            opened = Path(unquote(urlsplit(connect.call_args.args[0]).path)).resolve()
+            self.assertNotIn(self.home, opened.parents)
+            self.assertEqual(actual["scope"], "turn")
+            self.assertEqual((actual["spawned_total"], actual["thread_spawned_total"], actual["active_children"]), (3, 6, 1))
+            self.assertEqual(actual["role_counts"], {"planner": 0, "coder": 1, "reviewer": 1, "other": 1})
+            self.assertEqual(actual["latest_reviewer"], {"thread_id": first, "created_at": "1970-01-01T00:00:02.205Z",
+                             "updated_at": "1970-01-01T00:00:03.205Z", "status": "closed", "tokens_used": 7})
+            self.assertIsNone(actual["observed_tree_tokens"])
+            self.assertIsNone(actual["active_turn_elapsed_sec"])
+            db.execute("UPDATE threads SET tokens_used=4 WHERE id=?", (coder,))
+            db.commit()
+            self.assertEqual(self.sample()["observed_tree_tokens"], 33)
+            _add_subagent(db, self.home, self.thread, "ours", "ours", created=1000, ms=False)
+            db.commit()
+            self.assertIsNone(self.sample())  # The legacy second overlaps the verified opening.
+            self.assertEqual(self.sample(scope="thread_total")["spawned_total"], 7)
+
+    def test_subagent_schema_and_identities_fail_open_and_bulk_status_never_samples(self):
+        self.setup_tree()
+        self.assertEqual(self.sample()["role_counts"], dict.fromkeys(("planner", "coder", "reviewer", "other"), 0))
+        with mock.patch.object(bridge, "_copy_sqlite_snapshot", return_value=False) as copy:
+            self.assertIsNone(self.sample())
+            copy.assert_called_once()
+        with contextlib.closing(sqlite3.connect(self.db)) as db, db:
+            parent = str(uuid.uuid4())
+            db.execute("INSERT INTO thread_spawn_edges VALUES (?,?,?)", (parent, self.thread, "open"))
+            child, _ = _add_subagent(db, self.home, self.thread, "ours", "different-root")
+        self.assertIsNone(self.sample())
+        self.assertEqual(self.sample(root_turn="different-root")["role_counts"]["reviewer"], 1)
+        self.assertIsNone(self.sample(root_turn="wrong"))
+        state = {"bound": True, "project": "telemetry", "thread_id": self.thread, "rollout_path": str(self.rollout)}
+        with mock.patch.object(bridge, "_subagent_telemetry", side_effect=AssertionError("bulk snapshot")):
+            self.assertIsNone(bridge._status_summary(state, str(self.home), live=False)["subagent_telemetry"])
+        report = bridge._status_summary(state, str(self.home), live=True)
+        self.assertEqual(report["subagent_telemetry"]["scope"], "thread_total")
+        with contextlib.closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE thread_spawn_edges SET status = 'unexpected' WHERE child_thread_id = ?", (child,))
+        self.assertIsNone(self.sample(scope="thread_total"))
+
+
 class TestRound2StateConcurrencyAndCliGuards(unittest.TestCase):
     def _setup_env(self, tmp_path: Path) -> tuple[Path, Path, Path, Path]:
         codex_home = tmp_path / "codex_home"
@@ -3862,6 +3969,28 @@ class TestReconcile(unittest.TestCase):
                 receipt = self.read(result)
                 self.assertEqual(receipt["delivery_status"], "verified")
                 self.assertEqual(receipt["report_preview"], "Fixture report")
+
+    def test_first_reconcile_settlement_samples_once_and_cached_watch_preserves_it(self):
+        dispatched = self.dispatch("telemetry")
+        opened = self.event("task_started", "ours")
+        closed = self.event("task_complete", "ours")
+        opened["timestamp"] = "1970-01-01T00:00:01.100Z"
+        closed["timestamp"] = "1970-01-01T00:00:07.000Z"
+        self.append(opened, self.message(dispatched["run_token"], "ours"), closed)
+        with contextlib.closing(sqlite3.connect(self.home / "state_5.sqlite")) as db, db:
+            _seed_subagent_schema(db)
+            _add_subagent(db, self.home, self.thread, "ours", "ours")
+        with mock.patch.object(bridge, "_subagent_telemetry", wraps=bridge._subagent_telemetry) as sampled:
+            rc, _, err = self.cli("reconcile", "--json", "--apply")
+        self.assertEqual(rc, 0, err)
+        sampled.assert_called_once()
+        path = self.rdir("telemetry") / "result.json"
+        first = path.read_bytes()
+        self.assertEqual(json.loads(first)["subagent_telemetry"]["role_counts"]["reviewer"], 1)
+        with mock.patch.object(bridge, "_subagent_telemetry", side_effect=AssertionError("resampled")):
+            rc, _, err = self.cli("watch", "--resume-inflight", "--round-id", "telemetry", "--json")
+        self.assertEqual(rc, 7, err)  # The original review delivery had no report.
+        self.assertEqual(path.read_bytes(), first)
 
     def test_dry_run_and_apply_settle_three_statuses_preserving_other_rounds(self):
         ids = ("complete", "error", "stop", "active", "queued", "relay", "partial", "partial-terminal")
