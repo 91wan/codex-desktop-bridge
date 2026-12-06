@@ -57,7 +57,7 @@ git clone https://github.com/91wan/codex-desktop-bridge.git "$plugins_dir/codex-
 
 复制升级会保留已安装清单中的 `disabled` 设置。开发链接使用所指向源码的设置，两者不同时安装器会提示。Antigravity 中已保存的插件设置优先于清单。
 
-v2.7.0 安装器支持升级经核验的 v2.0.0–v2.6.2 复制安装。降级前先核验并卸载 v2.7.0，再安装旧版。随附的 Hook 模板需要在 Codex 中由操作者手动启用。[可选 PreToolUse 模板](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md)
+v2.7.1 安装器支持升级经核验的 v2.0.0–v2.7.0 复制安装。降级前先核验并卸载 v2.7.1，再安装旧版。随附的 Hook 模板需要在 Codex 中由操作者手动启用。[可选 PreToolUse 模板](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md)
 
 安装后检查运行条件。
 

@@ -107,7 +107,7 @@ async function fixture(label, offline = false) {
   });
   try {
     await client.connect(transport);
-    assert.equal(client.getServerVersion().version, "2.7.0");
+    assert.equal(client.getServerVersion().version, "2.7.1");
     const { contents } = await client.readResource({ uri });
     assert.equal(contents[0].text, generated);
     const call = async (params) => client.callTool(params);

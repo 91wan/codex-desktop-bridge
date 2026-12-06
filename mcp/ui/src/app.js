@@ -4,7 +4,7 @@ import {
 
 import { formatDuration, resolveLocale, translate } from "./i18n.js";
 
-const app = new App({ name: "Codex Bridge Defaults", version: "2.7.0" });
+const app = new App({ name: "Codex Bridge Defaults", version: "2.7.1" });
 const byId = (id) => document.getElementById(id);
 const codexFields = ["model", "thinking"];
 const launchIds = {

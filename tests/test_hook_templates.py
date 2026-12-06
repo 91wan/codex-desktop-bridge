@@ -1,16 +1,23 @@
 """Contract tests for the standalone, manually activated Codex hook assets."""
 
+from concurrent.futures import ThreadPoolExecutor
 import copy
+import errno
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import runpy
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+from threading import Barrier
 import unittest
 from unittest import mock
+from uuid import uuid4
 
 from _loader import PACKAGE_DIR, ROOT
 
@@ -26,7 +33,6 @@ PRIVATE = "fixture-private-value"
 INPUT_LIMIT = 128 * 1024
 POLICY_LIMIT = 64 * 1024
 TEXT_LIMIT = 32 * 1024
-REVIEWER_ROUTES = (("spawn_agent", "multi_agent_v1"), ("collaborationspawn_agent", "collaboration"))
 LOOP_LIMIT = (b"BRIDGE_LOOP_LIMIT: Reviewer limit reached for this turn. Do not spawn another Reviewer. "
               b"Stop the review loop, report STATUS: BLOCKED, and return control to the operator.")
 LOOP_UNVERIFIED = (b"BRIDGE_LOOP_UNVERIFIED: Reviewer history could not be verified. "
@@ -48,9 +54,7 @@ class HookTemplateTests(unittest.TestCase):
         self.secret.write_text(PRIVATE, encoding="utf-8")
         self.policy_path = self.root / "policy.json"
         self.policy = copy.deepcopy(EXAMPLE)
-        self.home = self.root / "codex"
-        self.transcript = self.home / "sessions" / "rollout.jsonl"
-        self.transcript.parent.mkdir(parents=True)
+        self.state_dir = self.root / ".reviewer_loop_state"
 
     def event(self, name, args):
         return {"session_id": "fixture-session", "turn_id": "fixture-turn", "tool_use_id": "fixture-call",
@@ -66,7 +70,6 @@ class HookTemplateTests(unittest.TestCase):
         return subprocess.run(
             [sys.executable, "-I", str(ASSETS / "guard.py"), "--policy", str(policy_path)],
             cwd=self.root, input=raw_input, capture_output=True, timeout=4,
-            env=dict(os.environ, CODEX_HOME=str(self.home)),
         )
 
     def check(self, code, reason=b"", **kwargs):
@@ -112,121 +115,218 @@ class HookTemplateTests(unittest.TestCase):
         self.policy.update(mode="design", guards=["reviewer_loop", "read_only"])
         self.check(2, b"read_only.tool", name="spawn_agent", args={"message": "[ROLE: REVIEWER]"})
 
-    def quota_case(self, route, namespace, messages):
-        self.policy.update(mode="custom", guards=["reviewer_loop"], max_reviewers_per_turn=2)
-        def record(kind, **payload):
-            return {"type": kind, "payload": payload}
+    def reviewer_policy(self, limit=2):
+        self.policy.update(mode="custom", guards=["reviewer_loop"], max_reviewers_per_turn=limit)
 
-        def call(identity, message):
-            return record("response_item", type="function_call", name="spawn_agent", namespace=namespace,
-                          call_id=identity, arguments=json.dumps({"message": message}))
+    def reviewer_event(self, name="spawn_agent", message="[ROLE: REVIEWER]", **fields):
+        return self.event(name, {"message": message}) | {"tool_use_id": f"exec-{uuid4()}"} | fields
 
-        old = [
-            record("session_meta", id="fixture-session"),
-            record("event_msg", type="task_started", turn_id="old-turn"),
-            call("old-call", "[ROLE: REVIEWER] pre-existing"),
-            record("event_msg", type="task_complete", turn_id="old-turn"),
-            record("event_msg", type="task_started", turn_id="fixture-turn"),
-            record("world_state", full=True, state={}),
-            record("turn_context", turn_id="fixture-turn"),
-        ]
-        records = list(old)
-        for index, message in enumerate(messages):
-            records.extend((
-                call(f"call-{index}", message),
-                record("token_usage_record", turn_id="fixture-turn", session_id="fixture-session",
-                       thread_id="fixture-session", usage={}),
-                record("inter_agent_communication_metadata", trigger_turn=False),
-                record("response_item", type="function_call_output", call_id=f"call-{index}", output="Fixture result"),
-            ))
+    def check_reviewer(self, code=0, reason=b"", **fields):
+        self.check(code, reason, raw_input=json.dumps(self.reviewer_event(**fields)).encode())
 
-        def input_for(index, **overrides):
-            payload = self.event(route, {"message": messages[index]})
-            payload.update(tool_use_id=f"call-{index}", transcript_path=str(self.transcript))
-            return json.dumps(payload | overrides).encode()
-        return records, input_for, call
+    def reviewer_paths(self, session_id="fixture-session"):
+        key = hashlib.sha256(session_id.encode()).hexdigest()[:32]
+        return self.state_dir / f"{key}.json", self.state_dir / f"{key}.lock"
 
-    def write_transcript(self, records, tail=b""):
-        self.transcript.write_bytes(b"".join(json.dumps(record).encode() + b"\n" for record in records) + tail)
+    def test_reviewer_fast_path_leaves_no_state(self):
+        self.reviewer_policy()
+        for name in ("spawn_agent", "collaborationspawn_agent"):
+            for message in ("[ROLE: CODER]", "[ROLE: PLANNER]", "plain message", "\n[ROLE: REVIEWER]",
+                            "plain message\n[ROLE: REVIEWER]", "[ROLE: REVıEWER]", ""):
+                with self.subTest(name=name, message=message):
+                    self.check_reviewer(name=name, message=message)
+                    self.assertFalse(self.state_dir.exists())
+        self.check_reviewer(name="unrelated_spawn_agent", message=None)
+        self.assertFalse(self.state_dir.exists())
 
-    def test_reviewer_routes_parallel_prefix_and_denied_side_effect(self):
-        messages = [" [role: reviewer] first", "[ROLE: REVIEWER] second",
-                    "[ROLE: REVIEWER] third", "[ROLE: REVIEWER] fourth"]
-        for route, namespace in REVIEWER_ROUTES:
-            with self.subTest(route=route):
-                records, input_for, _ = self.quota_case(route, namespace, messages)
-                records[10]["payload"]["output"] = "Denied by another guard"
-                self.write_transcript(records, tail=b'{"type":"response_item"')
-                side_effects = []
-                for index in (3, 1, 0, 2):
-                    outcome = self.invoke(raw_input=input_for(index))
-                    if outcome.returncode == 0:
-                        marker = self.root / f"{route}-{index}"
-                        marker.touch()
-                        side_effects.append(index)
-                    else:
-                        self.assertEqual((outcome.returncode, outcome.stdout, outcome.stderr),
-                                         (2, b"", LOOP_LIMIT + b"\n"))
-                self.assertEqual(sorted(side_effects), [0, 1])
-                self.assertFalse((self.root / f"{route}-2").exists())
-                self.assertFalse((self.root / f"{route}-3").exists())
+    def test_reviewer_routes_share_quota_and_replay_is_idempotent(self):
+        self.reviewer_policy(limit=3)
+        code_call = self.reviewer_event(message=" \t[role: reviewer] fixture",
+                                        transcript_path=str(self.root / "missing-rollout.jsonl"))
+        top_call = self.reviewer_event(tool_use_id="call_top")
+        collaboration_call = self.reviewer_event(name="collaborationspawn_agent", tool_use_id="call_collab")
+        for event in (code_call, top_call, collaboration_call):
+            self.check(0, raw_input=json.dumps(event).encode())
 
-    def test_reviewer_unverified_prefix_and_oversized_typed_output(self):
-        for route, namespace in REVIEWER_ROUTES:
-            messages = ["[ROLE: REVIEWER] first", "[ROLE: REVIEWER] second", "[ROLE: REVIEWER] third"]
-            baseline, event_for, call = self.quota_case(route, namespace, messages)
-            large_output = {"type": "response_item", "payload": {"type": "function_call_output",
-                            "call_id": "call-0", "output": "λ" * (600 * 1024)}}
-            self.write_transcript(baseline[:8] + [large_output] + baseline[8:])
-            self.check(2, LOOP_LIMIT, raw_input=event_for(2))
-            self.write_transcript(baseline, tail=b'{"type":"' + b"x" * (1024 * 1024))
-            self.check(2, LOOP_LIMIT, raw_input=event_for(2))
-            divergent = call("call-2", "[ROLE: REVIEWER] wrong")
-            oversized = call("unexpected", "[ROLE: REVIEWER]" + "x" * (1024 * 1024))
-            terminal = {"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "fixture-turn"}}
-            opaque = call("opaque", "")
-            opaque["payload"]["arguments"] = "Encrypted arguments"
-            for replay in (baseline[:-4], baseline + [divergent], baseline[:15] + [divergent],
-                           baseline[:11] + [oversized] + baseline[11:], baseline + [terminal],
-                           baseline[:11] + [opaque] + baseline[11:],
-                           baseline[:11] + [{"type": "compacted", "payload": {}}] + baseline[11:],
-                           baseline[:11] + [{"type": "unknown_lifecycle", "payload": {}}] + baseline[11:]):
-                self.write_transcript(replay)
-                self.check(2, LOOP_UNVERIFIED, raw_input=event_for(2))
-            self.write_transcript(baseline)
-            self.check(2, LOOP_UNVERIFIED, raw_input=event_for(2, turn_id="wrong"))
-            self.check(2, LOOP_UNVERIFIED, raw_input=event_for(2, session_id="wrong"))
-            self.check(2, LOOP_UNVERIFIED, raw_input=event_for(2, tool_input={"message": "[ROLE: REVIEWER] divergence"}))
-            other = self.transcript.with_name("linked.jsonl")
-            other.symlink_to(self.transcript)
-            self.check(2, LOOP_UNVERIFIED, raw_input=event_for(2, transcript_path=str(other)))
-            other.unlink()
-            os.link(self.transcript, other)
-            self.check(2, LOOP_UNVERIFIED, raw_input=event_for(2))
-            other.unlink()
+        state_path, lock_path = self.reviewer_paths()
+        self.assertEqual(stat.S_IMODE(self.state_dir.stat().st_mode), 0o700)
+        for path in (state_path, lock_path):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        state = state_path.read_bytes()
+        self.assertEqual(json.loads(state), {"schema_version": 1, "session_id": "fixture-session", "turns": {
+            "fixture-turn": [event["tool_use_id"] for event in (code_call, top_call, collaboration_call)],
+        }})
+        before = state_path.stat()
+        self.check_reviewer(2, LOOP_LIMIT)
+        self.check(0, raw_input=json.dumps(code_call).encode())
+        self.check_reviewer(message="[ROLE: CODER]")
+        self.assertEqual(state_path.read_bytes(), state)
+        self.assertEqual((state_path.stat().st_ino, state_path.stat().st_mtime_ns),
+                         (before.st_ino, before.st_mtime_ns))
 
-    def test_reviewer_scan_rejects_replaced_transcript_after_open(self):
+    def test_reviewer_turn_and_session_isolation(self):
+        self.reviewer_policy(limit=1)
+        self.check_reviewer(tool_use_id="call_shared")
+        self.check_reviewer(2, LOOP_LIMIT)
+        self.check_reviewer(turn_id="next-turn", tool_use_id="call_shared")
+        self.check_reviewer(2, LOOP_LIMIT, turn_id="next-turn")
+        self.check_reviewer(session_id="next-session", tool_use_id="call_shared")
+        self.check_reviewer(2, LOOP_LIMIT, session_id="next-session")
+        original, _ = self.reviewer_paths()
+        other, _ = self.reviewer_paths("next-session")
+        self.assertEqual(json.loads(original.read_bytes())["turns"],
+                         {"fixture-turn": ["call_shared"], "next-turn": ["call_shared"]})
+        self.assertEqual(json.loads(other.read_bytes())["turns"], {"fixture-turn": ["call_shared"]})
+
+    def test_reviewer_prunes_least_recently_updated_turn(self):
+        self.reviewer_policy()
+        for turn in range(16):
+            self.check_reviewer(turn_id=f"turn-{turn}", tool_use_id="call_first")
+        self.check_reviewer(turn_id="turn-0", tool_use_id="call_second")
+        self.check_reviewer(turn_id="turn-1", tool_use_id="call_first")
+        self.check_reviewer(turn_id="turn-16", tool_use_id="call_first")
+        state_path, _ = self.reviewer_paths()
+        state = state_path.read_bytes()
+        self.assertLess(len(state), 4 * 1024)
+        turns = json.loads(state)["turns"]
+        self.assertEqual(list(turns), [f"turn-{turn}" for turn in range(2, 16)] + ["turn-0", "turn-16"])
+        self.assertEqual(turns["turn-0"], ["call_first", "call_second"])
+        self.check_reviewer(2, LOOP_LIMIT, turn_id="turn-0")
+        self.check_reviewer(turn_id="turn-1", tool_use_id="call_new")
+
+    def test_reviewer_concurrent_processes_enforce_exact_quota(self):
+        limit = 3
+        self.reviewer_policy(limit)
+        self.policy_path.write_text(json.dumps(self.policy), encoding="utf-8")
+        events = [self.reviewer_event() for _ in range(limit + 3)]
+        start = Barrier(len(events), timeout=4)
+
+        def invoke(event):
+            start.wait()
+            return self.invoke(raw_input=json.dumps(event).encode(), policy_path=self.policy_path)
+
+        with ThreadPoolExecutor(max_workers=len(events)) as workers:
+            results = list(workers.map(invoke, events))
+        self.assertCountEqual([(r.returncode, r.stdout, r.stderr) for r in results],
+                              [(0, b"", b"")] * limit + [(2, b"", LOOP_LIMIT + b"\n")] * 3)
+        state_path, lock_path = self.reviewer_paths()
+        saved = json.loads(state_path.read_bytes())["turns"]["fixture-turn"]
+        self.assertCountEqual(saved, [event["tool_use_id"] for event, result in zip(events, results)
+                                      if result.returncode == 0])
+        self.assertCountEqual(self.state_dir.iterdir(), [state_path, lock_path])
+
+    def test_reviewer_retries_transient_enoent_during_lock_creation(self):
+        self.reviewer_policy(limit=1)
         wire = runpy.run_path(str(ASSETS / "guard.py"))
-        records, event_for, _ = self.quota_case(*REVIEWER_ROUTES[0], ["[ROLE: REVIEWER] fixture"])
-        self.write_transcript(records)
-        replacement = self.transcript.with_name("replacement.jsonl")
-        replacement.write_bytes(self.transcript.read_bytes())
-        original = os.pread
-        reads = 0
+        state_path, lock_path = self.reviewer_paths()
+        open_file = os.open
+        saw_transient_error = False
 
-        def replace_after_snapshot(fd, length, offset):
-            nonlocal reads
-            reads += 1
-            raw = original(fd, length, offset)
-            if reads == 3:
-                os.replace(replacement, self.transcript)
-            return raw
+        def open_with_transient_error(path, flags, *args, **kwargs):
+            nonlocal saw_transient_error
+            if path == lock_path.name and flags & os.O_CREAT and not saw_transient_error:
+                saw_transient_error = True
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+            return open_file(path, flags, *args, **kwargs)
 
-        with (mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home)}),
-              mock.patch.object(os, "pread", side_effect=replace_after_snapshot)):
-            reason = wire["evaluate"](self.policy, json.loads(event_for(0)))
+        with mock.patch.object(os, "open", side_effect=open_with_transient_error):
+            reason = wire["evaluate"](self.policy, self.reviewer_event(tool_use_id="call_admitted"), self.state_dir)
+        self.assertTrue(saw_transient_error)
+        self.assertIsNone(reason)
+        self.assertEqual(json.loads(state_path.read_bytes())["turns"], {"fixture-turn": ["call_admitted"]})
+        self.check_reviewer(2, LOOP_LIMIT)
+
+    def test_reviewer_unverified_for_missing_state_dir_or_invalid_event_fields(self):
+        self.reviewer_policy()
+        wire = runpy.run_path(str(ASSETS / "guard.py"))
+        reason = wire["evaluate"](self.policy, self.reviewer_event())
         self.assertEqual(reason.encode(), LOOP_UNVERIFIED)
-        self.assertFalse(replacement.exists())
+        self.check_reviewer(2, LOOP_UNVERIFIED, tool_input={})
+        for message in (None, 42, []):
+            self.check_reviewer(2, LOOP_UNVERIFIED, message=message)
+        for key in ("turn_id", "tool_use_id"):
+            self.check_reviewer(2, LOOP_UNVERIFIED, **{key: "x" * 257})
+        self.assertFalse(self.state_dir.exists())
+        self.check_reviewer(turn_id="x" * 256, tool_use_id="y" * 256)
+
+    def test_reviewer_invalid_directory_or_file_is_unverified(self):
+        self.reviewer_policy()
+        target = self.root / "state-target"
+        target.mkdir(mode=0o700)
+        self.state_dir.symlink_to(target, target_is_directory=True)
+        self.check_reviewer(2, LOOP_UNVERIFIED)
+        self.assertEqual(list(target.iterdir()), [])
+        self.state_dir.unlink()
+        self.state_dir.mkdir(mode=0o755)
+        self.state_dir.chmod(0o755)
+        self.check_reviewer(2, LOOP_UNVERIFIED)
+        self.state_dir.chmod(0o700)
+
+        state_path, lock_path = self.reviewer_paths()
+        for path in (lock_path, state_path):
+            for kind in ("symlink", "hardlink", "loose mode", "non-regular"):
+                with self.subTest(file=path.suffix, kind=kind):
+                    leaf = target / "file"
+                    leaf.touch(mode=0o600, exist_ok=True)
+                    if kind == "symlink":
+                        path.symlink_to(leaf)
+                    elif kind == "hardlink":
+                        os.link(leaf, path)
+                    elif kind == "loose mode":
+                        path.touch()
+                        path.chmod(0o644)
+                    else:
+                        os.mkfifo(path, 0o600)
+                    self.check_reviewer(2, LOOP_UNVERIFIED)
+                    self.assertEqual(leaf.read_bytes(), b"")
+                    path.unlink()
+
+    def test_reviewer_corrupt_oversized_or_invalid_state_is_unverified(self):
+        self.reviewer_policy()
+        self.state_dir.mkdir(mode=0o700)
+        path, _ = self.reviewer_paths()
+        path.touch(mode=0o600)
+        valid = {"schema_version": 1, "session_id": "fixture-session", "turns": {}}
+        malformed = (
+            {"schema_version": True}, {"schema_version": 2}, {"session_id": "other"}, {"extra": None},
+            {"turns": []}, {"turns": {str(i): [] for i in range(17)}}, {"turns": {"": ["id"]}},
+            {"turns": {"t" * 257: ["id"]}}, {"turns": {"turn": "id"}}, {"turns": {"turn": ["id", "id"]}},
+            {"turns": {"turn": [1]}}, {"turns": {"turn": [""]}}, {"turns": {"turn": ["x" * 257]}},
+            {"turns": {"turn": list(map(str, range(21)))}},
+        )
+        for raw in (b"{", b"x" * (16 * 1024 + 1), b'{"schema_version":1,"schema_version":1}',
+                    *(json.dumps(valid | fields).encode() for fields in malformed)):
+            with self.subTest(bytes=len(raw)):
+                path.write_bytes(raw)
+                self.check_reviewer(2, LOOP_UNVERIFIED)
+                self.assertEqual(path.read_bytes(), raw)
+
+    def test_reviewer_oversized_output_is_unverified(self):
+        self.reviewer_policy()
+        session_id = "s" * (16 * 1024)
+        self.check_reviewer(2, LOOP_UNVERIFIED, session_id=session_id)
+        _, lock = self.reviewer_paths(session_id)
+        self.assertEqual(list(self.state_dir.iterdir()), [lock])
+
+    def test_reviewer_lock_timeout_is_unverified(self):
+        self.reviewer_policy()
+        self.state_dir.mkdir(mode=0o700)
+        state_path, lock_path = self.reviewer_paths()
+        lock_path.touch(mode=0o600)
+        with lock_path.open("rb+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.check_reviewer(2, LOOP_UNVERIFIED)
+            self.assertFalse(state_path.exists())
+        self.check_reviewer()
+
+    def test_parent_tool_use_id_is_optional_nullable_metadata(self):
+        self.reviewer_policy()
+        event = self.event(STATIC, {})
+        for parent in ("exec-parent", None):
+            self.check(0, raw_input=json.dumps(event | {"parent_tool_use_id": parent}).encode())
+        for fields in ({"parent_tool_use_id": 1}, {"unknown": None}, {"model": None}, {"permission_mode": None}):
+            self.check(1, b"guard.invalid_or_unavailable", raw_input=json.dumps(event | fields).encode())
+        self.assertFalse(self.state_dir.exists())
 
     def test_optional_async_question_hook_example(self):
         self.assertEqual(json.loads((ASSETS / "question-hooks.example.json").read_bytes()), {

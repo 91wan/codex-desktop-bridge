@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.7.1
+
+- Replace the optional PreToolUse Reviewer quota's rollout scan with the Route A exclusive-lock counter. Code Mode and top-level calls share the per-turn quota, and repeating an admitted tool-use ID leaves the count unchanged.
+- Store quota state in `.reviewer_loop_state/` beside the policy, retaining up to 16 recently updated turns per session. The hook uses the PreToolUse event directly and requires no rollout file.
+
 ## v2.7.0
 
 - Add bounded, read-only subagent telemetry to single-project status and new terminal results.
