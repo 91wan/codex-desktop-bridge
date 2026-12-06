@@ -269,6 +269,47 @@ def session_header_matches(obj, thread):
             and rollout_record_owner(payload, thread) == (True, None))
 
 
+def normalize_questions(raw):
+    if not isinstance(raw, list) or len(raw) > 32:
+        return []
+    result = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            return []
+        title = entry.get("title") or entry.get("question")
+        if not isinstance(title, str) or not title.strip() or len(title) > 8192:
+            return []
+        options = entry.get("options") or []
+        if not isinstance(options, list) or len(options) > 64:
+            return []
+        normalized = []
+        for option in options:
+            if isinstance(option, str):
+                label, description = option, None
+            elif isinstance(option, dict):
+                label, description = option.get("label"), option.get("description")
+            else:
+                continue
+            if isinstance(label, str) and len(label) <= 8192:
+                normalized.append({"label": label, "description": description
+                                   if isinstance(description, str) and len(description) <= 8192 else None})
+        result.append({"id": entry.get("id") if isinstance(entry.get("id"), str) else None,
+                       "header": entry.get("header") if isinstance(entry.get("header"), str) else None,
+                       "title": title, "options": normalized})
+    return result
+
+
+def questions_from_call(payload):
+    arguments = payload.get("arguments")
+    if not isinstance(arguments, str) or len(arguments) > ENVELOPE_LIMIT:
+        return []
+    try:
+        args = decode_json(arguments)
+    except (ValueError, RecursionError):
+        return []
+    return normalize_questions(args.get("questions")) if isinstance(args, dict) else []
+
+
 def record_tool_call(payload, owner, calls):
     call, name = payload.get("call_id"), payload.get("name")
     if not call_id_valid(call) or not isinstance(name, str) or not name:
@@ -574,12 +615,63 @@ def matches(value, call, thread, turn, *, thread_key="thread_id"):
             and value.get(thread_key) == thread and value.get("turn_id") == turn)
 
 
+_REPLY_ITEM_FIELDS = {"question_index", "question", "answer"}
+_BATCH_REPLY_FIELDS = {"schema_version", "project", "thread_id", "turn_id", "call_id", "submitted_at", "answers"}
+
+
+def _reply_item_valid(item):
+    return (type(item.get("question_index")) is int and item["question_index"] >= 0
+            and isinstance(item.get("question"), str) and bool(item["question"].strip())
+            and answer_valid(item.get("answer")))
+
+
 def reply_valid(value, project, call, thread, turn):
-    return (matches(value, call, thread, turn) and type(value.get("schema_version")) is int
-            and value["schema_version"] == 1 and value.get("project") == project
-            and type(value.get("question_index")) is int and value["question_index"] >= 0
-            and isinstance(value.get("question"), str) and bool(value["question"].strip())
-            and answer_valid(value.get("answer")) and valid_timestamp(value.get("submitted_at")))
+    if (not matches(value, call, thread, turn) or type(value.get("schema_version")) is not int
+            or value.get("project") != project or not valid_timestamp(value.get("submitted_at"))):
+        return False
+    if value["schema_version"] == 1:
+        return _reply_item_valid(value)
+    if value["schema_version"] != 2 or value.keys() != _BATCH_REPLY_FIELDS:
+        return False
+    answers = value["answers"]
+    if not isinstance(answers, list) or not answers:
+        return False
+    indices = set()
+    for item in answers:
+        if (not isinstance(item, dict) or item.keys() != _REPLY_ITEM_FIELDS or not _reply_item_valid(item)
+                or re.search(r"[\ud800-\udfff]", item["question"]) or item["question_index"] in indices):
+            return False
+        indices.add(item["question_index"])
+    return True
+
+
+def reply_answers(reply):
+    """Return the answered items from a validated reply in card order."""
+    if reply["schema_version"] == 1:
+        return [{key: reply[key] for key in ("question_index", "question", "answer")}]
+    return sorted(reply["answers"], key=lambda item: item["question_index"])
+
+
+def reply_matches_card(reply, questions):
+    return all(item["question_index"] < len(questions)
+               and item["question"] == questions[item["question_index"]]["title"]
+               for item in reply_answers(reply))
+
+
+def format_reply_context(call, reply):
+    answers = reply_answers(reply)
+    if len(answers) == 1:
+        item = answers[0]
+        return (f"{CONTEXT_PREFIX}{call}]\nQuestion: {item['question']}\nAnswer: {item['answer']}\n"
+                "The user/orchestrator answered this pending async question via Codex Desktop Bridge. "
+                "Treat this answer as authoritative for this question and continue immediately without asking again.")
+    context = "\n\n".join(
+        f"Question {item['question_index']}: {item['question']}\nAnswer {item['question_index']}: {item['answer']}"
+        for item in answers
+    )
+    return (f"{CONTEXT_PREFIX}{call}]\n{context}\n"
+            "The user/orchestrator answered these pending async questions via Codex Desktop Bridge. "
+            "Treat these answers as authoritative for these questions and continue immediately without asking again.")
 
 
 def valid_timestamp(value):
@@ -640,6 +732,10 @@ class Transcript:
         self.partial = b""
         self.oversized = None
         self.tool_calls = {}
+        self.card_tool = None
+        self.card_explicit_turn = None
+        self.card_turn = None
+        self.card_questions = []
         self.seen_header = False
         self.open = False
         self.seal = b""
@@ -725,10 +821,33 @@ class Transcript:
             return False
         if kind == "response_item" and event == "function_call":
             record_tool_call(payload, owner, self.tool_calls)
+        self._observe_card(kind, event, payload, owner)
         if owner not in (None, self.turn):
             return False
         _, reply = question_message(obj)
         return reply.uncertain or self.call in reply.calls
+
+    def _observe_card(self, kind, event, payload, owner):
+        if kind == "response_item" and event == "function_call" and payload.get("call_id") == self.call:
+            tool = payload.get("name")
+            if self.card_tool is None and isinstance(tool, str) and tool in QUESTION_TOOLS:
+                self.card_tool = tool
+                self.card_explicit_turn = owner
+                self.card_questions = questions_from_call(payload)
+        elif kind == "event_msg" and event == "item_completed" and self.card_tool == ASYNC_TOOL:
+            item = payload.get("item")
+            if (isinstance(item, dict) and item.get("type") == "AgentMessage" and item.get("delivery") == "async"
+                    and item.get("id") == self.call and owner is not None
+                    and self.card_explicit_turn in (None, owner)):
+                # Conflicting completions permanently invalidate this call's owner.
+                self.card_turn = owner if self.card_turn in (None, owner) else False
+                self.card_questions = self.card_questions or normalize_questions(item.get("questions"))
+
+    def accepts_reply(self, reply):
+        return self.at_record_boundary and (
+            reply["schema_version"] == 1 or
+            (self.card_turn == self.turn and reply_matches_card(reply, self.card_questions))
+        )
 
 
 def _current_directory(parent_fd, name, fd):
@@ -760,7 +879,7 @@ def _wait_for_reply(projects_fd, project_fd, replies, transcript, value, project
                 if read_json_file(replies, ack_name) is not None:
                     return None  # Never replay a previously emitted answer.
                 reply = read_json_file(replies, sidecar_name(call))
-                if transcript.at_record_boundary and reply_valid(reply, project, call, thread, turn):
+                if reply_valid(reply, project, call, thread, turn) and transcript.accepts_reply(reply):
                     state = read_json_file(project_fd, "state.json", limit=1024 * 1024, private=False)
                     if (not _bound(state, project, thread) or state.get("rollout_path") != value["transcript_path"]
                             or not _current_directory(projects_fd, project, project_fd)
@@ -768,7 +887,7 @@ def _wait_for_reply(projects_fd, project_fd, replies, transcript, value, project
                         return None
                     if not transcript.check() or time.monotonic() >= deadline:
                         return None
-                    if transcript.at_record_boundary:
+                    if transcript.accepts_reply(reply):
                         ack = {"call_id": call, "thread_id": thread, "turn_id": turn, "delivered_at": timestamp()}
                         emitted = False
                         try:
@@ -776,12 +895,9 @@ def _wait_for_reply(projects_fd, project_fd, replies, transcript, value, project
                             # An event can arrive while publishing the acknowledgment.
                             if not transcript.check() or time.monotonic() >= deadline:
                                 return None
-                            if transcript.at_record_boundary:
-                                context = (f"{CONTEXT_PREFIX}{call}]\nQuestion: {reply['question']}\nAnswer: {reply['answer']}\n"
-                                           "The user/orchestrator answered this pending async question via Codex Desktop Bridge. "
-                                           "Treat this answer as authoritative for this question and continue immediately without asking again.")
+                            if transcript.accepts_reply(reply):
                                 print(json.dumps({"hookSpecificOutput": {
-                                    "hookEventName": "PostToolUse", "additionalContext": context,
+                                    "hookEventName": "PostToolUse", "additionalContext": format_reply_context(call, reply),
                                 }}), flush=True)
                                 emitted = True
                                 return None

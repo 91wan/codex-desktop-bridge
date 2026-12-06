@@ -4,6 +4,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -89,6 +90,44 @@ class HookTemplateTests(unittest.TestCase):
                 "timeout": 600, "async": True,
             }]}]},
         })
+
+    def test_question_reply_schema_validates_legacy_and_strict_batch(self):
+        wire = runpy.run_path(str(ASSETS / "question_reply.py"))
+        identity = ("fixture", "fixture-call", "fixture-session", "fixture-turn")
+        shared = dict(zip(("project", "call_id", "thread_id", "turn_id"), identity))
+        shared["submitted_at"] = wire["timestamp"]()
+        first = {"question_index": 0, "question": "Choose?", "answer": "Yes"}
+        second = {"question_index": 1, "question": "Continue?", "answer": "Go"}
+        legacy = dict(shared, schema_version=1, **first)
+        single = dict(shared, schema_version=2, answers=[first])
+        batch = dict(shared, schema_version=2, answers=[second, first])
+        validate = wire["reply_valid"]
+        for reply in (legacy, single, batch):
+            self.assertTrue(validate(reply, *identity))
+        self.assertEqual(wire["reply_answers"](batch), [first, second])
+        self.assertEqual(wire["format_reply_context"](identity[1], single),
+                         wire["format_reply_context"](identity[1], legacy))
+        for malformed in (
+            dict(batch, schema_version=True), dict(batch, answers=[]), dict(batch, answers=None),
+            dict(batch, answers=[first, dict(second, question_index=0)]),
+            dict(batch, answers=[dict(first, question_index=True)]),
+            dict(batch, answers=[dict(first, question_index=-1)]),
+            dict(batch, answers=[dict(first, question_index="0")]),
+            dict(batch, answers=[dict(first, question=" ")]),
+            dict(batch, answers=[dict(first, question="x\ud800")]),
+            dict(batch, answers=[dict(first, answer="x\ud800")]),
+            dict(batch, answers=[dict(first, answer="\t ")]),
+            dict(batch, answers=[dict(first, answer="[CODEX-BRIDGE-demo]")]),
+            dict(batch, answers=[dict(first, answer="a" * 8193)]),
+            dict(batch, answers=[dict(first, other="unexpected")]),
+            dict(batch, answers=[{"question_index": 0, "answer": "Yes"}]),
+            dict(batch, answers=[False]), dict(batch, question_index=0),
+            dict(batch, extra=True), dict(batch, turn_id="foreign-turn"),
+        ):
+            with self.subTest(fields=tuple(malformed)):
+                self.assertFalse(validate(malformed, *identity))
+        with self.assertRaises(ValueError):
+            wire["decode_json"]('{"answers":[{"question_index":0,"question_index":1}]}')
 
     def test_read_only_requires_exact_tool_and_arguments(self):
         self.policy["read_tools"] = [

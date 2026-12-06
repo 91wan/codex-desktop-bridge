@@ -160,11 +160,13 @@ Antigravity 会检查就绪状态，创建并绑定 Desktop 聊天、派发 Mark
     bridge gc --project example-project --older-than-days 30
     ```
 
-### v2.5.0 问题卡片
+### 问题卡片
 
 `dispatch` 和 `watch` 发现正在观察的轮次有待回答的问题时，以退出码 `9` 暂停，侧栏显示 🟡，并保留在途轮次和检查点。用 `status --project PROJECT --json` 查看 `pending_questions`。
 
-异步问题可用 `answer-question --project PROJECT --call-id CALL_ID --answer TEXT --watch --json` 提交回答。启用并信任选配的 `PostToolUse` hook 后，可在当前轮次内交付回答。阻塞式问题请在 Codex Desktop 回答，再按回执中的命令继续观察。[可选问题回复 hook](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md#optional-posttooluse-question-reply)
+异步问题可用 `answer-question --project PROJECT --call-id CALL_ID --answer TEXT --watch --json` 提交回答。同一卡片有多项要回答时，可重复使用 `--answer-item INDEX=TEXT`，也可传入 `--answers-json '[{"question_index":0,"answer":"同意"},{"question_index":1,"answer":"选项 B"}]'`。多问题卡片的 `question_pending.answer_command` 会为每项生成一个参数。可以只回答部分题目，首次接受提交后即视为该 call 已处理。
+
+启用并信任选配的 `PostToolUse` hook 后，可在当前轮次内交付回答。要在当前轮次内交付多项回答，请按安装说明升级单独复制的 `question_reply.py`。旧 hook 遇到多项回答时，Bridge 会返回 `active_turn_file_only`。当 `delivery_mode` 为 `active_turn_hook` 时，Antigravity 应立即告知用户，Bridge 已把回答注入正在运行的轮次。如果 Desktop 仍显示问题卡片，请不要点选项或 **Send**。可以等轮次结束，或点击 **Skip** 或 **×** 关闭卡片。阻塞式问题请在 Desktop 回答，再按回执中的命令继续观察。[可选问题回复 hook](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md#optional-posttooluse-question-reply)
 
 ### Antigravity 的 Codex 默认值面板（v2.6.0）
 

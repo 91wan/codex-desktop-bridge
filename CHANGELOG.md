@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.6.2
+
+- Submit several answers to one async question call with repeatable `--answer-item` or `--answers-json`. The Bridge delivers the batch through one hook reply or one native queue message.
+- Show a Desktop card notice on hook receipts so Antigravity can tell the user to leave the stale card alone. Upgrade the separately copied question hook to deliver multiple answers in an active turn.
+
 ## v2.6.1
 
 - Center the defaults panel at a compact 460px maximum width and keep the effective defaults in a 2×2 grid with compact value and source rows. The grid falls back to one column at very narrow widths.

@@ -30,6 +30,11 @@ OTHER = "other-call"
 ASYNC = "request_user_input_async"
 HOOK = PACKAGE_DIR / "templates" / "hooks" / "question_reply.py"
 HOOK_CODE = runpy.run_path(str(HOOK))
+DESKTOP_CARD_NOTE = (
+    "Answer injected into the active turn via hook. The Codex Desktop question card may remain "
+    "visible until the turn completes or is dismissed; do not click options or Send in Desktop "
+    "(ignore it or click Skip/×)."
+)
 
 
 def response(kind, **fields):
@@ -190,14 +195,17 @@ class LiveQuestions(live.LiveWatchFixture):
     def replies(self):
         return self.state_file.parent / "question_replies"
 
-    def open_card(self, call=CALL, turn=TURN, *, tool=ASYNC):
-        self.append(event("task_started", turn, START), function_call(call, tool))
+    def open_card(self, call=CALL, turn=TURN, *, tool=ASYNC, questions=None):
+        self.append(event("task_started", turn, START), function_call(call, tool, questions=questions))
         if tool == ASYNC:
             self.append(completion(call, turn))
 
     def answer(self, *flags, call=CALL, answer="Yes", **env):
         return self.launch("answer-question", "--project", "fixture", f"--call-id={call}",
                            f"--answer={answer}", *flags, **env)
+
+    def answer_batch(self, *flags):
+        return self.launch("answer-question", "--project", "fixture", f"--call-id={CALL}", *flags)
 
     def write_record(self, name, record, mode=0o600):
         self.replies.mkdir(mode=0o700, exist_ok=True)
@@ -665,13 +673,209 @@ print("Queued message aaaa for thread " + thread + ".")
         self.assertTrue(result["hook_acknowledged"])
         path = Path(result["reply_file"])
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(json.loads(path.read_bytes())["schema_version"], 1)
         self.assertEqual(json.loads(path.read_bytes())["answer"], "Yes")
+        self.assertEqual(result["answered_questions"], [{"question_index": 0, "question": "Choose?"}])
+        self.assertEqual(result["desktop_card_note"], DESKTOP_CARD_NOTE)
         hook_out = json.loads(self.finish_hook(hook, delivered=True))["hookSpecificOutput"]
         self.assertEqual(hook_out["hookEventName"], "PostToolUse")
         self.assertTrue(hook_out["additionalContext"].startswith(f"[CODEX-BRIDGE-QUESTION-REPLY:{CALL}]\n"))
         self.assertEqual(self.result(self.answer(answer="No"), 1)["status"], "already_submitted")
         self.assertEqual(json.loads(path.read_bytes())["answer"], "Yes")
         self.assertEqual(self.finish_hook(self.start_hook(), delivered=True), b"")
+
+    def test_live_multi_answer_items_and_pending_template(self):
+        titles = ["Choose?", "Choose again?", "Optional?"]
+        self.open_card(questions=[{"title": title} for title in titles])
+        hook = self.start_hook()
+        self.until(lambda: (self.replies / (CALL + ".hook.json")).exists(), hook)
+        pending = self.result(self.launch("watch", "--project", "fixture", "--attach-active"), 9)
+        command = shlex.split(pending["answer_command"])
+        self.assertEqual([arg for arg in command if arg.startswith("--answer")],
+                         [f"--answer-item={i}=<ANSWER_{i}>" for i in range(len(titles))])
+        process = self.answer_batch("--answer-item", "2=  x=y z", "--answer-item=0=Yes\nPlease")
+        receipt = self.result(process)
+        self.assertEqual(receipt["delivery_mode"], "active_turn_hook")
+        self.assertEqual(receipt["desktop_card_note"], DESKTOP_CARD_NOTE)
+        expected = [{"question_index": 0, "question": titles[0]}, {"question_index": 2, "question": titles[2]}]
+        self.assertEqual(receipt["answered_questions"], expected)
+        path = Path(receipt["reply_file"])
+        raw = json.loads(path.read_bytes())
+        self.assertEqual(raw["schema_version"], 2)
+        self.assertEqual(raw["answers"], [dict(expected[0], answer="Yes\nPlease"), dict(expected[1], answer="  x=y z")])
+        self.assertNotIn("answer", raw)
+        context = json.loads(self.finish_hook(hook, delivered=True))["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(context, f"[CODEX-BRIDGE-QUESTION-REPLY:{CALL}]\n"
+                                  "Question 0: Choose?\nAnswer 0: Yes\nPlease\n\n"
+                                  "Question 2: Optional?\nAnswer 2:   x=y z\n"
+                                  "The user/orchestrator answered these pending async questions via Codex Desktop Bridge. "
+                                  "Treat these answers as authoritative for these questions and continue immediately without asking again.")
+        flags = self.status()["pending_questions"][0]
+        self.assertTrue(flags["reply_submitted"])
+        self.assertTrue(flags["hook_acknowledged"])
+        self.assertEqual(self.result(self.answer("--question-index", "1"), 1)["status"], "already_submitted")
+        self.assertEqual(json.loads(path.read_bytes()), raw)
+        self.assertEqual(self.finish_hook(self.start_hook(), delivered=True), b"")
+
+    def test_live_multi_answers_json_watch_receipt(self):
+        self.open_card(questions=[{"title": "Choose?"}, {"title": "第二题"}])
+        hook = self.start_hook()
+        self.until(lambda: (self.replies / (CALL + ".hook.json")).exists(), hook)
+        items = [{"question_index": 1, "answer": "是"}, {"question_index": 0, "answer": "Yes"}]
+        process = self.answer_batch("--answers-json", json.dumps(items), "--watch", "--timeout", "3")
+        context = json.loads(self.finish_hook(hook, delivered=True))["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Question 0: Choose?\nAnswer 0: Yes\n\nQuestion 1: 第二题\nAnswer 1: 是\n", context)
+        self.append(marker(), event("task_complete", TURN))
+        result = self.result(process)
+        self.assertEqual((result["status"], result["turn_id"]), ("task_complete", TURN))
+        receipt = result["answer_receipt"]
+        self.assertEqual(receipt["delivery_mode"], "active_turn_hook")
+        self.assertEqual(receipt["desktop_card_note"], DESKTOP_CARD_NOTE)
+        self.assertEqual(receipt["answered_questions"], [
+            {"question_index": 0, "question": "Choose?"}, {"question_index": 1, "question": "第二题"},
+        ])
+
+    def test_one_item_batch_keeps_schema_one_and_single_context(self):
+        self.open_card(questions=[{"title": "Choose?"}, {"title": "Choose again?"}])
+        hook = self.start_hook()
+        self.until(lambda: (self.replies / (CALL + ".hook.json")).exists(), hook)
+        receipt = self.result(self.answer_batch("--answer-item=1=Yes"))
+        reply = json.loads(Path(receipt["reply_file"]).read_bytes())
+        self.assertEqual(set(reply), set(self.reply_record()))
+        self.assertEqual((reply["schema_version"], reply["question_index"], reply["question"], reply["answer"]),
+                         (1, 1, "Choose again?", "Yes"))
+        context = json.loads(self.finish_hook(hook, delivered=True))["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(context, f"[CODEX-BRIDGE-QUESTION-REPLY:{CALL}]\n"
+                                  "Question: Choose again?\nAnswer: Yes\n"
+                                  "The user/orchestrator answered this pending async question via Codex Desktop Bridge. "
+                                  "Treat this answer as authoritative for this question and continue immediately without asking again.")
+
+    def assert_batch_cli_conflicts_refused(self, *, idle):
+        self.open_card(questions=[{"title": "Choose?"}, {"title": "Choose again?"}])
+        if idle:
+            self.append(event("task_complete", TURN))
+        log = self.queue_script('print("Queued message bbbb for thread " + thread + ".")')
+        first = '[{"question_index":0,"answer":"Yes"}]'
+        second = '[{"question_index":1,"answer":"No"}]'
+        for flags in (
+            ("--question-index=x", "--answer-item=0=Yes"),
+            ("--answers-json", first, "--question-index", "x"),
+            ("--answers-json=" + first, "--answers-json", second),
+        ):
+            with self.subTest(flags=flags):
+                rejected = self.result(self.answer_batch(*flags), 1)
+                self.assertEqual((rejected["status"], rejected["reason"]), ("rejected", "invalid_answer_options"))
+                self.assertFalse(self.replies.exists())
+                self.assertFalse(log.exists())
+
+        accepted = self.result(self.answer_batch("--answers-json", first))
+        expected_mode = "idle_turn_queue_fallback" if idle else "active_turn_file_only"
+        self.assertEqual(accepted["delivery_mode"], expected_mode)
+        self.assertEqual(accepted["answered_questions"], [{"question_index": 0, "question": "Choose?"}])
+
+    def test_batch_cli_conflicts_before_active_reply(self):
+        self.assert_batch_cli_conflicts_refused(idle=False)
+
+    def test_batch_cli_conflicts_before_idle_queue(self):
+        self.assert_batch_cli_conflicts_refused(idle=True)
+
+    def test_legacy_question_index_keeps_argparse_errors_and_int_syntax(self):
+        self.open_card(questions=[{"title": "Choose?"}, {"title": "Choose again?"}])
+        for flags in (("--question-index=x",), ("--question-index=x", "--question-index=1")):
+            with self.subTest(flags=flags):
+                stdout, stderr = self.result(self.answer(*flags), 2, json_output=False)
+                self.assertEqual(stdout, "")
+                self.assertIn("usage: bridge.py answer-question", stderr)
+                self.assertIn("argument --question-index: invalid int value: 'x'", stderr)
+                self.assertFalse(self.replies.exists())
+        rejected = self.result(self.answer("--question-index=-1"), 1)
+        self.assertEqual(rejected["reason"], "invalid_question_index")
+        self.assertFalse(self.replies.exists())
+        accepted = self.result(self.answer("--question-index=0", "--question-index", "+01"))
+        reply = json.loads(Path(accepted["reply_file"]).read_bytes())
+        self.assertEqual((reply["schema_version"], reply["question_index"], reply["question"]), (1, 1, "Choose again?"))
+
+    def test_invalid_multi_answer_options_never_write_or_enqueue(self):
+        self.open_card(questions=[{"title": "Choose?"}, {"title": "Choose again?"}])
+        valid_json = '[{"question_index":1,"answer":"test answer"}]'
+        invalid_options = [
+            (), ("--answer=Yes", "--answer-item=1=Yes"), ("--answer=Yes", "--answers-json", valid_json),
+            ("--answer-item=0=Yes", "--answers-json", valid_json),
+            ("--question-index=0", "--answer-item=1=Yes"),
+            ("--question-index=0", "--answers-json", valid_json),
+            ("--answer-item=0",), ("--answers-json=[]",), ("--answers-json={}",),
+            ('--answers-json=[{"question_index":0,"answer":"Yes","extra":1}]',),
+            ('--answers-json=[{"question_index":0,"question_index":1,"answer":"Yes"}]',),
+            ("--answers-json=" + "[" * 2000 + "]" * 2000,),
+        ]
+        invalid_indices = [(f"--answer-item={index}=Yes",) for index in ("-1", "01", "+1", "１", " 1", "9" * 5000)]
+        invalid_indices.extend([
+            ('--answers-json=[{"question_index":true,"answer":"Yes"}]',),
+            ('--answers-json=[{"question_index":0.5,"answer":"Yes"}]',),
+            ("--answer-item=0=Yes", "--answer-item=2=No"),
+        ])
+        malformed = [
+            ("invalid_answer_options", invalid_options),
+            ("invalid_question_index", invalid_indices),
+            ("duplicate_question_index", [("--answer-item=0=Yes", "--answer-item=0=No"),
+                                          ("--answers-json=" + "[" + ",".join([valid_json[1:-1]] * 2) + "]",)]),
+            ("invalid_answer", [("--answer-item=0=Yes", "--answer-item=1=[CODEX-BRIDGE-demo]"),
+                                ("--answer-item=0=Yes", "--answer-item=1="),
+                                (r'--answers-json=[{"question_index":1,"answer":"x\ud800"}]',),
+                                ('--answers-json=[{"question_index":1,"answer":true}]',)]),
+        ]
+        for reason, cases in malformed:
+            for flags in cases:
+                with self.subTest(reason=reason, mode=flags[0].split("=")[0] if flags else None):
+                    receipt = self.result(self.answer_batch(*flags), 1)
+                    self.assertEqual((receipt["status"], receipt["reason"]), ("rejected", reason))
+                    self.assertNotIn("desktop_card_note", receipt)
+                    self.assertFalse(self.replies.exists())
+        # Python versions and settings differ on whether decoding this
+        # integer itself fails. An out-of-range decoded index is also refused.
+        huge = '--answers-json=[{"question_index":' + "9" * 5000 + ',"answer":"Yes"}]'
+        receipt = self.result(self.answer_batch(huge), 1)
+        self.assertEqual(receipt["status"], "rejected")
+        self.assertIn(receipt["reason"], {"invalid_answer_options", "invalid_question_index"})
+        self.assertFalse(self.replies.exists())
+        self.append(event("task_complete", TURN))
+        log = self.queue_script('print("Queued message bbbb for thread " + thread + ".")')
+        receipt = self.result(self.answer_batch("--answer-item=0=Yes", "--answer-item=1=[CODEX-BRIDGE-demo]"), 1)
+        self.assertEqual(receipt["reason"], "invalid_answer")
+        self.assertFalse(self.replies.exists())
+        self.assertFalse(log.exists())
+
+    def test_batch_status_and_hook_require_all_titles_indices_and_matching_card_owner(self):
+        self.open_card(questions=[{"title": "Choose?"}, {"title": "Choose again?"}])
+        batch = self.reply_record(schema_version=2)
+        for key in ("question_index", "question", "answer"):
+            del batch[key]
+        first = {"question_index": 0, "question": "Choose?", "answer": "Yes"}
+        second = {"question_index": 1, "question": "Choose again?", "answer": "No"}
+        wrong_items = [dict(second, question="Wrong title"), dict(second, question_index=2)]
+        path = self.replies / (CALL + ".json")
+        for wrong in wrong_items:
+            with self.subTest(item=wrong):
+                self.write_record(path.name, dict(batch, answers=[first, wrong]))
+                self.assertFalse(self.status()["pending_questions"][0]["reply_submitted"])
+                self.assertEqual(self.finish_hook(self.start_hook(timeout="1")), b"")
+        self.write_record(path.name, dict(batch, answers=[first, second]))
+        self.append(completion(turn="foreign-turn"))
+        self.assertEqual(self.finish_hook(self.start_hook(timeout="1")), b"")
+
+    def test_batch_hook_rechecks_card_owner_after_ack_publication(self):
+        self.open_card(questions=[{"title": "Choose?"}, {"title": "Choose again?"}])
+        ready, proceed = self.base / "ack-ready", self.base / "ack-proceed"
+        hook = self.start_hook(timeout="3", ack_barrier=(ready, proceed))
+        self.until(lambda: (self.replies / (CALL + ".hook.json")).exists(), hook)
+        process = self.answer_batch("--answer-item=0=Yes", "--answer-item=1=No")
+        self.until(ready.exists, hook)
+        self.append(completion(turn="foreign-turn"))
+        proceed.touch()
+        receipt = self.result(process)
+        self.assertEqual(receipt["delivery_mode"], "active_turn_file_only")
+        self.assertNotIn("desktop_card_note", receipt)
+        self.assertEqual(self.finish_hook(hook), b"")
 
     def test_printed_standalone_answer_and_watch_preserve_report_path_and_original_baseline(self):
         report = self.base / "handoff report.md"
@@ -1114,6 +1318,7 @@ print("Queued message aaaa for thread " + thread + ".")
         receipt = result["answer_receipt"]
         self.assertEqual(receipt["delivery_mode"], "active_turn_file_only")
         self.assertIn("templates/hooks/README.md", receipt["warnings"][0])
+        self.assertNotIn("desktop_card_note", receipt)
 
     def test_answer_watch_follows_older_open_owner_and_ignores_later_question_and_terminal(self):
         self.open_card()
@@ -1206,6 +1411,80 @@ print("Queued message abcd for thread " + thread + ".")
                          '<send_user_message_question_reply>\n'
                          '[{"questionItemId":"[\\"request_user_input_async\\",\\"demo-call\\",0]",'
                          '"question":"Choose?","answer":"Yes"}]\n</send_user_message_question_reply>')
+
+    def test_idle_multi_reply_watch_matches_only_the_complete_envelope(self):
+        self.open_card(questions=[{"title": "Choose?"}, {"title": "Choose again?"}])
+        self.append(event("task_complete", TURN))
+        log = self.queue_script("""
+opening, encoded, closing = payload.splitlines()
+items = json.loads(encoded)
+begin("partial-turn")
+item("partial-turn", opening + "\\n" + json.dumps(items[:1]) + "\\n" + closing)
+item("partial-turn", opening + "\\n" + json.dumps(items[1:]) + "\\n" + closing)
+emit("task_complete", "partial-turn")
+begin("changed-turn")
+items[1]["answer"] = "different"
+item("changed-turn", opening + "\\n" + json.dumps(items) + "\\n" + closing)
+emit("task_complete", "changed-turn")
+item("complete-turn", payload)
+begin("complete-turn")
+emit("task_complete", "complete-turn")
+print("Queued message abcd for thread " + thread + ".")
+""")
+        items = [{"question_index": 1, "answer": "x = y\nSecond line"}, {"question_index": 0, "answer": "Yes"}]
+        proc = self.answer_batch("--answers-json", json.dumps(items), "--watch", "--timeout", "3")
+        result = self.result(proc)
+        self.assertEqual((result["status"], result["turn_id"], result["queued_message_id"]),
+                         ("task_complete", "complete-turn", "abcd"))
+        receipt = result["answer_receipt"]
+        self.assertEqual(receipt["delivery_mode"], "idle_turn_queue_fallback")
+        self.assertNotIn("desktop_card_note", receipt)
+        self.assertNotIn("reply_file", receipt)
+        expected_titles = [{"question_index": 0, "question": "Choose?"}, {"question_index": 1, "question": "Choose again?"}]
+        self.assertEqual(receipt["answered_questions"], expected_titles)
+        payload = json.loads(log.read_text())
+        wire = bridge._question_wire()
+        self.assertEqual(payload.splitlines()[::2], [wire.REPLY_OPEN, wire.REPLY_CLOSE])
+        evidence = wire.native_replies(payload)
+        self.assertEqual(evidence.calls, {CALL})
+        self.assertFalse(evidence.uncertain)
+        self.assertEqual(evidence.envelopes, [[
+            {"questionItemId": json.dumps([ASYNC, CALL, item["question_index"]], separators=(",", ":")),
+             "question": item["question"], "answer": answer}
+            for item, answer in zip(expected_titles, ("Yes", "x = y\nSecond line"))
+        ]])
+        self.assertEqual(self.result(self.answer_batch("--answer-item=0=No"), 1)["status"], "already_answered")
+        self.assertEqual(log.read_text().count("\n"), 1)
+
+    def test_idle_batch_reserves_once_and_refuses_replay_without_watch(self):
+        self.open_card(questions=[{"title": "Choose?"}, {"title": "Choose again?"}])
+        self.append(event("task_complete", TURN))
+        log = self.queue_script('print("Queued message bbbb for thread " + thread + ".")')
+        receipt = self.result(self.answer_batch("--answer-item=1=a=b", "--answer-item=0=Yes"))
+        self.assertEqual(receipt["delivery_mode"], "idle_turn_queue_fallback")
+        self.assertNotIn("desktop_card_note", receipt)
+        self.assertEqual(self.result(self.answer_batch("--answer-item=0=No", "--answer-item=1=No"), 1)["status"],
+                         "already_submitted")
+        # Even if the owner is later observed as open again, the queue
+        # reservation still excludes a second submission through the hook rail.
+        self.append(event("task_started", TURN))
+        self.assertEqual(self.result(self.answer_batch("--answer-item=0=No"), 1)["status"], "already_submitted")
+        self.assertEqual({p.name for p in self.replies.iterdir()}, {CALL + ".queue.json"})
+        self.assertEqual(log.read_text().count("\n"), 1)
+
+    def test_idle_native_preflight_refuses_incomplete_envelopes_before_any_fence(self):
+        self.open_card(questions=[{"title": "Choose?"}, {"title": "Choose again?"}])
+        self.append(event("task_complete", TURN))
+        log = self.queue_script('print("Queued message bbbb for thread " + thread + ".")')
+        for flags in (("--answer=Yes",), ("--answer-item=0=Yes", "--answer-item=1=No", "--watch")):
+            argv = ["answer-question", "--project", "fixture", f"--call-id={CALL}",
+                    f"--bridges-dir={self.runtime}", *flags]
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), mock.patch.object(bridge, "_question_replies_xml", return_value="torn"):
+                self.assertEqual(bridge.main(argv), 1)
+            self.assertEqual(json.loads(out.getvalue())["reason"], "invalid_native_reply")
+            self.assertFalse(self.replies.exists())
+            self.assertFalse(log.exists())
 
     def test_printed_answer_command_follows_new_turn_after_owning_round_settles(self):
         records = [function_call(), completion()]
@@ -1752,6 +2031,49 @@ print("Queued message bbbb for thread " + thread + ".")
         data = Path(result["reply_file"]).read_bytes()
         self.assertEqual(len(data), wire.REPLY_LIMIT)
         self.assertEqual(json.loads(data)["answer"], boundary_answer)
+
+    def test_active_batch_limit_counts_serialized_utf8_and_escaping(self):
+        self.open_card(questions=[{"title": "选择"}, {"title": "Continue?"}])
+        wire = bridge._question_wire()
+        batch = self.reply_record(schema_version=2, answers=[
+            {"question_index": 0, "question": "选择", "answer": "界" * 2700},
+            {"question_index": 1, "question": "Continue?", "answer": ""},
+        ])
+        for key in ("question_index", "question", "answer"):
+            del batch[key]
+        remaining = wire.REPLY_LIMIT - len(wire.encode_reply_json(batch))
+        boundary = '"' * (remaining // 2) + "z" * (remaining % 2)
+        common = "--answer-item=0=" + batch["answers"][0]["answer"]
+        receipt = self.result(self.answer_batch(common, "--answer-item=1=" + boundary + "z"), 1)
+        self.assertEqual(receipt["reason"], "reply_too_large")
+        self.assertFalse(self.replies.exists())
+        receipt = self.result(self.answer_batch(common, "--answer-item=1=" + boundary))
+        self.assertEqual(len(Path(receipt["reply_file"]).read_bytes()), wire.REPLY_LIMIT)
+        self.assertNotIn("desktop_card_note", receipt)
+
+    def test_idle_batch_limit_counts_native_utf8_and_includes_one_item_batches(self):
+        self.open_card(questions=[{"title": "选择"}, {"title": "Continue?"}])
+        self.append(event("task_complete", TURN))
+        log = self.queue_script('print("Queued message bbbb for thread " + thread + ".")')
+        wire = bridge._question_wire()
+        quote_answer = '"' * 8192
+        for mode in (("--answer-item=0=" + quote_answer,),
+                     ("--answers-json=" + json.dumps([{"question_index": 0, "answer": quote_answer}]),)):
+            receipt = self.result(self.answer_batch(*mode), 1)
+            self.assertEqual(receipt["reason"], "reply_too_large")
+            self.assertFalse(self.replies.exists())
+            self.assertFalse(log.exists())
+        items = [{"question_index": 0, "question": "选择", "answer": "界" * 2700},
+                 {"question_index": 1, "question": "Continue?", "answer": ""}]
+        remaining = wire.REPLY_LIMIT - len(bridge._question_replies_xml(CALL, items).encode("utf-8"))
+        boundary = '"' * (remaining // 2) + "z" * (remaining % 2)
+        common = "--answer-item=0=" + items[0]["answer"]
+        receipt = self.result(self.answer_batch(common, "--answer-item=1=" + boundary + "z"), 1)
+        self.assertEqual(receipt["reason"], "reply_too_large")
+        self.assertFalse(self.replies.exists())
+        self.assertFalse(log.exists())
+        self.result(self.answer_batch(common, "--answer-item=1=" + boundary))
+        self.assertEqual(len(json.loads(log.read_text()).encode("utf-8")), wire.REPLY_LIMIT)
 
     def test_idle_native_wire_keeps_independent_8_kib_answer_limit(self):
         self.open_card()

@@ -87,7 +87,7 @@ try:
 except ImportError:  # Python 3.10
     tomllib = None
 
-BRIDGE_VERSION = "2.6.1"
+BRIDGE_VERSION = "2.6.2"
 SIDEBAR_BADGE_RUNNING = "🟢 "
 SIDEBAR_BADGE_ERROR = "🔴 "
 SIDEBAR_BADGE_QUESTION = "🟡 "
@@ -2961,36 +2961,6 @@ def _question_wire() -> SimpleNamespace:
     return SimpleNamespace(**runpy.run_path(str(TEMPLATES_DIR / "hooks" / "question_reply.py")))
 
 
-def _normalize_questions(raw: Any) -> list[dict[str, Any]]:
-    if not isinstance(raw, list) or len(raw) > 32:
-        return []
-    result = []
-    for entry in raw:
-        if not isinstance(entry, dict):
-            return []
-        title = entry.get("title") or entry.get("question")
-        if not isinstance(title, str) or not title.strip() or len(title) > 8192:
-            return []
-        options = entry.get("options") or []
-        if not isinstance(options, list) or len(options) > 64:
-            return []
-        normalized = []
-        for option in options:
-            if isinstance(option, str):
-                label, description = option, None
-            elif isinstance(option, dict):
-                label, description = option.get("label"), option.get("description")
-            else:
-                continue
-            if isinstance(label, str) and len(label) <= 8192:
-                normalized.append({"label": label, "description": description
-                                   if isinstance(description, str) and len(description) <= 8192 else None})
-        result.append({"id": entry.get("id") if isinstance(entry.get("id"), str) else None,
-                       "header": entry.get("header") if isinstance(entry.get("header"), str) else None,
-                       "title": title, "options": normalized})
-    return result
-
-
 class _QuestionTracker:
     def __init__(
         self, history: Optional[_OpenRolloutHistory] = None, *, skipped_calls: Optional[set[str]] = None,
@@ -3048,12 +3018,7 @@ class _QuestionTracker:
                 return
             if len(self.entries) >= _MAX_ROLLOUT_QUESTIONS:
                 raise ValueError("Too many questions in the inspected rollout.")
-            try:
-                args = payload.get("arguments")
-                args = wire.decode_json(args) if isinstance(args, str) and len(args) <= 128 * 1024 else None
-            except (ValueError, RecursionError):
-                args = None
-            questions = _normalize_questions(args.get("questions")) if isinstance(args, dict) else []
+            questions = wire.questions_from_call(payload)
             is_async = tool == wire.ASYNC_TOOL
             latest = self.history.latest() if self.history.count == 1 else None
             inferred = owner if owner is not None else latest.turn_id if latest else None
@@ -3080,7 +3045,7 @@ class _QuestionTracker:
                         return
                     entry["turn_id"] = turn
                     entry["ended"] = turn in self.ended_turns
-                    entry["questions"] = entry["questions"] or _normalize_questions(item.get("questions"))
+                    entry["questions"] = entry["questions"] or wire.normalize_questions(item.get("questions"))
                     self._apply_deferred_replies(entry, turn)
                 return
         if kind == "response_item" and event == "function_call_output":
@@ -3232,8 +3197,7 @@ def _question_flags(fd: Optional[int], project: str, thread: str, entry: dict[st
         return None
     reply = read("reply")
     submitted = (wire.reply_valid(reply, project, call, thread, turn)
-                 and reply["question_index"] < len(entry["questions"])
-                 and reply["question"] == entry["questions"][reply["question_index"]]["title"])
+                 and wire.reply_matches_card(reply, entry["questions"]))
     acknowledged = False
     if fd is not None and submitted:
         with contextlib.suppress(OSError, ValueError, RecursionError):
@@ -13607,7 +13571,12 @@ def _print_question_pause(
         note = "Answer this blocking question in Codex Desktop, then resume watching."
     else:
         command = _question_cli(args, "answer-question")
-        command.extend(("--call-id=" + call, "--answer=<ANSWER>", "--watch", "--json"))
+        command.append("--call-id=" + call)
+        if len(question["questions"]) == 1:
+            command.append("--answer=<ANSWER>")
+        else:
+            command.extend(f"--answer-item={index}=<ANSWER_{index}>" for index in range(len(question["questions"])))
+        command.extend(("--watch", "--json"))
         if round_id is None:
             command.extend(_standalone_report_args(report_path, report_before_meta))
         answer_command = shlex.join(command)
@@ -14213,10 +14182,17 @@ def _wait_question_ack(fd: int, state: dict[str, Any], entry: dict[str, Any], su
 
 
 def _question_reply_xml(call: str, index: int, title: str, answer: str) -> str:
+    return _question_replies_xml(call, [{"question_index": index, "question": title, "answer": answer}])
+
+
+def _question_replies_xml(call: str, answers: list[dict[str, Any]]) -> str:
     wire = _question_wire()
-    item = {"questionItemId": json.dumps([wire.ASYNC_TOOL, call, index], separators=(",", ":")),
-            "question": title, "answer": answer}
-    return wire.REPLY_OPEN + "\n" + json.dumps([item], ensure_ascii=False, separators=(",", ":")) + "\n" + wire.REPLY_CLOSE
+    items = [
+        {"questionItemId": json.dumps([wire.ASYNC_TOOL, call, item["question_index"]], separators=(",", ":")),
+         "question": item["question"], "answer": item["answer"]}
+        for item in answers
+    ]
+    return wire.REPLY_OPEN + "\n" + json.dumps(items, ensure_ascii=False, separators=(",", ":")) + "\n" + wire.REPLY_CLOSE
 
 
 def _require_current_question_boundary(path: Path, fd: int, fingerprint: dict[str, Any]) -> None:
@@ -14267,6 +14243,62 @@ def _question_queue_refusal_proven(
     return True
 
 
+class _InvalidQuestionAnswer(ValueError):
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def _parse_question_answers(args: argparse.Namespace) -> dict[int, str]:
+    wire = _question_wire()
+    modes = (args.answer, args.answer_item, args.answers_json)
+    if sum(mode is not None for mode in modes) != 1 or (args.answer is None and args.question_index is not None):
+        raise _InvalidQuestionAnswer(
+            "invalid_answer_options", "Use exactly one answer mode. --question-index requires --answer.",
+        )
+    if args.answer is not None:
+        index = 0
+        for raw_index in args.question_index or ():
+            try:
+                index = int(raw_index)
+            except ValueError:
+                args.answer_usage_error(f"argument --question-index: invalid int value: {raw_index!r}")
+        items = [{"question_index": index, "answer": args.answer}]
+    elif args.answers_json is not None:
+        if len(args.answers_json) != 1:
+            raise _InvalidQuestionAnswer("invalid_answer_options", "--answers-json may only be specified once.")
+        try:
+            items = wire.decode_json(args.answers_json[0])
+        except (ValueError, RecursionError):
+            items = None
+        if (not isinstance(items, list) or not items
+                or any(not isinstance(item, dict) or item.keys() != {"question_index", "answer"} for item in items)):
+            raise _InvalidQuestionAnswer("invalid_answer_options", "--answers-json requires a non-empty array of answer items.")
+    else:
+        items = []
+        for raw in args.answer_item:
+            index, separator, answer = raw.partition("=")
+            if not separator:
+                raise _InvalidQuestionAnswer("invalid_answer_options", "--answer-item requires INDEX=TEXT.")
+            try:
+                parsed_index = int(index) if re.fullmatch(r"0|[1-9][0-9]*", index) else None
+            except ValueError:
+                parsed_index = None
+            items.append({"question_index": parsed_index, "answer": answer})
+
+    answers = {}
+    for item in items:
+        index, answer = item["question_index"], item["answer"]
+        if (type(index) is not int or index < 0) and args.answer is None:
+            raise _InvalidQuestionAnswer("invalid_question_index", "Question indices must be non-negative integers.")
+        if index in answers:
+            raise _InvalidQuestionAnswer("duplicate_question_index", "Each question index may be answered once.")
+        if not wire.answer_valid(answer):
+            raise _InvalidQuestionAnswer("invalid_answer", "Answer must be visible UTF-8 text within 8 KiB with no protocol markers.")
+        answers[index] = answer
+    return answers
+
+
 def _submit_question(
     args: argparse.Namespace, cleanup: contextlib.ExitStack,
 ) -> tuple[int, dict[str, Any], Optional[dict[str, Any]], Optional[tuple[RolloutFollower, TurnWatchState]]]:
@@ -14276,9 +14308,10 @@ def _submit_question(
     wire = _question_wire()
     if not wire.call_id_valid(args.call_id):
         return reject("rejected", "Invalid call ID.", reason="invalid_call_id")
-    if not wire.answer_valid(args.answer):
-        return reject("rejected", "Answer must be visible UTF-8 text within 8 KiB with no protocol markers.",
-                      reason="invalid_answer")
+    try:
+        requested_answers = _parse_question_answers(args)
+    except _InvalidQuestionAnswer as exc:
+        return reject("rejected", str(exc), reason=exc.reason)
     if args.round_id is not None:
         _validate_identifier(args.round_id, "round ID")
     report_file = getattr(args, "report_file", None)
@@ -14313,7 +14346,7 @@ def _submit_question(
             turn = entry["turn_id"]
             if not turn or turn in tracker.history.uncertain_terminals:
                 return reject("rejected", "The exact owning turn is unverified.", reason="unverified_question_turn")
-            if not 0 <= args.question_index < len(entry["questions"]):
+            if any(not 0 <= index < len(entry["questions"]) for index in requested_answers):
                 return reject("rejected", "Question index is outside the question card.", reason="invalid_question_index")
             opening = tracker.history.open_turn(turn)
             active = opening is not None
@@ -14332,15 +14365,18 @@ def _submit_question(
             if entry["question_kind"] == "blocking":
                 return reject("blocking_desktop_required", "Answer this blocking question in Codex Desktop.",
                               watch_command=watch_command, turn_id=turn)
-            title = entry["questions"][args.question_index]["title"]
+            answers = [{"question_index": index, "question": entry["questions"][index]["title"], "answer": answer}
+                       for index, answer in sorted(requested_answers.items())]
             base = {"status": "answered", "call_id": args.call_id, "turn_id": turn, "warnings": [],
-                    "watch_command": watch_command, "hook_acknowledged": False}
+                    "watch_command": watch_command, "hook_acknowledged": False,
+                    "answered_questions": [{"question_index": item["question_index"], "question": item["question"]}
+                                           for item in answers]}
             if active:
                 submitted_at = now_iso()
                 reply = {
-                    "schema_version": 1, "project": project, "thread_id": thread, "turn_id": turn,
-                    "call_id": args.call_id, "question_index": args.question_index, "question": title,
-                    "answer": args.answer, "submitted_at": submitted_at,
+                    "schema_version": 1 if len(answers) == 1 else 2,
+                    "project": project, "thread_id": thread, "turn_id": turn, "call_id": args.call_id,
+                    **(answers[0] if len(answers) == 1 else {"answers": answers}), "submitted_at": submitted_at,
                 }
                 if len(wire.encode_reply_json(reply)) > wire.REPLY_LIMIT:
                     return reject("rejected", "The serialized reply exceeds 16 KiB. Shorten the answer or choose a shorter option.",
@@ -14351,10 +14387,13 @@ def _submit_question(
                 ack_fd = cleanup.enter_context(_question_reply_dir(pdir, create=True))
                 name = wire.sidecar_name(args.call_id)
                 existing = wire.read_json_file(ack_fd, name)
-                if wire.reply_valid(existing, project, args.call_id, thread, turn):
+                fence = wire.read_json_file(ack_fd, wire.sidecar_name(args.call_id, "queue"))
+                if wire.reply_valid(existing, project, args.call_id, thread, turn) or (
+                    wire.matches(fence, args.call_id, thread, turn) and fence.get("project") == project
+                ):
                     return reject("already_submitted", "A Bridge answer is already submitted.",
                                   turn_id=turn, watch_command=watch_command)
-                if existing is not None:
+                if existing is not None or fence is not None:
                     return reject("rejected", "An invalid reply file occupies this call ID.", reason="unsafe_reply_file")
                 _require_current_question_boundary(path, fd, fingerprint)
                 wire.write_json_file(ack_fd, name, reply)
@@ -14367,7 +14406,16 @@ def _submit_question(
                 if args.round_id:
                     return reject("rejected", "The reply would start a new turn outside the requested round.",
                                   reason="different_round")
-                payload = _question_reply_xml(args.call_id, args.question_index, title, args.answer)
+                payload = _question_replies_xml(args.call_id, answers)
+                # The legacy single-answer CLI permits an escaped envelope over 16 KiB.
+                payload_size = len(payload.encode("utf-8"))
+                if args.answer is None and payload_size > wire.REPLY_LIMIT:
+                    return reject("rejected", "The serialized reply exceeds 16 KiB. Shorten the answer or choose a shorter option.",
+                                  reason="reply_too_large", reply_limit_bytes=wire.REPLY_LIMIT)
+                native = wire.native_replies(payload)
+                if (native.uncertain or native.calls != {args.call_id}
+                        or len(native.envelopes) != 1 or len(native.envelopes[0]) != len(answers)):
+                    return reject("rejected", "The native reply could not be verified.", reason="invalid_native_reply")
                 with _question_reply_dir(pdir, create=True) as reply_fd:
                     existing = wire.read_json_file(reply_fd, wire.sidecar_name(args.call_id))
                     fence_name = wire.sidecar_name(args.call_id, "queue")
@@ -14388,9 +14436,8 @@ def _submit_question(
                         follower.open(snapshot_fd=fd, storage=storage)
                         if not follower.boundary_verified:
                             raise ValueError("Cannot pin the pre-enqueue rollout boundary.")
-                        expected = wire.native_replies(payload).envelopes[0]
                         prepared = follower, TurnWatchState(
-                            expected_queue_reply=expected, observation_prefix_idle=True,
+                            expected_queue_reply=native.envelopes[0], observation_prefix_idle=True,
                             queue_reply_openings=dict.fromkeys(tracker.ended_turns, False),
                         )
                     _require_current_question_boundary(path, fd, fingerprint)
@@ -14432,7 +14479,13 @@ def _submit_question(
         acknowledged = _wait_question_ack(ack_fd, state, entry, submitted_at)
         base.update(hook_acknowledged=acknowledged,
                     delivery_mode="active_turn_hook" if acknowledged else "active_turn_file_only")
-        if not acknowledged:
+        if acknowledged:
+            base["desktop_card_note"] = (
+                "Answer injected into the active turn via hook. The Codex Desktop question card may remain "
+                "visible until the turn completes or is dismissed; do not click options or Send in Desktop "
+                "(ignore it or click Skip/×)."
+            )
+        else:
             base["warnings"].append(
                 "No hook acknowledgment observed. See templates/hooks/README.md to install and trust "
                 "question_reply.py in Codex Desktop Settings → Hooks, or answer directly in Codex Desktop."
@@ -14980,8 +15033,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_answer = sub.add_parser("answer-question", help="Answer an async Codex Desktop question")
     p_answer.add_argument("--project", required=True)
     p_answer.add_argument("--call-id", required=True)
-    p_answer.add_argument("--answer", required=True)
-    p_answer.add_argument("--question-index", type=int, default=0)
+    p_answer.add_argument("--answer")
+    # Keep each raw index until the answer mode is known, then validate
+    # every legacy occurrence and use the last value, as argparse's store did.
+    p_answer.add_argument("--question-index", action="append")
+    p_answer.add_argument("--answer-item", action="append", metavar="INDEX=TEXT")
+    p_answer.add_argument("--answers-json", action="append", metavar="JSON")
     p_answer.add_argument("--watch", action="store_true")
     p_answer.add_argument("--round-id")
     p_answer.add_argument("--report-file", help="Optional report path for a standalone active --watch")
@@ -14991,7 +15048,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_answer.add_argument("--bridges-dir", default=argparse.SUPPRESS, metavar="DIR")
     p_answer.add_argument("--codex-home", default=argparse.SUPPRESS, metavar="DIR")
     p_answer.add_argument("--json", action="store_true")
-    p_answer.set_defaults(func=cmd_answer_question)
+    p_answer.set_defaults(func=cmd_answer_question, answer_usage_error=p_answer.error)
 
     return p
 

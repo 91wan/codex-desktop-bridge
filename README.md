@@ -162,11 +162,13 @@ Antigravity checks readiness, creates and binds the Desktop chat, dispatches Mar
     bridge gc --project example-project --older-than-days 30
     ```
 
-### Question cards in v2.5.0
+### Question cards
 
 Live `dispatch` and `watch` pause with exit `9` and a 🟡 sidebar badge when the watched turn has an unanswered question. The in-flight round and checkpoint remain available. Use `status --project PROJECT --json` to read `pending_questions`.
 
-Submit an async answer with `answer-question --project PROJECT --call-id CALL_ID --answer TEXT --watch --json`. A trusted optional `PostToolUse` hook can deliver the answer during the active turn. Answer blocking questions in Codex Desktop and use the receipt's watch command to resume. See the [optional question reply hook](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md#optional-posttooluse-question-reply).
+Submit an async answer with `answer-question --project PROJECT --call-id CALL_ID --answer TEXT --watch --json`. For several answers on the same card, repeat `--answer-item INDEX=TEXT` or pass `--answers-json '[{"question_index":0,"answer":"Yes"},{"question_index":1,"answer":"Option B"}]'`. The `question_pending.answer_command` template expands to one flag per question on multi-question cards. You can submit a subset, and the first accepted submission consumes the call.
+
+The optional trusted `PostToolUse` hook can deliver answers during the active turn. Multi-item delivery requires upgrading the separately copied `question_reply.py` using the hook setup instructions. An older hook yields `active_turn_file_only` for multi-item replies. When `delivery_mode` is `active_turn_hook`, Antigravity should immediately tell the user that Bridge injected the answer into the running turn. If the Desktop card is still visible, leave its options and **Send** alone. Wait for the turn to end or dismiss the card with **Skip** or **×**. Answer blocking questions in Desktop and resume with the receipt's watch command. See the [optional question reply hook](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md#optional-posttooluse-question-reply).
 
 ### Codex Defaults panel in Antigravity v2.6.0
 
@@ -409,11 +411,13 @@ Antigravity 会检查就绪状态，创建并绑定 Desktop 聊天、派发 Mark
     bridge gc --project example-project --older-than-days 30
     ```
 
-### v2.5.0 问题卡片
+### 问题卡片
 
 `dispatch` 和 `watch` 发现正在观察的轮次有待回答的问题时，以退出码 `9` 暂停，侧栏显示 🟡，并保留在途轮次和检查点。用 `status --project PROJECT --json` 查看 `pending_questions`。
 
-异步问题可用 `answer-question --project PROJECT --call-id CALL_ID --answer TEXT --watch --json` 提交回答。启用并信任选配的 `PostToolUse` hook 后，可在当前轮次内交付回答。阻塞式问题请在 Codex Desktop 回答，再按回执中的命令继续观察。[可选问题回复 hook](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md#optional-posttooluse-question-reply)
+异步问题可用 `answer-question --project PROJECT --call-id CALL_ID --answer TEXT --watch --json` 提交回答。同一卡片有多项要回答时，可重复使用 `--answer-item INDEX=TEXT`，也可传入 `--answers-json '[{"question_index":0,"answer":"同意"},{"question_index":1,"answer":"选项 B"}]'`。多问题卡片的 `question_pending.answer_command` 会为每项生成一个参数。可以只回答部分题目，首次接受提交后即视为该 call 已处理。
+
+启用并信任选配的 `PostToolUse` hook 后，可在当前轮次内交付回答。要在当前轮次内交付多项回答，请按安装说明升级单独复制的 `question_reply.py`。旧 hook 遇到多项回答时，Bridge 会返回 `active_turn_file_only`。当 `delivery_mode` 为 `active_turn_hook` 时，Antigravity 应立即告知用户，Bridge 已把回答注入正在运行的轮次。如果 Desktop 仍显示问题卡片，请不要点选项或 **Send**。可以等轮次结束，或点击 **Skip** 或 **×** 关闭卡片。阻塞式问题请在 Desktop 回答，再按回执中的命令继续观察。[可选问题回复 hook](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md#optional-posttooluse-question-reply)
 
 ### Antigravity 的 Codex 默认值面板（v2.6.0）
 
