@@ -63,13 +63,14 @@ const mutation = (status, snapshot, receipt = {}, isError = status !== "ok", rec
   },
 });
 
-async function panel(replies, hostContext = {}, capabilities = {}) {
+async function panel(replies, hostContext = {}, capabilities = {}, hostReplies = []) {
   const callbacks = {};
   const nodes = new Map();
   const calls = [];
   const sent = [];
   const timers = [];
   const shared = [];
+  const hostRequests = [];
   const documentElement = {};
   function id(key) {
     if (!nodes.has(key)) nodes.set(key, new Element());
@@ -83,6 +84,13 @@ async function panel(replies, hostContext = {}, capabilities = {}) {
     getHostContext() { return hostContext; }
     getHostCapabilities() { return capabilities; }
     async updateModelContext(data) { shared.push(data); }
+    async request(message, schema) {
+      hostRequests.push(JSON.parse(JSON.stringify(message)));
+      assert.ok(hostReplies.length, "unexpected host request");
+      const reply = hostReplies.shift();
+      if (reply instanceof Error) throw reply;
+      return schema.parse(reply);
+    }
     async callServerTool({ name, arguments: args }) {
       calls.push(name);
       sent.push(JSON.parse(JSON.stringify(args)));
@@ -97,6 +105,7 @@ async function panel(replies, hostContext = {}, capabilities = {}) {
       querySelectorAll: (selector) => selector === "[data-label]" ? [id("refresh"), id("share")] : [],
     },
     Option: class { constructor(label, value) { this.textContent = label; this.value = value; } },
+    URL,
     setTimeout: (callback) => timers.push(callback),
   });
   const names = ["App", "applyDocumentTheme", "applyHostStyleVariables", "applyHostFonts"];
@@ -105,11 +114,27 @@ async function panel(replies, hostContext = {}, capabilities = {}) {
   }, { context });
   const module = new vm.SourceTextModule(source, { context });
   const i18n = new vm.SourceTextModule(translations, { context });
-  await module.link((specifier) => specifier === "./i18n.js" ? i18n : sdk);
+  const zod = new vm.SyntheticModule(["z"], function () {
+    this.setExport("z", {
+      boolean: () => ({ optional: () => true }),
+      object: (shape) => ({
+        passthrough: () => ({
+          parse(reply) {
+            assert.equal(shape.isError, true);
+            assert.ok(reply && typeof reply === "object" && !Array.isArray(reply));
+            assert.ok(reply.isError === undefined || typeof reply.isError === "boolean");
+            return reply;
+          },
+        }),
+      }),
+    });
+  }, { context });
+  const imports = { "./i18n.js": i18n, "@modelcontextprotocol/ext-apps/app-with-deps": sdk, zod };
+  await module.link((specifier) => imports[specifier]);
   await module.evaluate();
   await settle();
   return {
-    calls, id, sent, shared, documentElement, callbacks,
+    calls, id, sent, shared, hostRequests, documentElement, callbacks,
     receive: callbacks.toolresult,
     async fallback() {
       for (const callback of timers.splice(0)) callback();
@@ -358,6 +383,9 @@ test("compact provenance and catalog labels leave the shared summary intact", as
     ["model", "thinking", "default_profile"].forEach(assertBadge);
     await view.id("share").listeners.click();
     assert.equal(view.shared[0].content[0].text, summary.join("\n"));
+    assert.deepEqual(JSON.parse(JSON.stringify(view.shared[0].content[0]._meta)), {
+      "com.google.antigravity/ui": { label: locale === "en" ? "Codex Defaults" : "Codex 默认设置" },
+    });
 
     await view.id("refresh").listeners.click();
     const offlineLabel = locale === "en" ? "Offline" : "离线";
@@ -366,6 +394,62 @@ test("compact provenance and catalog labels leave the shared summary intact", as
     assert.equal(catalog.attributes["aria-label"], offlineLabel);
     assertBadge("model", 3);
   }
+});
+
+test("only a verified local profile in a conversation can open the side pane", async () => {
+  const data = verified();
+  const uri = "file:///demo%20runtime/profiles/workflow.md";
+  const entry = (name, file_uri, source = "custom", valid = true) => ({
+    name, file_uri, source, valid, inline_directive: null, error: valid ? null : "Invalid profile",
+  });
+  data.profiles = [
+    entry("default", null, "builtin"), entry("workflow", uri), entry("builtin", uri, "builtin"),
+    entry("invalid", uri, "custom", false), entry("remote", "file://example.test/workflow.md"),
+    entry("malformed", "file:///bad%ZZ.md"), entry("web", "https://example.test/workflow.md"),
+    entry("missing", null), entry("nonprofile", "file:///demo%20runtime/config.json"),
+  ];
+  const unsupported = Object.assign(new Error("Method not found"), { code: -32601 });
+  const badResponse = new Error("Host failed");
+  const view = await panel([], {}, { updateModelContext: {} }, [{ isError: true }, badResponse, { opened: true }, unsupported]);
+  view.receive(read(data));
+  await view.fallback();
+  const open = view.id("open-profile");
+  const select = (name) => view.id("default_profile").listeners.change({
+    target: { value: name ? "profile:" + name : "" },
+  });
+  assert.equal(open.hidden, true);
+  for (const name of ["builtin", "invalid", "remote", "malformed", "web", "missing", "nonprofile"]) {
+    select(name);
+    assert.equal(open.hidden, true, name);
+    await open.listeners.click();
+  }
+  assert.equal(view.hostRequests.length, 0);
+  select("workflow");
+  assert.equal(open.hidden, false);
+  assert.equal(view.id("save").disabled, false);
+  const request = { method: "com.google.antigravity/toggle-aux-pane", params: { tabType: "fileView", uri } };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await open.listeners.click();
+    assert.match(view.id("status").textContent, /Could not open/);
+    assert.equal(view.id("error").textContent, "");
+    assert.equal(open.hidden, false);
+    assert.equal(view.id("save").disabled, false);
+  }
+  await open.listeners.click();
+  assert.equal(view.id("status").textContent, "");
+  await open.listeners.click();
+  assert.match(view.id("status").textContent, /cannot open/);
+  assert.equal(view.id("save").disabled, false);
+  select("");
+  select("workflow");
+  assert.equal(open.hidden, true);
+  await open.listeners.click();
+  assert.deepEqual(view.hostRequests, [request, request, request, request]);
+
+  const global = await panel([], {}, {});
+  global.receive(read({ ...data, bridge_defaults: { ...data.bridge_defaults, default_profile: "workflow" } }));
+  await global.fallback();
+  assert.equal(global.id("open-profile").hidden, true);
 });
 
 function localeReceipt(preference, overrides = {}) {

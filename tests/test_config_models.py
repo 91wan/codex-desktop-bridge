@@ -609,8 +609,9 @@ class ConfigModelsTests(unittest.TestCase):
                                                         "default_profile": "default", **NEW_DEFAULTS})
         launch, *requests = self.records()
         args = launch["argv"]
-        self.assertEqual(args[::2], ["-c", "-c", "-c", "-c", "app-server"])
-        self.assertEqual(args[1:7:2], ["approval_policy=never", "features.plugins=false", "project_root_markers=[]"])
+        self.assertEqual(args[:2], ["--disable", "plugins"])
+        self.assertEqual(args[2::2], ["-c", "-c", "-c", "app-server"])
+        self.assertEqual(args[3:7:2], ["approval_policy=never", "project_root_markers=[]"])
         self.assert_catalog_project_isolation(args[7], launch["cwd"], tempfile.gettempdir())
         self.assertEqual(args[-1], "--stdio")
         self.assertEqual(launch["home"], str(self.home))

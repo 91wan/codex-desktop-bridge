@@ -850,7 +850,7 @@ class RuntimeStateTests(unittest.TestCase):
         rdir = self.round(project, "pending", phase="queued")
         sidecar = rdir / "dispatch.json"
         sentinels = ("fixture-terminal-provider-text", "fixture-checkpoint-pending-text", "fixture-prefix-pending-text",
-                     "fixture-observation-text")
+                     "fixture-observation-text", "fixture-telemetry-pending-text")
 
         def failure(message):
             return {"type": "event_msg", "payload": {"type": "turn_aborted", "turn_id": "ours",
@@ -860,6 +860,13 @@ class RuntimeStateTests(unittest.TestCase):
                   "pre_pending_null_aborts": [{"candidates": ["ours"], "event": failure(sentinels[2])}],
                   "checkpoint": {"offset": 200, "target_turn_id": "ours", "terminal_event": failure(sentinels[0]),
                                  "pending_null_aborts": [{"candidates": ["ours"], "event": failure(sentinels[1])}],
+                                 "telemetry_history_v1": {
+                                     "active": ["ours"],
+                                     "pending": [{"candidates": ["ours"], "event": failure(sentinels[4])}],
+                                     "next_anonymous": 0, "prefix_complete": True,
+                                 },
+                                 "turn_client_ids": {"ours": {"unexpected": "checkpoint-field"}},
+                                 "terminal_client_turn_id": {"unexpected": "terminal-field"},
                                  "terminal_observation_v1": {"abort_error": sentinels[3]}}}
         bridge._write_json_atomic(sidecar, record)
         state_path = project / "state.json"
@@ -880,6 +887,9 @@ class RuntimeStateTests(unittest.TestCase):
             self.assertIsNone(checkpoint["pending_null_aborts"][0]["event"]["payload"]["error"])
             self.assertIsNone(dispatch["pre_pending_null_aborts"][0]["event"]["payload"]["error"])
             self.assertNotIn("terminal_observation_v1", checkpoint)
+            self.assertNotIn("telemetry_history_v1", checkpoint)
+            self.assertNotIn("turn_client_ids", checkpoint)
+            self.assertNotIn("terminal_client_turn_id", checkpoint)
         self.assertEqual(self.footprint(project), before)
 
         result = {"project": "alpha", "round_id": rdir.name, "run_token": record["run_token"], "dispatch_seq": 3,

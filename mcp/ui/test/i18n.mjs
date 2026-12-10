@@ -26,6 +26,15 @@ test("both dictionaries cover all labels in the template and use identical place
   }
 });
 
+test("the localized profile opener follows the disclosure summary", async () => {
+  const template = await readFile(new URL("../src/index.html", import.meta.url), "utf8");
+  const disclosure = template.match(/<details id="directive-preview">([\s\S]*?)<\/details>/)?.[1];
+  assert.match(disclosure, /<\/summary>\s*<button id="open-profile" type="button" data-text="openProfileFile" hidden>/);
+  assert.match(template, /id="status" class="banner" role="status"/);
+  assert.equal(messages.en.openProfileFile, "Open file");
+  assert.equal(messages["zh-CN"].openProfileFile, "在侧栏打开文件");
+});
+
 test("durations remain concise and automatic reminders are translated", () => {
   for (const [seconds, expected] of [[14400, "4h"], [7200, "2h"], [5400, "90m"], [75, "75s"], [null, "自动"]]) {
     assert.equal(formatDuration("zh-CN", seconds), expected);

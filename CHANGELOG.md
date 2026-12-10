@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.7.2
+
+- Accept newer Codex PreToolUse metadata and encrypted collaboration spawns with readable role names. Check Reviewer quotas without recording review-only calls.
+- Disable plugins with the Codex CLI flag and report drift in configured Bridge hook copies.
+- Localize the shared defaults pill and open valid custom profiles in the Antigravity side pane.
+- Diagnose and reconcile stale sidebar badge leases. Include client turn IDs in live status and terminal receipts when the rollout supplies consistent attribution.
+
 ## v2.7.1
 
 - Replace the optional PreToolUse Reviewer quota's rollout scan with the Route A exclusive-lock counter. Code Mode and top-level calls share the per-turn quota, and repeating an admitted tool-use ID leaves the count unchanged.

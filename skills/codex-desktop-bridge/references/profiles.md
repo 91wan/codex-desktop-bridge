@@ -22,7 +22,7 @@ Copy this example to `team-review.md` and fill in the role placeholders for your
 
 - Planner (<planner-model>) reads the task and identifies the implementation and acceptance checks.
 - Coder (<coder-model>) is the sole writer and runs the targeted checks on the candidate.
-- Reviewer (<reviewer-model>) independently reviews the exact candidate and records findings.
+- Reviewer (<reviewer-model>) independently reviews the exact candidate and records findings. Start the spawn message with `[ROLE: REVIEWER]`. For Codex collaboration calls that encrypt the message, use a readable task name such as `reviewer_check` so the optional Reviewer quota can recognize the role.
 - Record the candidate identity, check results, and unresolved findings in the round report.
 ```
 

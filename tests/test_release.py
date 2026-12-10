@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import stat
@@ -166,7 +167,7 @@ class ReleaseLayoutTests(unittest.TestCase):
             manifest["description"],
             "Orchestrate and review tasks in live Codex Desktop chats from Antigravity via codex queue and macOS kqueue.",
         )
-        self.assertEqual(manifest["version"], "2.7.1")
+        self.assertEqual(manifest["version"], "2.7.2")
         self.assertEqual(manifest["author"], {"name": "91wan", "url": "https://github.com/91wan"})
         self.assertEqual(manifest["homepage"], PROJECT_URL)
         self.assertEqual(manifest["repository"], PROJECT_URL)
@@ -370,7 +371,7 @@ class ReleaseLayoutTests(unittest.TestCase):
                     )
                     self.assertEqual(run.returncode, 0, run.stderr)
                 wheel, = wheels.glob("*.whl")
-                self.assertTrue(wheel.name.startswith("codex_desktop_bridge-2.7.1-"))
+                self.assertTrue(wheel.name.startswith("codex_desktop_bridge-2.7.2-"))
                 with zipfile.ZipFile(wheel) as archive:
                     metadata, = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
                     self.assertIn(f"Version: {manifest['version']}", archive.read(metadata).decode("utf-8").splitlines())
@@ -513,7 +514,7 @@ class InstallerTests(unittest.TestCase):
                         result = self.install()
                         self.assertEqual(result.returncode, 0, result.stderr)
                         data = json.loads((self.target / "plugin.json").read_bytes())
-                        self.assertEqual(data["version"], "2.7.1")
+                        self.assertEqual(data["version"], "2.7.2")
                         self.assertIs(data["disabled"], True)
                         self.assertEqual({p.relative_to(self.target) for p in self.target.rglob("*") if p.is_file()},
                                          PLUGIN_FILES)
@@ -573,7 +574,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual((self.target / PROFILES_GUIDE).exists(), PROFILES_GUIDE in fixture_files)
         installed_bridge = self.target / SKILL_PATH / "bridge.py"
         prior = f'BRIDGE_VERSION = "{version}"'.encode()
-        installed_bridge.write_bytes(installed_bridge.read_bytes().replace(b'BRIDGE_VERSION = "2.7.1"', prior))
+        installed_bridge.write_bytes(installed_bridge.read_bytes().replace(b'BRIDGE_VERSION = "2.7.2"', prior))
         self.assertIn(prior, installed_bridge.read_bytes())
         policy = self.target / HOOK_DIR / "guard-policy.example.json"
         original_policy = json.loads(policy.read_bytes())
@@ -588,7 +589,7 @@ class InstallerTests(unittest.TestCase):
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
         manifest = json.loads((self.target / "plugin.json").read_bytes())
-        self.assertEqual(manifest["version"], "2.7.1")
+        self.assertEqual(manifest["version"], "2.7.2")
         self.assertIs(manifest["disabled"], True)
         self.assertEqual({p.relative_to(self.target) for p in self.target.rglob("*") if p.is_file()}, PLUGIN_FILES)
         for path in PLUGIN_FILES - {Path("plugin.json")}:
@@ -788,7 +789,7 @@ class InstallerTests(unittest.TestCase):
         self.fixture_layout(old_source, "2.2.6", HISTORICAL_PLUGIN_FILES)
         denied = self.install("--source", str(old_source))
         self.assertNotEqual(denied.returncode, 0)
-        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.7.1")
+        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.7.2")
 
     def test_historical_installer_refuses_direct_copy_downgrade(self):
         previous = subprocess.run(["git", "show", f"{PREVIOUS_RELEASE}:scripts/install.sh"], cwd=ROOT, capture_output=True)
@@ -808,7 +809,7 @@ class InstallerTests(unittest.TestCase):
         blocked = downgrade()
         self.assertNotEqual(blocked.returncode, 0)
         self.assertIn("Unexpected or missing files", blocked.stderr)
-        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.7.1")
+        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.7.2")
         self.assertEqual(self.install("--uninstall").returncode, 0)
         installed = downgrade()
         self.assertEqual(installed.returncode, 0, installed.stderr)
@@ -1096,7 +1097,7 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(err.getvalue(), "")
         result = json.loads(out.getvalue())
         self.assertEqual(set(result), {"checks", "ready_for", "exit_code", "plugin_version", "default_model",
-                                       "selected_cli_source", "selected_cli_version"})
+                                       "selected_cli_source", "selected_cli_version", "hooks_outdated"})
         self.assertEqual(result["plugin_version"], bridge.BRIDGE_VERSION)
         self.assertIsInstance(result["ready_for"]["direct_self_archive"], bool)
         self.assertEqual(result["exit_code"], code)
@@ -1146,6 +1147,8 @@ class DoctorTests(unittest.TestCase):
         result, checks = self.doctor()
         self.assertEqual((result["selected_cli_source"], result["selected_cli_version"]), ("desktop_bundle", "0.180.0"))
         self.assertEqual(result["exit_code"], 0)
+        self.assertEqual(result["hooks_outdated"], [])
+        self.assertNotIn("hooks_outdated", checks)
         self.assertTrue(result["ready_for"]["dispatch"])
         self.assertTrue(result["ready_for"]["projects"])
         self.assertTrue(result["ready_for"]["new_task"])
@@ -1156,6 +1159,32 @@ class DoctorTests(unittest.TestCase):
         self.assertTrue(checks["path_cli"]["hint"])
         self.assertFalse(self.runtime.exists())
         self.assertEqual({path.name: path.read_bytes() for path in self.codex.iterdir()}, before)
+
+    def test_doctor_hook_drift_and_stale_badges_leave_readiness_and_files_unchanged(self):
+        _write_fixture_cli(self.apps[0] / BUNDLED_CLI)
+        self.seed_state()
+        self.seed_queue()
+        baseline, _ = self.doctor()
+        guard = self.codex / "guard.py"
+        guard.write_text("# Earlier fixture copy")
+        config = self.codex / "hooks.json"
+        config.write_text(json.dumps({"hooks": {"PreToolUse": [{"hooks": [
+            {"type": "command", "command": shlex.join(["python3", str(guard)])},
+        ]}]}}))
+        folder = self.runtime / ".sidebar_badges"
+        folder.mkdir(parents=True)
+        lease = folder / ("a" * 64 + ".json")
+        lease.write_text("{}")
+        before = {path: path.read_bytes() for path in (guard, config, lease)}
+        current, checks = self.doctor()
+        self.assertEqual(current["ready_for"], baseline["ready_for"])
+        self.assertEqual(current["exit_code"], baseline["exit_code"])
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        self.assertEqual(list(folder.iterdir()), [lease])
+        self.assertEqual(current["hooks_outdated"][0]["status"], "outdated")
+        self.assertEqual(checks["hooks_outdated"]["status"], "warning")
+        self.assertEqual(checks["sidebar_badges"]["status"], "warning")
+        self.assertIn("reconcile --all --apply", checks["sidebar_badges"]["hint"])
 
     def test_doctor_reports_catalog_columns_without_advertising_deferred_commands(self):
         _write_fixture_cli(self.bin / "codex")
@@ -1191,6 +1220,8 @@ class DoctorTests(unittest.TestCase):
         result, checks = self.doctor(CODEX_BRIDGE_BIN=str(good))
         self.assertEqual(result["selected_cli_source"], "env")
         self.assertEqual(result["exit_code"], 0)
+        self.assertEqual(result["hooks_outdated"], [])
+        self.assertNotIn("hooks_outdated", checks)
         self.assertTrue(result["ready_for"]["dispatch"])
         self.assertIn("CODEX_BRIDGE_BIN", checks["codex_cli"]["detail"] + checks["codex_cli"]["hint"])
         self.assertFalse(self.runtime.exists())

@@ -229,6 +229,126 @@ class ActiveTurnTests(LiveWatchFixture):
         self.result(self.watch("--attach-active"), 1, json_output=False)
         self.assertFalse((self.runtime / ".sidebar_badges").exists())
 
+    def test_live_status_and_attach_watch_project_client_turn_id(self):
+        for turn, begin, end, expected_status, expected_id in (
+            ("fixture-open", "fixture-client", "fixture-client", "task_complete", "fixture-client"),
+            (None, "anonymous-client", None, "task_complete", "anonymous-client"),
+            (None, "anonymous-client", None, "turn_aborted", "anonymous-client"),
+            (None, "anonymous-client", "different-client", "turn_aborted", None),
+        ):
+            with self.subTest(turn=turn, status=expected_status, terminal_id=end):
+                self.append(event("turn_started", turn, START, turn_attribution={"clientTurnId": begin}))
+                active = self.status()
+                self.assertEqual(active["active_client_turn_id"], begin)
+                self.assertEqual(active["active_turn_id"], turn)
+                follower, state = bridge._open_active_turn_watch(self.rollout, self.home, "fixture-thread")
+                with contextlib.closing(follower):
+                    terminal = "turn_complete" if expected_status == "task_complete" else "turn_aborted"
+                    self.append(event(terminal, turn, END, clientTurnId=end))
+                    self.assertEqual(follower.wait_for_terminal(state, 1, 0), expected_status)
+                result = bridge.build_result_summary(
+                    project="fixture", thread_id="fixture-thread", rollout_path=self.rollout, mode="watch",
+                    round_id=None, dispatch_seq=None, status=expected_status, watch_state=state, task_path=None,
+                    report_path=None, report_before_meta=None, git_snapshot={}, watch_elapsed_sec=0,
+                )
+                self.assertEqual((result["turn_id"], result["client_turn_id"]), (turn, expected_id))
+                self.assertIsNone(self.status()["active_client_turn_id"])
+
+    def test_plain_watch_merges_anonymous_opening_and_terminal_client_ids(self):
+        cases = (
+            ("turn_complete", "task_complete", 0, {}, "opening-client"),
+            ("turn_complete", "task_complete", 0, {"clientTurnId": "other-client"}, None),
+            ("turn_aborted", "turn_aborted", 4, {}, "opening-client"),
+            ("turn_aborted", "turn_aborted", 4, {"clientTurnId": "other-client"}, None),
+        )
+        for terminal, status, code, fields, expected_id in cases:
+            for opening_in_prefix in (False, True):
+                with self.subTest(terminal=terminal, fields=fields, opening_in_prefix=opening_in_prefix):
+                    offset = self.rollout.stat().st_size
+                    self.append(event("turn_started", None, START, turn_attribution={"clientTurnId": "opening-client"}))
+                    if opening_in_prefix:
+                        offset = self.rollout.stat().st_size
+                    self.append(event(terminal, None, END, **fields))
+                    flags = ("--no-question-pause",) if opening_in_prefix else ()
+                    result = self.result(self.watch("--from-offset", str(offset), *flags, timeout="0"), code)
+                    self.assertEqual((result["status"], result["turn_id"], result["client_turn_id"]),
+                                     (status, None, expected_id))
+
+    def test_plain_watch_anonymous_attribution_respects_parallel_openings(self):
+        offset = self.rollout.stat().st_size
+        self.append(event("task_started", None, START, client_turn_id="first-client"),
+                    event("task_started", None, START, client_turn_id="second-client"),
+                    event("task_complete", None, END, client_turn_id="terminal-client"))
+        result = self.result(self.watch("--from-offset", str(offset), timeout="0"))
+        self.assertEqual((result["status"], result["client_turn_id"]), ("task_complete", "terminal-client"))
+        self.append(event("task_complete", None, END))
+
+        offset = self.rollout.stat().st_size
+        self.append(event("task_started", None, START, client_turn_id="anonymous-client"),
+                    event("task_started", "keyed", START, client_turn_id="keyed-client"),
+                    event("task_complete", None, END))
+        result = self.result(self.watch("--from-offset", str(offset), timeout="0"))
+        self.assertEqual((result["status"], result["client_turn_id"]), ("task_complete", "anonymous-client"))
+        self.append(event("task_complete", "keyed", END))
+
+        for fields, expected_id in (
+            ({}, None),
+            ({"clientTurnId": None}, None),
+            ({"clientTurnId": "terminal-client"}, "terminal-client"),
+            ({"client_turn_id": "terminal-client", "turn_attribution": {"clientTurnId": "conflicting-client"}}, None),
+        ):
+            with self.subTest(terminal_fields=fields):
+                offset = self.rollout.stat().st_size
+                self.append(event("task_started", None, START, client_turn_id="anonymous-client"),
+                            event("task_started", "parallel", START, client_turn_id="keyed-client"),
+                            event("turn_aborted", None, END, **fields))
+                result = self.result(self.watch("--from-offset", str(offset), timeout="0"), 4)
+                self.assertEqual((result["status"], result["turn_id"], result["client_turn_id"]),
+                                 ("turn_aborted", None, expected_id))
+            self.append(event("task_complete", "parallel", END))
+
+        offset = self.rollout.stat().st_size
+        self.append(event("task_started", "sole", START, client_turn_id="keyed-client"),
+                    event("turn_aborted", None, END))
+        result = self.result(self.watch("--from-offset", str(offset), timeout="0"), 4)
+        self.assertEqual((result["status"], result["turn_id"], result["client_turn_id"]),
+                         ("turn_aborted", None, "keyed-client"))
+
+    def test_dispatch_unkeyed_abort_client_turn_id_respects_parallel_anonymous_opening(self):
+        header = self.rollout.read_bytes()
+        for label, with_anonymous, terminal, expected_code, expected_status, expected_id in (
+            ("sole keyed opening merges on unkeyed abort", False, event("turn_aborted", None, END),
+             4, "turn_aborted", "own-client"),
+            ("parallel anonymous opening leaves unkeyed abort without terminal id as None", True,
+             event("turn_aborted", None, END), 4, "turn_aborted", None),
+            ("parallel anonymous opening preserves terminal clientTurnId on unkeyed abort", True,
+             event("turn_aborted", None, END, clientTurnId="terminal-client"), 4, "turn_aborted", "terminal-client"),
+            ("parallel anonymous opening still merges explicit keyed completion", True,
+             event("task_complete", "queued", END), 0, "task_complete", "own-client"),
+        ):
+            with self.subTest(case=label):
+                self.rollout.write_bytes(header)
+                self.fixture_queue()
+                queue_script = self.base / "queue.py"
+                extra = ([event("task_started", None, START, clientTurnId="anonymous-client")]
+                         if with_anonymous else []) + [terminal]
+                queue_script.write_text(
+                    queue_script.read_text(encoding="utf-8")
+                    .replace('"type": "task_started", "turn_id": "queued"',
+                             '"type": "task_started", "turn_id": "queued", "client_turn_id": "own-client"')
+                    .replace('print(f"Queued',
+                             f'with open(os.environ["FIXTURE_ROLLOUT"], "a", encoding="utf-8") as extra_out:\n'
+                             f'    for item in {extra!r}: extra_out.write(json.dumps(item) + "\\n")\n'
+                             'print(f"Queued'),
+                    encoding="utf-8",
+                )
+                receipt = self.result(self.dispatch("--timeout", "2"), expected_code)
+                saved = json.loads((Path(receipt["task_path"]).parent / "result.json").read_bytes())
+                self.assertEqual((receipt["status"], receipt["turn_id"], receipt["client_turn_id"]),
+                                 (expected_status, "queued", expected_id))
+                self.assertEqual((saved["status"], saved["turn_id"], saved["client_turn_id"]),
+                                 (expected_status, "queued", expected_id))
+
     def test_no_open_turn_and_conflicting_flags(self):
         _, stderr = self.result(self.watch("--attach-active"), 1, json_output=False)
         self.assertIn("No active open turn", stderr)
@@ -812,14 +932,18 @@ class SidebarBadgeTests(LiveWatchFixture):
         base_title = "  Fixture title  "
         dispatched = self.dispatch("--timeout", "5")
         self.wait_for_title(RUNNING + base_title)
-        self.append(event("task_complete", "queued", END))
-        self.assertEqual(self.result(dispatched)["turn_id"], "queued")
+        self.append(event("task_complete", "queued", END, client_turn_id="dispatch-client"))
+        result = self.result(dispatched)
+        self.assertEqual((result["turn_id"], result["client_turn_id"]), ("queued", "dispatch-client"))
+        self.assertEqual(json.loads((self.round_dir / "result.json").read_bytes())["client_turn_id"], "dispatch-client")
         self.assertEqual(self.server.title, base_title)
 
         watched = self.watch()
         self.wait_for_title(RUNNING + base_title)
-        self.append(event("task_complete", "later", END))
-        self.assertEqual(self.result(watched)["turn_id"], "later")
+        self.append(event("task_started", "later", START, turn_attribution={"client_turn_id": "watch-client"}),
+                    event("task_complete", "later", END))
+        result = self.result(watched)
+        self.assertEqual((result["turn_id"], result["client_turn_id"]), ("later", "watch-client"))
         self.assertEqual(self.server.updates, [RUNNING + base_title, base_title] * 2)
         self.assertEqual(proxy.requests, [])
         for method, headers, body in self.server.requests:
@@ -917,7 +1041,7 @@ class SidebarBadgeTests(LiveWatchFixture):
                 child.send_signal(sig)
                 self.assertEqual(self.result(child, 128 + sig, json_output=False), ("", ""))
                 self.assertEqual(self.server.title, "Fixture title")
-                self.assertEqual(json.loads(self.lease_path.read_text()), {})
+                self.assertFalse(self.lease_path.exists())
 
     def test_sigterm_during_cleanup_clears_instead_of_leaving_green_or_red(self):
         cleanup_get = threading.Event()
@@ -945,7 +1069,7 @@ class SidebarBadgeTests(LiveWatchFixture):
         self.assertEqual(stderr, "")
         self.assertEqual(json.loads(stdout)["status"], "turn_aborted")
         self.assertEqual(self.server.updates, [RUNNING + "Fixture title", "Fixture title"])
-        self.assertEqual(json.loads(self.lease_path.read_text()), {})
+        self.assertFalse(self.lease_path.exists())
 
     def test_slow_sidebar_does_not_hold_up_timeout_receipt(self):
         request_seen = threading.Event()
@@ -971,6 +1095,34 @@ class SidebarBadgeTests(LiveWatchFixture):
                 allow_reply.set()
         self.assertEqual(self.server.updates, [])
 
+    def test_lease_orphan_classification_preserves_detached_and_unverified_watchers(self):
+        cases = (
+            (100, {100}, b"1", False, False),
+            (100, set(), b"1", True, False),
+            ({"pid": 100, "ppid": 1}, set(), b"1", True, False),
+            ({"pid": 100, "ppid": 101}, set(), b"1", True, False),
+            ({"pid": 100, "ppid": 101}, {101}, b"1", False, True),
+            ({"pid": 100, "ppid": 101}, {101}, b"102", True, True),
+            ({"pid": 100, "ppid": 101}, {101}, b"", True, True),
+            ({"pid": 100, "ppid": 101}, {101}, subprocess.TimeoutExpired("/bin/ps", 1), True, True),
+        )
+        for entry, missing, parent, alive, ps_expected in cases:
+            with self.subTest(entry=entry, missing=missing, parent=parent):
+                def kill(pid, sig):
+                    self.assertEqual(sig, 0)
+                    if pid in missing:
+                        raise ProcessLookupError
+
+                ps = mock.Mock(side_effect=parent) if isinstance(parent, Exception) else mock.Mock(
+                    return_value=subprocess.CompletedProcess([], 0, parent))
+                with mock.patch.object(bridge.os, "kill", side_effect=kill), mock.patch.object(bridge.subprocess, "run", ps):
+                    self.assertIs(bridge._is_lease_alive(entry), alive)
+                if ps_expected:
+                    ps.assert_called_once_with(["/bin/ps", "-o", "ppid=", "-p", "100"],
+                                               capture_output=True, check=True, timeout=1.0)
+                else:
+                    ps.assert_not_called()
+
     def test_two_watchers_and_a_dead_pid(self):
         self.lease_path.parent.mkdir()
         exited = subprocess.Popen(["/usr/bin/true"])
@@ -982,13 +1134,15 @@ class SidebarBadgeTests(LiveWatchFixture):
         self.append(event("turn_started", "second", START))
         second = self.watch("--attach-active")
         self.wait_for_get(3)  # The second watcher registered before performing its initial Get.
-        self.assertEqual(set(json.loads(self.lease_path.read_text()).values()), {first.pid, second.pid})
+        entries = json.loads(self.lease_path.read_text()).values()
+        self.assertCountEqual(entries, [{"pid": first.pid, "ppid": os.getpid()}, {"pid": second.pid, "ppid": os.getpid()}])
         self.append(event("task_complete", "first", END, error=POLICY_ERROR))
         self.assertEqual(self.result(first, 8)["turn_id"], "first")
         self.assertEqual(self.server.title, RUNNING + "Fixture title")
-        self.assertEqual(list(json.loads(self.lease_path.read_text()).values()), [second.pid])
+        self.assertEqual(list(json.loads(self.lease_path.read_text()).values()), [{"pid": second.pid, "ppid": os.getpid()}])
         self.append(event("task_complete", "second", END))
         self.assertEqual(self.result(second)["turn_id"], "second")
+        self.assertFalse(self.lease_path.exists())
         self.assertEqual(self.server.updates, [RUNNING + "Fixture title", "Fixture title"])
 
     def test_untitled_skips_updates(self):

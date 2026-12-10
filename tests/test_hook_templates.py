@@ -164,6 +164,49 @@ class HookTemplateTests(unittest.TestCase):
         self.assertEqual((state_path.stat().st_ino, state_path.stat().st_mtime_ns),
                          (before.st_ino, before.st_mtime_ns))
 
+    def test_encrypted_collaboration_uses_readable_roles_and_shared_quota(self):
+        self.reviewer_policy(limit=1)
+        opaque = "gAAAAA" + "Z" * 96 + "=="
+        for args, code, reason in (
+            ({"message": opaque, "task_name": "coder"}, 0, b""),
+            ({"task_name": "fix_review_bug"}, 0, b""),
+            ({"message": opaque}, 2, LOOP_UNVERIFIED),
+            ({"message": None, "task_name": " "}, 2, LOOP_UNVERIFIED),
+            ({"message": opaque, "task_name": opaque}, 2, LOOP_UNVERIFIED),
+            ({"message": True, "task_name": "reviewer"}, 2, LOOP_UNVERIFIED),
+            ({"message": "[ROLE: REVIEWER]", "task_name": 1}, 2, LOOP_UNVERIFIED),
+        ):
+            with self.subTest(args=args):
+                self.check_reviewer(code, reason, name="collaborationspawn_agent", tool_input=args)
+                self.assertFalse(self.state_dir.exists())
+        self.check_reviewer(name="collaborationspawn_agent", tool_input={"message": opaque, "task_name": "reviewer_check"})
+        for role in ("reviewer", "reviewer_1", "reviewer2", "reviewer-check", "/root/reviewer",
+                     "[ROLE: REVIEWER]", "independent_reviewer"):
+            with self.subTest(role=role):
+                self.check_reviewer(2, LOOP_LIMIT, name="collaborationspawn_agent",
+                                    tool_input={"message": opaque, "task_name": role})
+        self.check_reviewer(2, LOOP_LIMIT, tool_input={"message": "[ROLE: REVIEWER]", "task_name": "coder"})
+
+    def test_review_only_checks_quota_without_writing(self):
+        self.reviewer_policy()
+        self.check_reviewer(review_only=True)
+        self.assertFalse(self.state_dir.exists())
+        self.state_dir.mkdir(mode=0o700)
+        self.check_reviewer(review_only=True)
+        self.assertEqual(list(self.state_dir.iterdir()), [])
+        self.check_reviewer(tool_use_id="first")
+        state, lock = self.reviewer_paths()
+        before = [(path.read_bytes(), path.stat().st_mtime_ns) for path in (state, lock)]
+        self.check_reviewer(review_only=True, tool_use_id="second")
+        self.assertEqual([(path.read_bytes(), path.stat().st_mtime_ns) for path in (state, lock)], before)
+        self.check_reviewer(tool_use_id="second")
+        before = [(path.read_bytes(), path.stat().st_mtime_ns) for path in (state, lock)]
+        self.check_reviewer(review_only=True, tool_use_id="first")
+        self.check_reviewer(2, LOOP_LIMIT, review_only=True, tool_use_id="third")
+        self.assertEqual([(path.read_bytes(), path.stat().st_mtime_ns) for path in (state, lock)], before)
+        self.check_reviewer(review_only=True, session_id="new-session")
+        self.assertEqual(set(self.state_dir.iterdir()), {state, lock})
+
     def test_reviewer_turn_and_session_isolation(self):
         self.reviewer_policy(limit=1)
         self.check_reviewer(tool_use_id="call_shared")
@@ -319,13 +362,25 @@ class HookTemplateTests(unittest.TestCase):
             self.assertFalse(state_path.exists())
         self.check_reviewer()
 
-    def test_parent_tool_use_id_is_optional_nullable_metadata(self):
+    def test_pretooluse_metadata_is_typed_and_forward_compatible(self):
         self.reviewer_policy()
         event = self.event(STATIC, {})
-        for parent in ("exec-parent", None):
-            self.check(0, raw_input=json.dumps(event | {"parent_tool_use_id": parent}).encode())
-        for fields in ({"parent_tool_use_id": 1}, {"unknown": None}, {"model": None}, {"permission_mode": None}):
-            self.check(1, b"guard.invalid_or_unavailable", raw_input=json.dumps(event | fields).encode())
+        valid = {"transcript_path": "fixture", "agent_id": "agent", "agent_type": None,
+                 "parent_tool_use_id": "exec-parent", "workspace_cwd": str(self.root),
+                 "tool_target_is_remote": False, "review_only": True, "workspace_roots": [str(self.root)],
+                 "future_field": {"list": [1, "fixture"]}}
+        self.check(0, raw_input=json.dumps(event | valid).encode())
+        nullable = ("transcript_path", "agent_id", "agent_type", "parent_tool_use_id", "workspace_cwd",
+                    "tool_target_is_remote", "workspace_roots")
+        self.check(0, raw_input=json.dumps(event | dict.fromkeys(nullable)).encode())
+        invalid = {**dict.fromkeys(nullable, 1), "model": None, "permission_mode": None, "review_only": 0}
+        for key, value in (*invalid.items(), ("workspace_roots", ["fixture", 1]), ("review_only", None)):
+            with self.subTest(key=key, value=value):
+                self.check(1, b"guard.invalid_or_unavailable", raw_input=json.dumps(event | {key: value}).encode())
+        for key in ("hook_event_name", "session_id", "turn_id", "cwd", "tool_name", "tool_input", "tool_use_id"):
+            with self.subTest(missing=key):
+                self.check(1, b"guard.invalid_or_unavailable",
+                           raw_input=json.dumps({k: v for k, v in event.items() if k != key}).encode())
         self.assertFalse(self.state_dir.exists())
 
     def test_optional_async_question_hook_example(self):
@@ -507,7 +562,7 @@ class HookTemplateTests(unittest.TestCase):
         for invalid in (policy.ljust(POLICY_LIMIT + 1), b"\xff", b'{"version":1,"version":1}',
                         policy[:-1] + b',"unknown":true}', policy[:-1] + b',"mode":"design"}'):
             self.check(1, b"guard.invalid_or_unavailable", raw_policy=invalid)
-        for invalid in (event.ljust(INPUT_LIMIT + 1), b"\xff", event[:-1] + b',"unknown":true}',
+        for invalid in (event.ljust(INPUT_LIMIT + 1), b"\xff", event[:-1] + b',"future":{"a":1,"a":1}}',
                         event[:-1] + b',"cwd":"duplicate"}', event.replace(b'"tool_input": {}', b'"tool_input": {"a":1,"a":1}'),
                         event.replace(b'"tool_input": {}', b'"tool_input": {"a":NaN}'),
                         event.replace(b'"tool_input": {}', b'"tool_input": {"a":1e999}'),

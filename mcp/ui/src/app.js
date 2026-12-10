@@ -1,10 +1,12 @@
 import {
   App, applyDocumentTheme, applyHostStyleVariables, applyHostFonts,
 } from "@modelcontextprotocol/ext-apps/app-with-deps";
+import { z } from "zod";
 
 import { formatDuration, resolveLocale, translate } from "./i18n.js";
 
-const app = new App({ name: "Codex Bridge Defaults", version: "2.7.1" });
+const app = new App({ name: "Codex Bridge Defaults", version: "2.7.2" });
+const toggleAuxPaneSchema = z.object({ isError: z.boolean().optional() }).passthrough();
 const byId = (id) => document.getElementById(id);
 const codexFields = ["model", "thinking"];
 const launchIds = {
@@ -38,6 +40,7 @@ const pendingRetries = {};
 let draft = {};
 let busy = true;
 let connected = false;
+let auxPaneSupported = true;
 let revision = 0;
 let hostInput;
 let initialHidden = false;
@@ -84,9 +87,26 @@ function renderEfforts() {
   renderChoice("thinking", efforts, "customThinking");
 }
 
+function selectedProfile() {
+  return snapshot?.profiles.find((row) => row.valid && row.name === (draft.default_profile ?? "default"));
+}
+
+function selectedProfileFile() {
+  if (!defaultsAvailable || !auxPaneSupported || !app.getHostCapabilities()?.updateModelContext) return;
+  const entry = selectedProfile();
+  if (entry?.source !== "custom" || typeof entry.file_uri !== "string" || !entry.file_uri.startsWith("file:///")) return;
+  try {
+    const url = new URL(entry.file_uri);
+    const path = decodeURIComponent(url.pathname);
+    if (url.protocol === "file:" && !url.host && !url.search && !url.hash
+        && url.href === entry.file_uri && path.endsWith(".md") && !path.includes("\0")) return entry.file_uri;
+  } catch {
+    return;
+  }
+}
+
 function renderDirective() {
-  const entry = snapshot.profiles.find((row) => row.valid && row.name === (draft.default_profile ?? "default"));
-  byId("directive").textContent = entry?.inline_directive ?? t("noDirective");
+  byId("directive").textContent = selectedProfile()?.inline_directive ?? t("noDirective");
 }
 
 function patch() {
@@ -149,7 +169,8 @@ function isVerifiedSnapshot(data) {
         isRecord(effort) && isText(effort.value) && nullableText(effort.description)))
     && Array.isArray(data.profiles) && data.profiles.every((profile) => isRecord(profile)
       && isText(profile.name) && ["builtin", "custom"].includes(profile.source)
-      && typeof profile.valid === "boolean" && nullableText(profile.inline_directive) && nullableText(profile.error));
+      && typeof profile.valid === "boolean" && nullableText(profile.inline_directive) && nullableText(profile.error)
+      && (profile.file_uri === undefined || nullableText(profile.file_uri)));
 }
 
 function presetValueLabel(field, value) {
@@ -185,6 +206,7 @@ function renderControls() {
   byId("refresh").disabled = busy || !connected;
   byId("reset").disabled = locked || !overrideFields.some((field) => snapshot.bridge_defaults[field] !== null);
   byId("share").disabled = locked;
+  byId("open-profile").hidden = !selectedProfileFile();
   sync.disabled = !defaultsAvailable || (!draft.model && !draft.thinking);
   if (sync.disabled) sync.checked = false;
   const valid = checkCustomFields();
@@ -673,6 +695,26 @@ byId("confirm-reset").addEventListener("click", () => dialog.close("reset"));
 dialog.addEventListener("close", () => {
   if (dialog.returnValue === "reset") update({ reset_all: true });
 });
+byId("open-profile").addEventListener("click", async () => {
+  const uri = selectedProfileFile();
+  if (!uri) return;
+  try {
+    const result = await app.request({
+      method: "com.google.antigravity/toggle-aux-pane",
+      params: { tabType: "fileView", uri },
+    }, toggleAuxPaneSchema);
+    showStatus(result.isError ? "openProfileFailed" : undefined);
+  } catch (error) {
+    if (error?.code === -32601) {
+      auxPaneSupported = false;
+      byId("open-profile").hidden = true;
+      showStatus("openProfileUnsupported");
+    } else {
+      showStatus("openProfileFailed");
+    }
+  }
+});
+
 byId("share").addEventListener("click", async () => {
   if (!defaultsAvailable || !app.getHostCapabilities()?.updateModelContext) return;
   await withWork(async () => {
@@ -683,7 +725,8 @@ byId("share").addEventListener("click", async () => {
     });
     try {
       await app.updateModelContext({
-        content: [{ type: "text", text: [t("shareTitle"), ...summary].join("\n") }],
+        content: [{ type: "text", text: [t("shareTitle"), ...summary].join("\n"),
+          _meta: { "com.google.antigravity/ui": { label: t("title") } } }],
       });
       showStatus("shared");
     } catch {

@@ -150,7 +150,7 @@ class McpAppTests(unittest.TestCase):
         self.assertEqual(len(replies), 9)
         initialize = replies[0]["result"]
         self.assertEqual(initialize["protocolVersion"], "2026-01-01")
-        self.assertEqual(initialize["serverInfo"], {"name": "codex-desktop-bridge-defaults", "version": "2.7.1"})
+        self.assertEqual(initialize["serverInfo"], {"name": "codex-desktop-bridge-defaults", "version": "2.7.2"})
         self.assertEqual(initialize["capabilities"], {
             "tools": {}, "resources": {}, "extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": [MIME]}},
         })
@@ -256,8 +256,12 @@ class McpAppTests(unittest.TestCase):
                       data["models"][0]["supported_reasoning_efforts"])
         self.assertEqual([profile["name"] for profile in data["profiles"]], ["default", "pr-review-loop", "team-review"])
         self.assertEqual(data["profiles"][-1]["inline_directive"], "Confirm test evidence.")
+        self.assertEqual([row["file_uri"] for row in data["profiles"]],
+                         [None, None, (self.profiles / "team-review.md").resolve().as_uri()])
+        reopened = self.tool("app_get_defaults", {})["result"]["structuredContent"]
+        self.assertEqual(reopened["profiles"], data["profiles"])
         self.assertTrue(data["config_exists"])
-        self.assertEqual(self.probes(), 1)
+        self.assertEqual(self.probes(), 2)
         self.assertNotIn("Body only", json.dumps(data))
         for private_value in ("demo-model", "alternate-effort", "team-review", "Confirm test evidence.", str(self.root)):
             self.assertNotIn(private_value, json.dumps(result["content"]))
@@ -883,6 +887,8 @@ class McpAppTests(unittest.TestCase):
         }.items():
             self.assertIn(expected, custom[name]["error"])
             self.assertIsNone(custom[name]["inline_directive"])
+            self.assertIsNone(custom[name]["file_uri"])
+        self.assertEqual(custom["without"]["file_uri"], (self.profiles / "without.md").resolve().as_uri())
         self.assertEqual(custom["with"]["inline_directive"], "Confirm test evidence.")
         self.assertIsNone(custom["without"]["inline_directive"])
         self.assertNotIn("Body only", json.dumps(result))

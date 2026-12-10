@@ -65,6 +65,73 @@ def _seed_state_db(codex_home: Path, threads: list[tuple[str, str, str, str]]) -
     return sdb
 
 
+class TestBridgeCompatibility(unittest.TestCase):
+    def test_hook_drift_checks_hash_and_deduplicate_safe_references(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            copies = home / "hook copies"
+            copies.mkdir()
+            guard = copies / "guard.py"
+            question = copies / "question_reply.py"
+            bundled = bridge.TEMPLATES_DIR / "hooks"
+            guard.write_bytes((bundled / guard.name).read_bytes())
+            config = home / "hooks.json"
+            add = mock.Mock()
+
+            def configure(path, *, repeat=False):
+                handler = {"type": "command", "command": shlex.join(["python3", "-I", str(path)])}
+                config.write_text(json.dumps({"hooks": {"PreToolUse": [{"hooks": [handler]}],
+                                                         "PostToolUse": [{"hooks": [handler]}] if repeat else []}}))
+
+            self.assertEqual(bridge._doctor_hook_checks(home, add), [])
+            configure(Path("/fixture/unrelated.py"))
+            self.assertEqual(bridge._doctor_hook_checks(home, add), [])
+            configure(guard, repeat=True)
+            self.assertEqual(bridge._doctor_hook_checks(home, add), [])
+            add.assert_not_called()
+
+            guard.write_bytes(b"# Earlier fixture version")
+            before = (config.read_bytes(), guard.read_bytes())
+            outdated, = bridge._doctor_hook_checks(home, add)
+            self.assertEqual(outdated, {"name": guard.name, "installed_path": str(guard),
+                                       "template_path": str(bundled / guard.name), "status": "outdated",
+                                       "installed_sha256": hashlib.sha256(guard.read_bytes()).hexdigest(),
+                                       "template_sha256": hashlib.sha256((bundled / guard.name).read_bytes()).hexdigest()})
+            add.assert_called_once()
+            self.assertEqual(add.call_args.args[:3], ("hooks_outdated", "warning", "hooks"))
+            self.assertIn(shlex.quote(str(guard)), add.call_args.args[-1])
+            self.assertEqual((config.read_bytes(), guard.read_bytes()), before)
+
+            configure(question)
+            self.assertEqual(bridge._doctor_hook_checks(home, add)[0]["status"], "missing")
+            question.symlink_to(bundled / question.name)
+            self.assertEqual(bridge._doctor_hook_checks(home, add)[0]["status"], "unreadable")
+            question.unlink()
+            os.mkfifo(question)
+            self.assertEqual(bridge._doctor_hook_checks(home, add)[0]["status"], "unreadable")
+            question.unlink()
+            os.link(guard, question)
+            self.assertEqual(bridge._doctor_hook_checks(home, add)[0]["status"], "unreadable")
+            config.unlink()
+            config.symlink_to(guard)
+            self.assertEqual(bridge._doctor_hook_checks(home, add), [])
+
+    def test_client_turn_id_validates_every_projection(self):
+        for payload, expected in (
+            ({}, None),
+            ({"client_turn_id": None, "turn_attribution": {"clientTurnId": "fixture-client"}}, "fixture-client"),
+            ({"clientTurnId": "  actual  ", "client_turn_id": "  actual  "}, "  actual  "),
+            ({"client_turn_id": "one", "turn_attribution": {"clientTurnId": "other"}}, None),
+            ({"client_turn_id": "one", "clientTurnId": " "}, None),
+            ({"client_turn_id": "one", "turn_attribution": {"clientTurnId": True}}, None),
+            ({"clientTurnId": "x" * 256}, "x" * 256),
+            ({"clientTurnId": "x" * 257}, None),
+            ({"clientTurnId": "\ud800"}, None),
+        ):
+            with self.subTest(payload=payload):
+                self.assertEqual(bridge._extract_client_turn_id(payload), expected)
+
+
 class TestCliJsonFlags(unittest.TestCase):
     def cli_payload(self, home: Path, runtime: Path, *args: str) -> dict:
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -2595,8 +2662,9 @@ class TestConcurrentRoundRecovery(unittest.TestCase):
         with mock.patch.object(bridge, "now_iso", return_value="2026-01-01T00:00:00+00:00"):
             token = self.dispatch()
         self.append_events(
-            {**self.event("task_started", "other"), "timestamp": "2026-01-01T00:00:45Z"},
-            self.event("turn_started", "ours", started_at=1767225660),
+            {**self.event("task_started", "other", client_turn_id="unrelated-client"),
+             "timestamp": "2026-01-01T00:00:45Z"},
+            self.event("turn_started", "ours", started_at=1767225660, client_turn_id="resumed-client"),
             self.message(token, "ours"),
         )
         with mock.patch.object(bridge, "now_iso", return_value="2026-01-01T00:04:00+00:00"):
@@ -2604,6 +2672,7 @@ class TestConcurrentRoundRecovery(unittest.TestCase):
             self.assertEqual(self.watch("--timeout", "0"), 3)
         checkpoint = self.read_receipt("dispatch.json")["checkpoint"]
         self.assertEqual(checkpoint["turn_start_times"]["ours"], started_at)
+        self.assertEqual(checkpoint["turn_client_ids"]["ours"], "resumed-client")
         timed_out = self.read_receipt("result.json")
         self.assertEqual(timed_out["turn_started_at"], started_at)
         self.assertIsNone(timed_out["turn_completed_at"])
@@ -2613,6 +2682,7 @@ class TestConcurrentRoundRecovery(unittest.TestCase):
         self.assertEqual(self.watch("--timeout", "0"), 0)
         result = self.read_receipt("result.json")
         self.assertEqual(result["turn_started_at"], started_at)
+        self.assertEqual(result["client_turn_id"], "resumed-client")
         self.assertEqual(result["turn_completed_at"], "2026-01-01T00:20:00+00:00")
         self.assertEqual(result["elapsed_sec"], 1200.0)
 
@@ -2625,6 +2695,130 @@ class TestConcurrentRoundRecovery(unittest.TestCase):
         checkpoint = self.read_receipt("dispatch.json")["checkpoint"]
         self.assertEqual(checkpoint["offset"], self.log.stat().st_size)
         self.assertEqual(checkpoint["turn_start_times"]["ours"], "2026-01-01T00:01:00Z")
+
+    def test_checkpoint_resume_preserves_unkeyed_abort_client_turn_id(self) -> None:
+        header = self.log.read_bytes()
+
+        def reset_round(implicit_marker: bool = False) -> str:
+            self.log.write_bytes(header)
+            shutil.rmtree(self.handoff / "projects" / "project" / "rounds", ignore_errors=True)
+            state_path = self.handoff / "projects" / "project" / "state.json"
+            state = json.loads(state_path.read_bytes())
+            state.update(round_seq=0, dispatch_seq=0, in_flight_rounds={}, last_round=None)
+            bridge._write_json_atomic(state_path, state)
+            token = self.dispatch()
+            opening = self.event(
+                "turn_started", "queued", clientTurnId="own", started_at=1767225600,
+                turn_attribution={"turn_trigger": "queue"},
+            )
+            if implicit_marker:
+                self.append_events(self.message(token), opening)
+            else:
+                self.append_events(opening, self.message(token, "queued"))
+            return token
+
+        # 1. Active checkpoint resume (default and --no-loop-guard) matches continuous attribution.
+        for extra_flags in ((), ("--no-loop-guard",)):
+            for peer_stage, terminal_id, expected in (
+                (None, None, "own"),
+                (None, "conflicting-terminal", None),
+                ("after", None, None),
+                ("after", "terminal", "terminal"),
+                ("before", None, None),
+                ("before", "terminal", "terminal"),
+            ):
+                with self.subTest(phase="active", flags=extra_flags, peer=peer_stage, end=terminal_id):
+                    if peer_stage == "before":
+                        self.log.write_bytes(header)
+                        shutil.rmtree(self.handoff / "projects" / "project" / "rounds", ignore_errors=True)
+                        state_path = self.handoff / "projects" / "project" / "state.json"
+                        state = json.loads(state_path.read_bytes())
+                        state.update(round_seq=0, dispatch_seq=0, in_flight_rounds={}, last_round=None)
+                        bridge._write_json_atomic(state_path, state)
+                        token = self.dispatch()
+                        self.append_events(
+                            self.event("turn_started", None, clientTurnId="peer"),
+                            self.event("turn_started", "queued", clientTurnId="own", started_at=1767225600,
+                                       turn_attribution={"turn_trigger": "queue"}),
+                            self.message(token, "queued"),
+                        )
+                    else:
+                        reset_round(implicit_marker=False)
+                    self.assertEqual(self.watch("--timeout", "0", *extra_flags), 3)
+                    cp = self.read_receipt("dispatch.json")["checkpoint"]
+                    self.assertEqual(cp["turn_client_ids"]["queued"], "own")
+                    self.assertTrue(cp["telemetry_history_v1"]["prefix_complete"])
+                    if peer_stage == "after":
+                        self.append_events(self.event("turn_started", None, clientTurnId="peer"))
+                    self.append_events(self.event("turn_aborted", None, clientTurnId=terminal_id))
+                    self.assertEqual(self.watch(*extra_flags), 4)
+                    result = self.read_receipt("result.json")
+                    self.assertEqual((result["status"], result["turn_id"], result["client_turn_id"]),
+                                     ("turn_aborted", "queued", expected))
+
+        # 2. Interrupted terminal checkpoint resume preserves both explicit null and terminal IDs.
+        for peer, terminal_id, expected in (
+            (False, None, "own"),
+            (True, None, None),
+            (True, "terminal", "terminal"),
+        ):
+            with self.subTest(phase="interrupted-terminal", peer=peer, end=terminal_id):
+                reset_round(implicit_marker=True)
+                if peer:
+                    self.append_events(self.event("turn_started", None, clientTurnId="peer"))
+                self.append_events(self.event("turn_aborted", None, clientTurnId=terminal_id))
+                with mock.patch.object(bridge, "commit_round_result", side_effect=OSError("fixture interrupted")) as fault:
+                    self.assertEqual(self.watch(), 1)
+                    before_id = fault.call_args.kwargs["result"].get("client_turn_id")
+                self.assertEqual(before_id, expected)
+                cp = self.read_receipt("dispatch.json")["checkpoint"]
+                self.assertIn("terminal_client_turn_id", cp)
+                self.assertEqual(cp["terminal_client_turn_id"], expected)
+                self.assertEqual(self.watch(), 4)
+                result = self.read_receipt("result.json")
+                self.assertEqual((result["status"], result["turn_id"], result["client_turn_id"]),
+                                 ("turn_aborted", "queued", expected))
+
+        # 3. Legacy terminal checkpoint without terminal_client_turn_id preserves compatibility fallback.
+        with self.subTest(phase="legacy-terminal-checkpoint"):
+            reset_round(implicit_marker=True)
+            self.append_events(self.event("turn_aborted", None))
+            with mock.patch.object(bridge, "commit_round_result", side_effect=OSError("fixture interrupted")):
+                self.assertEqual(self.watch(), 1)
+            dispatch = self.read_receipt("dispatch.json")
+            dispatch["checkpoint"].pop("terminal_client_turn_id", None)
+            bridge._write_json_atomic(self.rdir / "dispatch.json", dispatch)
+            state_path = self.handoff / "projects" / "project" / "state.json"
+            state = json.loads(state_path.read_bytes())
+            state["in_flight_rounds"][self.rdir.name] = dispatch
+            bridge._write_json_atomic(state_path, state)
+            self.assertEqual(self.watch(), 4)
+            self.assertEqual(self.read_receipt("result.json")["client_turn_id"], "own")
+
+        # 4. Pending unkeyed abort deserialized across active checkpoint resolves by value equality.
+        with self.subTest(phase="pending-abort-across-checkpoint"):
+            self.log.write_bytes(header)
+            shutil.rmtree(self.handoff / "projects" / "project" / "rounds", ignore_errors=True)
+            state_path = self.handoff / "projects" / "project" / "state.json"
+            state = json.loads(state_path.read_bytes())
+            state.update(round_seq=0, dispatch_seq=0, in_flight_rounds={}, last_round=None)
+            bridge._write_json_atomic(state_path, state)
+            token = self.dispatch()
+            self.append_events(
+                self.event("turn_started", "other", clientTurnId="other-id"),
+                self.event("turn_started", "queued", clientTurnId="own", started_at=1767225600),
+                self.event("turn_aborted", None),
+                self.message(token, "queued"),
+            )
+            self.assertEqual(self.watch("--timeout", "0"), 3)
+            cp = self.read_receipt("dispatch.json")["checkpoint"]
+            self.assertTrue(cp["pending_null_aborts"])
+            self.assertTrue(cp["telemetry_history_v1"]["pending"])
+            self.append_events(self.event("task_complete", "other"))
+            self.assertEqual(self.watch(), 4)
+            result = self.read_receipt("result.json")
+            self.assertEqual((result["status"], result["turn_id"], result["client_turn_id"]),
+                             ("turn_aborted", "queued", "own"))
 
     def test_active_alias_prevents_wrong_anonymous_abort_and_settled_aliases_clear(self) -> None:
         self.append_events(self.event("turn_started", "settled"), self.event("turn_complete", "settled"))
@@ -3969,6 +4163,124 @@ class TestReconcile(unittest.TestCase):
                 receipt = self.read(result)
                 self.assertEqual(receipt["delivery_status"], "verified")
                 self.assertEqual(receipt["report_preview"], "Fixture report")
+
+    def test_reconcile_client_turn_id_preview_apply_and_cached_status(self):
+        for rid, end, expected in (("matching", "fixture-client", "fixture-client"),
+                                   ("conflict", "other-client", None)):
+            with self.subTest(round=rid):
+                dispatched = self.dispatch(rid)
+                self.append(self.event("turn_started", rid, turn_attribution={"clientTurnId": "fixture-client"}),
+                            self.message(dispatched["run_token"], rid),
+                            self.event("turn_complete", rid, client_turn_id=end))
+                before = self.image()
+                row = self.reconcile()[rid]
+                self.assertEqual((row["status"], row["client_turn_id"]), ("settleable", expected))
+                self.assertEqual(self.image(), before)
+                row = self.reconcile("--apply")[rid]
+                self.assertEqual((row["status"], row["client_turn_id"]), ("settled", expected))
+                path = self.rdir(rid) / "result.json"
+                self.assertEqual(self.read(path)["client_turn_id"], expected)
+                rc, out, err = self.cli("status", "--json")
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(json.loads(out)["last_round"]["client_turn_id"], expected)
+                rc, out, err = self.cli("watch", "--resume-inflight", "--round-id", rid, "--json")
+                self.assertEqual(rc, 7, err)
+                self.assertEqual(json.loads(out)["client_turn_id"], expected)
+
+        # Foreign thread_id or conflicting turnId alias on opening must never leak client_turn_id in watch or reconcile.
+        for label, opening in (
+            ("foreign-thread", {"thread_id": "other", "clientTurnId": "foreign"}),
+            ("conflicting-turn-alias", {"turnId": "other", "clientTurnId": "foreign"}),
+        ):
+            with self.subTest(case=label):
+                for flags, rid in (((), f"watch-def-{label}"), (("--no-loop-guard",), f"watch-off-{label}")):
+                    token = self.dispatch(rid)["run_token"]
+                    self.append(self.event("turn_started", f"T-{rid}", **opening),
+                                self.message(token, f"T-{rid}"),
+                                self.event("turn_complete", f"T-{rid}"))
+                    rc, out, err = self.cli("watch", "--resume-inflight", "--round-id", rid, "--json", *flags)
+                    self.assertEqual(rc, 7, err)
+                    self.assertIsNone(json.loads(out)["client_turn_id"])
+                rid = f"rec-{label}"
+                token = self.dispatch(rid)["run_token"]
+                self.append(self.event("turn_started", f"T-{rid}", **opening),
+                            self.message(token, f"T-{rid}"),
+                            self.event("turn_complete", f"T-{rid}"))
+                before = self.image()
+                preview = self.reconcile()[rid]
+                self.assertEqual(self.image(), before)
+                applied = self.reconcile("--apply")[rid]
+                result = self.read(self.rdir(rid) / "result.json")
+                rc, out, err = self.cli("status", "--json")
+                self.assertEqual(rc, 0, err)
+                last = json.loads(out)["last_round"]
+                self.assertEqual((preview["status"], applied["status"], result["status"], result["turn_id"]),
+                                 ("settleable", "settled", "task_complete", f"T-{rid}"))
+                self.assertEqual(tuple(row.get("client_turn_id") for row in (preview, applied, result, last)),
+                                 (None, None, None, None))
+
+        # Cached watch JSON and text outputs share identical str | null validation.
+        cached_path = self.rdir("matching") / "result.json"
+        base_cached = self.read(cached_path)
+        for patch_fields, expected in (
+            ({"client_turn_id": {"unexpected": "cached-field"}}, None),
+            ({"client_turn_id": "x" * 257}, None),
+            ({"client_turn_id": "first", "clientTurnId": "second"}, None),
+            ({"client_turn_id": None}, None),
+            ({"client_turn_id": "valid-cached-id"}, "valid-cached-id"),
+        ):
+            with self.subTest(cached_client_turn_id=patch_fields):
+                bridge._write_json_atomic(cached_path, {**base_cached, **patch_fields})
+                rc_j, out_j, err_j = self.cli("watch", "--resume-inflight", "--round-id", "matching", "--json")
+                rc_t, out_t, err_t = self.cli("watch", "--resume-inflight", "--round-id", "matching")
+                self.assertEqual((rc_j, rc_t), (7, 7), (err_j, err_t))
+                self.assertEqual(json.loads(out_j)["client_turn_id"], expected)
+                if expected is None:
+                    self.assertNotIn("client_turn_id:", out_t)
+                else:
+                    self.assertIn(f'- client_turn_id: "{expected}"', out_t)
+
+    def test_reconcile_sidebar_badges_are_global_and_nonblocking(self):
+        folder = self.root / ".sidebar_badges"
+        folder.mkdir()
+        mixed, empty, busy, unsafe = (folder / (ch * 64 + ".json") for ch in "abcd")
+        live = {"detached": {"pid": os.getpid(), "ppid": 1}, "legacy": os.getpid()}
+        mixed.write_text(json.dumps({**live, "dead": 1050, "orphan": {"pid": 1051, "ppid": 1052}}))
+        empty.write_text('{"dead":1050}')
+        busy.write_text('{"dead":1050}')
+        outside = self.base / "lease-target.json"
+        outside.write_text('{"dead":1050}')
+        unsafe.symlink_to(outside)
+        kill = os.kill
+
+        def probe(pid, sig):
+            if pid in (1050, 1052):
+                raise ProcessLookupError
+            if pid == 1051:
+                return None
+            return kill(pid, sig)
+
+        with (mock.patch.object(bridge.os, "kill", side_effect=probe),
+              mock.patch.object(bridge.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b" 1\n"))):
+            before = self.image()
+            rc, out, err = self.cli("reconcile", "--json")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out), {"rounds": []})
+            rc, out, err = self.cli("reconcile", "--json", project=False)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual({Path(row["lease_path"]) for row in json.loads(out)["sidebar_badges"]},
+                             {mixed, empty, busy})
+            self.assertEqual(self.image(), before)
+            with bridge._file_lock(busy.with_suffix(".lock"), create=True):
+                rc, out, err = self.cli("reconcile", "--all", "--apply", "--json", project=False)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual({Path(row["lease_path"]): row["status"] for row in json.loads(out)["sidebar_badges"]},
+                             {mixed: "pruned", empty: "pruned", busy: "busy"})
+        self.assertEqual(self.read(mixed), live)
+        self.assertFalse(empty.exists())
+        self.assertTrue(busy.is_file())
+        self.assertEqual(outside.read_text(), '{"dead":1050}')
+        self.assertTrue(unsafe.is_symlink())
 
     def test_first_reconcile_settlement_samples_once_and_cached_watch_preserves_it(self):
         dispatched = self.dispatch("telemetry")

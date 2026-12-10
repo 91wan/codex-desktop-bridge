@@ -137,6 +137,7 @@ button { padding: 4px 7px; }
 button:enabled { cursor: pointer; }
 button:enabled:hover { background: var(--inset); }
 button[aria-pressed="true"] { background: var(--inset); box-shadow: inset 0 0 0 1px var(--ring); }
+#open-profile { margin-block-start: 6px; max-inline-size: 100%; font-size: .82rem; }
 button.primary { background: var(--primary); border-color: transparent; color: var(--on-primary); font-weight: 650; }
 button.primary:enabled:hover { filter: brightness(.92); }
 button.danger { color: var(--danger); }

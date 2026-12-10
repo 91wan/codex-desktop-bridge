@@ -23,7 +23,7 @@ from _loader import bridge
 from test_bridge import _seed_queue_db
 
 
-DIRECT_SERVER_ARGS = ["-c", "features.plugins=false", "app-server", "--stdio"]
+DIRECT_SERVER_ARGS = ["--disable", "plugins", "app-server", "--stdio"]
 
 
 FAKE_CLI = r'''
@@ -86,7 +86,7 @@ if sys.argv[1:2] == ["queue"]:
         connection.execute("UPDATE threads SET archived=1, archived_at=1 WHERE id=?", (thread,))
     sys.exit(0)
 
-assert sys.argv[1:] == ["-c", "features.plugins=false", "app-server", "--stdio"]
+assert sys.argv[1:] == ["--disable", "plugins", "app-server", "--stdio"]
 log(pid=os.getpid(), home=str(home), executable=os.environ["FIXTURE_EXECUTABLE"])
 if options.get("startup_exit"):
     sys.exit(42)

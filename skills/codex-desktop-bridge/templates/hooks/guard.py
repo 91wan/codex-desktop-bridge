@@ -28,9 +28,8 @@ POLICY_KEYS = {
     "protected_grants", "upload_tools", "deny_literals", "deny_regex",
 }
 EVENT_KEYS = {"hook_event_name", "session_id", "turn_id", "cwd", "tool_name", "tool_input", "tool_use_id"}
-EVENT_METADATA = {
-    "transcript_path", "model", "permission_mode", "agent_id", "agent_type", "parent_tool_use_id",
-}
+NULLABLE_EVENT_STRINGS = {"transcript_path", "agent_id", "agent_type", "parent_tool_use_id", "workspace_cwd"}
+REQUIRED_TYPE_EVENT_STRINGS = {"model", "permission_mode"}
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,255}")
 RAW_TOOLS = {
     "agent", "apply_patch", "bash", "code_mode", "collaborationclose_agent", "collaborationresume_agent",
@@ -49,6 +48,9 @@ GIT_ARGS = {"operation", "repo_path", "target_ref", "expected_head"}
 
 
 REVIEWER_ROLE = re.compile(r"^\s*\[ROLE:\s*REVIEWER\]", re.ASCII | re.IGNORECASE)
+REVIEWER_TASK = re.compile(r"(?:^|[^A-Za-z0-9])reviewer(?:[0-9]+)?(?:$|[^A-Za-z0-9])",
+                           re.ASCII | re.IGNORECASE)
+OPAQUE_ENCRYPTED_MESSAGE = re.compile(r"^gAAAAA[A-Za-z0-9_-]{90,}={0,2}$", re.ASCII)
 LOOP_LIMIT = ("BRIDGE_LOOP_LIMIT: Reviewer limit reached for this turn. Do not spawn another Reviewer. "
               "Stop the review loop, report STATUS: BLOCKED, and return control to the operator.")
 LOOP_UNVERIFIED = ("BRIDGE_LOOP_UNVERIFIED: Reviewer history could not be verified. "
@@ -272,14 +274,19 @@ def validate_policy(policy):
 
 
 def validate_event(event):
-    require(isinstance(event, dict) and EVENT_KEYS <= event.keys() <= EVENT_KEYS | EVENT_METADATA)
+    require(isinstance(event, dict) and EVENT_KEYS <= event.keys())
     require(event["hook_event_name"] == "PreToolUse")
     for key in ("session_id", "turn_id", "tool_use_id"):
         require(isinstance(event[key], str) and event[key])
-    for key in EVENT_METADATA & event.keys():
-        value = event[key]
-        require(isinstance(value, str) or value is None
-                and key in {"transcript_path", "agent_id", "agent_type", "parent_tool_use_id"})
+    for key in NULLABLE_EVENT_STRINGS:
+        require(event.get(key) is None or isinstance(event[key], str))
+    for key in REQUIRED_TYPE_EVENT_STRINGS & event.keys():
+        require(isinstance(event[key], str))
+    remote = event.get("tool_target_is_remote")
+    require(remote is None or type(remote) is bool)
+    require(type(event.get("review_only", False)) is bool)
+    roots = event.get("workspace_roots")
+    require(roots is None or isinstance(roots, list) and all(isinstance(item, str) for item in roots))
     require(identifier(event["tool_name"]) and isinstance(event["tool_input"], dict))
     cwd = path_syntax(event["cwd"])
     require(cwd.is_absolute())
@@ -412,44 +419,69 @@ def write_reviewer_turns(dir_fd, key, name, session_id, turns):
 def reviewer_denial(event, limit, state_dir):
     if event["tool_name"] not in {"spawn_agent", "collaborationspawn_agent"}:
         return None
-    message = event["tool_input"].get("message")
-    if not isinstance(message, str):
+    args = event["tool_input"]
+    message, task_name = args.get("message"), args.get("task_name")
+    if any(value is not None and not isinstance(value, str) for value in (message, task_name)):
         return LOOP_UNVERIFIED
-    if not REVIEWER_ROLE.match(message.splitlines()[0] if message else ""):
-        return None
+    reviewer = ((message and REVIEWER_ROLE.match(message.splitlines()[0]))
+                or (task_name and REVIEWER_TASK.search(task_name)))
+    if not reviewer:
+        if isinstance(message, str) and not OPAQUE_ENCRYPTED_MESSAGE.match(message):
+            return None
+        if task_name and task_name.strip() and not OPAQUE_ENCRYPTED_MESSAGE.match(task_name.strip()):
+            return None
+        return LOOP_UNVERIFIED
 
+    review_only = event.get("review_only") is True
     session_id, turn_id, tool_id = event["session_id"], event["turn_id"], event["tool_use_id"]
     try:
         require(state_dir is not None and reviewer_id(turn_id) and reviewer_id(tool_id))
         key = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32]
-        with suppress(FileExistsError):
-            os.mkdir(state_dir, 0o700)
+        if not review_only:
+            with suppress(FileExistsError):
+                os.mkdir(state_dir, 0o700)
         with ExitStack() as opened:
-            dir_fd = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                dir_fd = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                if review_only:
+                    return None
+                raise
             opened.callback(os.close, dir_fd)
             info = os.fstat(dir_fd)
             require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
                     and stat.S_IMODE(info.st_mode) == 0o700)
             deadline = time.monotonic() + REVIEWER_LOCK_SECONDS
-            lock_fd = open_reviewer_lock(dir_fd, f"{key}.lock", deadline)
+            name = f"{key}.json"
+            lock_name = f"{key}.lock"
+            if review_only:
+                try:
+                    os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    return None
+                lock_fd = os.open(lock_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+            else:
+                lock_fd = open_reviewer_lock(dir_fd, lock_name, deadline)
             opened.callback(os.close, lock_fd)
             reviewer_file(lock_fd)
+            lock_mode = fcntl.LOCK_SH if review_only else fcntl.LOCK_EX
             while time.monotonic() < deadline:
                 try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(lock_fd, lock_mode | fcntl.LOCK_NB)
                     break
                 except BlockingIOError:
                     time.sleep(max(0, min(0.01, deadline - time.monotonic())))
             else:
                 return LOOP_UNVERIFIED
 
-            name = f"{key}.json"
             turns = read_reviewer_turns(dir_fd, name, session_id)
             ids = list(turns.get(turn_id, ()))
             if tool_id in ids:
                 return None
             if len(ids) >= limit:
                 return LOOP_LIMIT
+            if review_only:
+                return None
             ids.append(tool_id)
             turns.pop(turn_id, None)
             turns[turn_id] = ids
