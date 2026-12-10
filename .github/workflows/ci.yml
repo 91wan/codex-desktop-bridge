@@ -16,6 +16,7 @@ jobs:
         with:
           # Installer and checkpoint compatibility tests read historical blobs.
           fetch-depth: 0
+          fetch-tags: true
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}

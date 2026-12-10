@@ -71,7 +71,7 @@ class McpAppTests(unittest.TestCase):
         self.log = self.base / "calls.jsonl"
         self.env = dict(os.environ, HOME=str(self.home), TMPDIR=str(self.tmp), CODEX_HOME=str(self.codex),
                         CODEX_DESKTOP_BRIDGE_HOME=str(self.root), CODEX_BIN=str(self.cli),
-                        DEMO_CATALOG_SCENARIO="normal")
+                        ANTIGRAVITY_PLUGINS_DIR=str(ROOT), DEMO_CATALOG_SCENARIO="normal")
 
     def profile(self, name, text):
         self.profiles.mkdir(parents=True, exist_ok=True)

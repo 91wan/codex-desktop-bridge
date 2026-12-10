@@ -9,6 +9,7 @@ import os
 import shlex
 import signal
 import socket
+import socketserver
 import sqlite3
 import subprocess
 import sys
@@ -41,6 +42,13 @@ def event(kind, turn_id, timestamp=None, **fields):
 
 
 class ConversationServer(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        # Avoid slow socket.getfqdn("127.0.0.1") reverse-DNS stalls on CI runners.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
     def __init__(self):
         super().__init__(("127.0.0.1", 0), ConversationHandler)
         self.title = "Fixture title"

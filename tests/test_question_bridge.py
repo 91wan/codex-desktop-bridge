@@ -618,10 +618,17 @@ print("Queued message aaaa for thread " + thread + ".")
 
     def test_resume_recovers_questions_from_a_v24_dispatch_checkpoint(self):
         parent = "d2dce2bfdd45d249a232a9642e3a7089f19bf8ea"
-        historical = subprocess.run(
-            ["git", "show", f"{parent}:skills/codex-desktop-bridge/bridge.py"], cwd=ROOT, capture_output=True,
-        )
-        if historical.returncode:
+        historical = None
+        for spec in (
+            "v2.4.0:skills/codex-desktop-bridge/bridge.py",
+            f"{parent}:skills/codex-desktop-bridge/bridge.py",
+            "8b83100220a004052fe2648eaed66647729928bc",
+        ):
+            candidate = subprocess.run(["git", "show", spec], cwd=ROOT, capture_output=True)
+            if candidate.returncode == 0 and candidate.stdout:
+                historical = candidate
+                break
+        if historical is None:
             self.skipTest("The v2.4 Bridge source is unavailable in this checkout")
         source = self.base / "bridge-v24.py"
         source.write_bytes(historical.stdout)

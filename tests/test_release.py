@@ -792,8 +792,17 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.7.2")
 
     def test_historical_installer_refuses_direct_copy_downgrade(self):
-        previous = subprocess.run(["git", "show", f"{PREVIOUS_RELEASE}:scripts/install.sh"], cwd=ROOT, capture_output=True)
-        if previous.returncode:
+        previous = None
+        for spec in (
+            "v2.2.6:scripts/install.sh",
+            f"{PREVIOUS_RELEASE}:scripts/install.sh",
+            "629eb08476d1b433f4b6219f60cae0b811752be6",
+        ):
+            candidate = subprocess.run(["git", "show", spec], cwd=ROOT, capture_output=True)
+            if candidate.returncode == 0 and candidate.stdout:
+                previous = candidate
+                break
+        if previous is None:
             self.skipTest("The v2.2.6 installer blob is unavailable in this checkout")
         old_script = self.base / "historical-install.sh"
         old_script.write_bytes(previous.stdout)

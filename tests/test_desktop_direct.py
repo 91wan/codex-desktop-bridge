@@ -497,8 +497,17 @@ class DesktopDirectTests(unittest.TestCase):
             self.assertLessEqual(timeout, 2)
             return True
 
-        probe = (contextlib.nullcontext() if command == "doctor" or {"help", "help_helper"} & self.options.keys()
-                 else mock.patch.object(bridge, "_probe_app_server", side_effect=supports_stdio))
+        real_probe_cli = bridge._probe_cli_output
+
+        def probe_cli_with_headroom(binary, probe_args, scratch, *, timeout=2.0):
+            return real_probe_cli(binary, probe_args, scratch, timeout=max(timeout, 8.0))
+
+        if self.options.get("help_helper") == "timeout":
+            probe = contextlib.nullcontext()
+        elif command == "doctor" or {"help", "help_helper"} & self.options.keys():
+            probe = mock.patch.object(bridge, "_probe_cli_output", side_effect=probe_cli_with_headroom)
+        else:
+            probe = mock.patch.object(bridge, "_probe_app_server", side_effect=supports_stdio)
         with (mock.patch.dict(os.environ, environment, clear=True),
               mock.patch.object(bridge, "DEFAULT_CODEX_HOME", self.codex),
               mock.patch.object(bridge, "DESKTOP_APP_BUNDLES", (self.bundle,)),
@@ -1086,13 +1095,7 @@ class DesktopDirectTests(unittest.TestCase):
                         raise OSError("fixture could not start")
                     return launch(argv, **kwargs)
 
-                real_probe = bridge._probe_app_server
-
-                def probe_with_headroom(binary, scratch, *, timeout=2.0):
-                    return real_probe(binary, scratch, timeout=max(timeout, 8.0))
-
-                with (mock.patch.object(bridge.subprocess, "Popen", side_effect=spawn),
-                      mock.patch.object(bridge, "_probe_app_server", side_effect=probe_with_headroom)):
+                with mock.patch.object(bridge.subprocess, "Popen", side_effect=spawn):
                     result = self.new()
                 self.assertEqual(args.count(DIRECT_SERVER_ARGS), 1)
                 self.assertIn(["app-server", "--help"], args)

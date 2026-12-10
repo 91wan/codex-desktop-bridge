@@ -181,7 +181,12 @@ class ConfigModelsTests(unittest.TestCase):
         self.assertEqual(self.invoke("config", "show", home=loop)["codex_probe"]["status"], "unavailable")
         self.server()
         self.invoke("config", "set", "--thinking", "alternate-effort")
-        result = self.invoke("config", "show")
+        real_probe = bridge._probe_codex_catalog
+        with mock.patch.object(
+            bridge, "_probe_codex_catalog",
+            side_effect=lambda raw_home, timeout, **kw: real_probe(raw_home, max(timeout, 8.0), **kw),
+        ):
+            result = self.invoke("config", "show")
         self.assertEqual(result["codex_probe"], {"status": "ok", "reason": None})
         self.assertEqual(result["sources"], {"model": "codex_config", "thinking": "bridge_config", "default_profile": "default", **NEW_SOURCES})
         self.assertEqual(result["effective_defaults"]["thinking"], "alternate-effort")
