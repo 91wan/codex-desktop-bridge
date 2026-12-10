@@ -17,7 +17,7 @@ import time
 import unittest
 from unittest import mock
 
-from _loader import PACKAGE_DIR, ROOT, bridge
+from _loader import BRIDGE, PACKAGE_DIR, ROOT, bridge
 import test_watch_live as live
 
 
@@ -204,8 +204,19 @@ class LiveQuestions(live.LiveWatchFixture):
         return self.launch("answer-question", "--project", "fixture", f"--call-id={call}",
                            f"--answer={answer}", *flags, **env)
 
-    def answer_batch(self, *flags):
-        return self.launch("answer-question", "--project", "fixture", f"--call-id={CALL}", *flags)
+    def answer_sync(self, *flags, call=CALL, answer="Yes", rc=0, json_output=True, **env):
+        return self.run_inprocess("answer-question", "--project", "fixture", f"--call-id={call}",
+                                  f"--answer={answer}", *flags, rc=rc, json_output=json_output, **env)
+
+    def answer_batch(self, *flags, in_process=False):
+        args = ("answer-question", "--project", "fixture", f"--call-id={CALL}", *flags)
+        if in_process:
+            return self.run_inprocess(*args, rc=1)
+        return self.launch(*args)
+
+    def answer_batch_sync(self, *flags, rc=0, json_output=True, **env):
+        return self.run_inprocess("answer-question", "--project", "fixture", f"--call-id={CALL}",
+                                  *flags, rc=rc, json_output=json_output, **env)
 
     def write_record(self, name, record, mode=0o600):
         self.replies.mkdir(mode=0o700, exist_ok=True)
@@ -369,7 +380,7 @@ def begin(turn):
                 if not active:
                     self.append(event("task_complete", TURN))
                 for call in (CALL, OTHER):
-                    answer = self.result(self.answer(call=call), 1)
+                    answer = self.answer_sync(call=call, rc=1)
                     self.assertEqual((answer["status"], answer["answered_by"]), ("already_answered", "bridge_hook"))
                 self.assertFalse(self.replies.exists())
                 self.assertFalse(log.exists())
@@ -424,7 +435,7 @@ with rollout.open("a") as stream:
         print(json.dumps(row), file=stream)
 print("Queued message aaaa for thread " + thread + ".")
 """)
-                    paused = self.result(self.dispatch("--max-reviewers=1"), 9)
+                    paused = self.dispatch_sync("--max-reviewers=1", rc=9)
                     for field in ("watch_command", "answer_command"):
                         self.assertIn("--max-reviewers=1", shlex.split(paused[field]))
                     target = turn
@@ -449,7 +460,7 @@ print("Queued message bbbb for thread " + thread + ".")
                       }) as sample,
                       contextlib.redirect_stdout(io.StringIO()) as out):
                     code = bridge.main([
-                        *self.cli[3:], "answer-question", "--project", "fixture", "--call-id", call,
+                        *self.cli_args, "answer-question", "--project", "fixture", "--call-id", call,
                         "--answer", "Yes", "--watch", "--timeout", "0.75", "--max-reviewers=1", "--json",
                     ])
                 self.assertEqual(code, 10, out.getvalue())
@@ -462,7 +473,7 @@ print("Queued message bbbb for thread " + thread + ".")
                 self.assertIn("--resume-inflight" if route == "reserved" else "--attach-active", resume)
                 self.append(event("task_complete", target))
                 if route == "reserved":
-                    self.result(self.watch("--resume-inflight", "--no-loop-guard"))
+                    self.watch_sync("--resume-inflight", "--no-loop-guard")
 
     def test_watch_ignores_selected_or_submitted_call_and_pauses_on_second(self):
         self.open_card()
@@ -470,10 +481,10 @@ print("Queued message bbbb for thread " + thread + ".")
         for args in (("--ignore-call-id", CALL), ()):
             if not args:
                 self.write_record(CALL + ".json", self.reply_record())
-            paused = self.result(self.watch("--attach-active", *args), 9)
+            paused = self.watch_sync("--attach-active", *args, rc=9)
             self.assertEqual(paused["call_id"], OTHER)
             self.assertEqual([q["call_id"] for q in paused["pending_questions"]], [CALL, OTHER])
-        self.assertEqual(self.result(self.watch(), 9)["call_id"], OTHER)
+        self.assertEqual(self.watch_sync(rc=9)["call_id"], OTHER)
         self.assertFalse(self.round_dir.exists())
 
     def test_dispatch_pauses_yellow_and_persists_checkpoint_through_reconcile(self):
@@ -555,14 +566,14 @@ print("Queued message aaaa for thread " + thread + ".")
                     function_call("foreign-call", "request_user_input", threadId="foreign-thread"),
                     function_call("conflicting-call", "request_user_input", turn_id=TURN, turnId="other-turn"))
         self.assertEqual(self.status()["pending_questions"], [])
-        self.assertEqual(self.result(self.watch("--attach-active", timeout="0.6"), 3)["turn_id"], TURN)
+        self.assertEqual(self.watch_sync("--attach-active", timeout="0.6", rc=3)["turn_id"], TURN)
 
         self.append(function_call(CALL, "request_user_input", turnId=TURN, threadId=THREAD),
                     response("function_call_output", call_id=CALL, output="done", thread_id="foreign-thread"),
                     response("function_call_output", call_id=CALL, output="done",
                              internal_chat_message_metadata_passthrough={"turnId": "other-turn", "threadId": THREAD}))
         self.assertEqual([q["call_id"] for q in self.status()["pending_questions"]], [CALL])
-        self.assertEqual(self.result(self.watch("--attach-active"), 9)["call_id"], CALL)
+        self.assertEqual(self.watch_sync("--attach-active", rc=9)["call_id"], CALL)
         self.append(response("function_call_output", call_id=CALL, output="done", threadId=THREAD, turnId=TURN))
         self.assertEqual(self.status()["pending_questions"], [])
 
@@ -572,7 +583,7 @@ print("Queued message aaaa for thread " + thread + ".")
         status = self.status()
         self.assertEqual(status["active_turn_id"], TURN)
         self.assertEqual([q["call_id"] for q in status["pending_questions"]], [CALL])
-        attach = self.result(self.watch("--attach-active"), 9)
+        attach = self.watch_sync("--attach-active", rc=9)
         self.assertEqual((attach["turn_id"], attach["call_id"]), (TURN, CALL))
         process = self.answer("--watch", "--timeout", "4")
         self.until(lambda: (self.replies / (CALL + ".json")).exists(), process)
@@ -584,7 +595,7 @@ print("Queued message aaaa for thread " + thread + ".")
         self.append(event("task_started", "earlier-turn"), function_call(),
                     event("task_started", TURN), completion())
         self.assertEqual([entry["call_id"] for entry in self.status()["pending_questions"]], [CALL])
-        attached = self.result(self.watch("--attach-active"), 9)
+        attached = self.watch_sync("--attach-active", rc=9)
         self.assertEqual((attached["turn_id"], attached["call_id"]), (TURN, CALL))
 
     def test_foreign_session_header_rejects_snapshot_attach_and_live_watch(self):
@@ -602,8 +613,8 @@ print("Queued message aaaa for thread " + thread + ".")
         self.assertIsNone(status["pending_questions"])
         self.assertIsNone(status["active_turn_id"])
         self.assertEqual(status["rollout_observation"]["reason"], "rollout_session_mismatch")
-        self.assertEqual(self.result(self.watch("--attach-active"), 1)["reason"], "rollout_session_mismatch")
-        self.assertEqual(self.result(self.answer(call=OTHER), 1)["status"], "rejected")
+        self.assertEqual(self.watch_sync("--attach-active", rc=1)["reason"], "rollout_session_mismatch")
+        self.assertEqual(self.answer_sync(call=OTHER, rc=1)["status"], "rejected")
 
     def test_resume_recovers_questions_from_a_v24_dispatch_checkpoint(self):
         parent = "d2dce2bfdd45d249a232a9642e3a7089f19bf8ea"
@@ -630,7 +641,7 @@ with rollout.open("a") as stream:
 item({TURN!r}, payload)
 print("Queued message abcd for thread " + thread + ".")
 ''')
-        parent_cli = [sys.executable, "-B", "-c", bootstrap, str(source), *self.cli[2:]]
+        parent_cli = [sys.executable, "-B", "-c", bootstrap, str(source), str(BRIDGE)]
         with mock.patch.object(self, "cli", parent_cli):
             self.assertEqual(self.result(self.dispatch("--timeout", "0.5", "--report-file", str(report)), 3)["status"],
                              "timeout")
@@ -640,7 +651,7 @@ print("Queued message abcd for thread " + thread + ".")
         self.assertEqual(checkpoint["offset"], self.rollout.stat().st_size)
         self.assertEqual(record["report_before_meta"]["sha256"], hashlib.sha256(original).hexdigest())
 
-        paused = self.result(self.watch("--resume-inflight", "--round-id", "round-001"), 9)
+        paused = self.watch_sync("--resume-inflight", "--round-id", "round-001", rc=9)
         self.assertEqual((paused["turn_id"], paused["call_id"], paused["round_id"]), (TURN, CALL, "round-001"))
         updated = b"Updated fixture report.\n"
         report.write_bytes(updated)
@@ -673,7 +684,7 @@ print("Queued message aaaa for thread " + thread + ".")
 ''')
                 round_id = f"fixture-{where}"
                 round_dir = self.state_file.parent / "rounds" / round_id
-                paused = self.result(self.dispatch("--round-id", round_id, "--timeout", "3"), 9)
+                paused = self.dispatch_sync("--round-id", round_id, "--timeout", "3", rc=9)
                 self.assertEqual(paused["turn_id"], TURN)
                 prior = json.loads(self.state_file.read_bytes())["in_flight_rounds"][round_id]
                 if where == "prefix":
@@ -689,7 +700,7 @@ print("Queued message aaaa for thread " + thread + ".")
                 else:
                     self.append({"type": "session_meta", "payload": {"id": "foreign-session"}})
                 self.append(event("turn_aborted", None))
-                watched = self.result(self.watch("--resume-inflight", "--round-id", round_id), 1)
+                watched = self.watch_sync("--resume-inflight", "--round-id", round_id, rc=1)
                 self.assertEqual(watched["reason"], "rollout_session_mismatch")
                 self.assertFalse((round_dir / "result.json").exists())
                 state = json.loads(self.state_file.read_bytes())
@@ -708,16 +719,16 @@ print("Queued message aaaa for thread " + thread + ".")
 
     def test_blocking_unknown_invalid_and_already_answered_refuse(self):
         self.open_card(tool="request_user_input")
-        self.assertEqual(self.result(self.watch("--attach-active"), 9)["answer_command"], None)
-        self.assertEqual(self.result(self.answer(), 1)["status"], "blocking_desktop_required")
+        self.assertEqual(self.watch_sync("--attach-active", rc=9)["answer_command"], None)
+        self.assertEqual(self.answer_sync(rc=1)["status"], "blocking_desktop_required")
         self.assertFalse(self.replies.exists())
         self.append(response("function_call_output", call_id=CALL, output="fixture"))
-        self.assertEqual(self.result(self.answer(), 1)["answered_by"], "tool_output")
-        self.assertEqual(self.result(self.answer(call="unknown"), 1)["status"], "question_not_found")
+        self.assertEqual(self.answer_sync(rc=1)["answered_by"], "tool_output")
+        self.assertEqual(self.answer_sync(call="unknown", rc=1)["status"], "question_not_found")
         for call in ("../demo", ".", "demo..call", "☃", "a" * 129):
-            self.assertEqual(self.result(self.answer(call=call), 1)["reason"], "invalid_call_id")
+            self.assertEqual(self.answer_sync(call=call, rc=1)["reason"], "invalid_call_id")
         for answer in (" ", "answer\u202e", "[AGY-BRIDGE-RUN:demo]", "[CODEX-BRIDGE-demo]", "x" * 8193):
-            self.assertEqual(self.result(self.answer(answer=answer), 1)["reason"], "invalid_answer")
+            self.assertEqual(self.answer_sync(answer=answer, rc=1)["reason"], "invalid_answer")
 
     def test_active_ack_from_real_hook_and_duplicate_submission(self):
         self.open_card()
@@ -819,7 +830,7 @@ print("Queued message aaaa for thread " + thread + ".")
             ("--answers-json=" + first, "--answers-json", second),
         ):
             with self.subTest(flags=flags):
-                rejected = self.result(self.answer_batch(*flags), 1)
+                rejected = self.answer_batch(*flags, in_process=True)
                 self.assertEqual((rejected["status"], rejected["reason"]), ("rejected", "invalid_answer_options"))
                 self.assertFalse(self.replies.exists())
                 self.assertFalse(log.exists())
@@ -839,7 +850,7 @@ print("Queued message aaaa for thread " + thread + ".")
         self.open_card(questions=[{"title": "Choose?"}, {"title": "Choose again?"}])
         for flags in (("--question-index=x",), ("--question-index=x", "--question-index=1")):
             with self.subTest(flags=flags):
-                stdout, stderr = self.result(self.answer(*flags), 2, json_output=False)
+                stdout, stderr = self.result(self.answer(*flags, raw_source=True), 2, json_output=False)
                 self.assertEqual(stdout, "")
                 self.assertIn("usage: bridge.py answer-question", stderr)
                 self.assertIn("argument --question-index: invalid int value: 'x'", stderr)
@@ -883,20 +894,20 @@ print("Queued message aaaa for thread " + thread + ".")
         for reason, cases in malformed:
             for flags in cases:
                 with self.subTest(reason=reason, mode=flags[0].split("=")[0] if flags else None):
-                    receipt = self.result(self.answer_batch(*flags), 1)
+                    receipt = self.answer_batch(*flags, in_process=True)
                     self.assertEqual((receipt["status"], receipt["reason"]), ("rejected", reason))
                     self.assertNotIn("desktop_card_note", receipt)
                     self.assertFalse(self.replies.exists())
         # Python versions and settings differ on whether decoding this
         # integer itself fails. An out-of-range decoded index is also refused.
         huge = '--answers-json=[{"question_index":' + "9" * 5000 + ',"answer":"Yes"}]'
-        receipt = self.result(self.answer_batch(huge), 1)
+        receipt = self.answer_batch(huge, in_process=True)
         self.assertEqual(receipt["status"], "rejected")
         self.assertIn(receipt["reason"], {"invalid_answer_options", "invalid_question_index"})
         self.assertFalse(self.replies.exists())
         self.append(event("task_complete", TURN))
         log = self.queue_script('print("Queued message bbbb for thread " + thread + ".")')
-        receipt = self.result(self.answer_batch("--answer-item=0=Yes", "--answer-item=1=[CODEX-BRIDGE-demo]"), 1)
+        receipt = self.answer_batch("--answer-item=0=Yes", "--answer-item=1=[CODEX-BRIDGE-demo]", in_process=True)
         self.assertEqual(receipt["reason"], "invalid_answer")
         self.assertFalse(self.replies.exists())
         self.assertFalse(log.exists())
@@ -980,7 +991,7 @@ print("Queued message aaaa for thread " + thread + ".")
         report = self.base / "previous report.md"
         report.write_bytes(b"Previous fixture report.\n")
         self.open_card()
-        paused = self.result(self.watch("--attach-active", "--report-file", str(report)), 9)
+        paused = self.watch_sync("--attach-active", "--report-file", str(report), rc=9)
         self.append(event("task_complete", TURN))
         self.queue_script('''
 begin("followup")
@@ -1003,7 +1014,7 @@ print("Queued message abcd for thread " + thread + ".")
         for call, answer in values:
             self.append(function_call(call, questions=[{"title": "Choose?", "options": [answer]}]), completion(call))
         self.append(function_call("next-card"), completion("next-card"))
-        paused = self.result(self.watch("--attach-active"), 9)
+        paused = self.watch_sync("--attach-active", rc=9)
         for (call, answer), next_call in zip(values, (OTHER, "next-card")):
             with self.subTest(call=call):
                 self.assertEqual(paused["call_id"], call)
@@ -1054,8 +1065,8 @@ with rollout.open("a") as stream:
         print(json.dumps(row), file=stream)
 print("Queued message aaaa for thread " + thread + ".")
 ''')
-        paused = self.result(self.dispatch("--round-id=-review", "--timeout", "3"), 9)
-        receipt = self.result(self.answer())
+        paused = self.dispatch_sync("--round-id=-review", "--timeout", "3", rc=9)
+        receipt = self.answer_sync()
         command = shlex.split(receipt["watch_command"])
         self.assertIn("--resume-inflight", command)
         self.assertEqual(paused["round_id"], "-review")
@@ -1078,7 +1089,7 @@ print("Queued message aaaa for thread " + thread + ".")
         self.append(response("function_call", name="list_records", call_id="ordinary-read", arguments="{}"))
         prefix = self.rollout.read_bytes()
         output = response("function_call_output", call_id="ordinary-read",
-                          output=[{"type": "input_text", "text": str(i)} for i in range(50000)])
+                          output=[{"type": "input_text", "text": f"{i:04d}-" + "x" * 1000} for i in range(1100)])
         for sorted_keys in (False, True):
             record = (json.dumps(output, sort_keys=sorted_keys) + "\n").encode()
             self.assertGreater(len(record), bridge.APP_SERVER_LINE_LIMIT)
@@ -1088,7 +1099,7 @@ print("Queued message aaaa for thread " + thread + ".")
             self.append(event("task_complete", TURN))
             for flags in ((), ("--no-question-pause",)):
                 with self.subTest(sorted_keys=sorted_keys, flags=flags):
-                    completed = self.result(self.watch("--from-offset", str(cursor), *flags))
+                    completed = self.watch_sync("--from-offset", str(cursor), *flags)
                     self.assertEqual((completed["status"], completed["turn_id"]), ("task_complete", TURN))
 
         sorted_output = json.dumps(output, sort_keys=True)
@@ -1101,9 +1112,7 @@ print("Queued message aaaa for thread " + thread + ".")
         ):
             with self.subTest(case=case):
                 self.rollout.write_bytes(prefix + (rejected + "\n").encode())
-                refused = self.result(
-                    self.watch("--from-offset", str(self.rollout.stat().st_size), "--no-question-pause"), 1,
-                )
+                refused = self.watch_sync("--from-offset", str(self.rollout.stat().st_size), "--no-question-pause", rc=1)
                 self.assertEqual(refused["reason"], "rollout_history_unavailable")
 
     def test_from_offset_skips_oversized_custom_tool_call_output(self):
@@ -1124,7 +1133,7 @@ print("Queued message aaaa for thread " + thread + ".")
             self.append(event("task_complete", TURN))
             for flags in ((), ("--no-question-pause",)):
                 with self.subTest(sorted_keys=sorted_keys, flags=flags):
-                    completed = self.result(self.watch("--from-offset", str(cursor), *flags))
+                    completed = self.watch_sync("--from-offset", str(cursor), *flags)
                     self.assertEqual((completed["status"], completed["turn_id"]), ("task_complete", TURN))
 
     def test_plain_watch_skips_long_question_free_prefix_with_or_without_question_pause(self):
@@ -1139,7 +1148,7 @@ print("Queued message aaaa for thread " + thread + ".")
         self.append(event("task_complete", "plain"))
         for flags in ((), ("--no-question-pause",)):
             with self.subTest(flags=flags):
-                watched = self.result(self.watch("--from-offset", str(cursor), *flags, timeout="1"))
+                watched = self.watch_sync("--from-offset", str(cursor), *flags, timeout="1")
                 self.assertEqual((watched["status"], watched["turn_id"]), ("task_complete", "plain"))
 
     def test_plain_watch_pauses_on_verified_new_calls_in_a_turn_open_at_the_cursor(self):
@@ -1168,7 +1177,7 @@ print("Queued message aaaa for thread " + thread + ".")
             self.assertEqual(paused["questions"][0]["title"], "Fresh question?")
             self.assertEqual(paused["questions"][0]["header"], "Fixture")
             self.assertEqual([option["label"] for option in paused["questions"][0]["options"]], ["First", "Second"])
-        opt_out = self.result(self.watch("--from-offset", str(cursor), "--no-question-pause", timeout="0.3"), 3)
+        opt_out = self.watch_sync("--from-offset", str(cursor), "--no-question-pause", timeout="0.3", rc=3)
         self.assertEqual(opt_out["status"], "timeout")
 
         with self.rollout.open("r+b") as stream:
@@ -1176,7 +1185,7 @@ print("Queued message aaaa for thread " + thread + ".")
         self.append(event("task_complete", TURN, turnId="conflicting-turn"))
         cursor = self.rollout.stat().st_size
         self.append(function_call(), completion())
-        refused = self.result(self.watch("--from-offset", str(cursor), timeout="0.3"), 3)
+        refused = self.watch_sync("--from-offset", str(cursor), timeout="0.3", rc=3)
         self.assertEqual(refused["status"], "timeout")
 
     def test_attach_long_question_free_prefix_with_or_without_question_pause(self):
@@ -1191,9 +1200,9 @@ print("Queued message aaaa for thread " + thread + ".")
                     for _ in range(128):
                         stream.write(batch)
                 self.open_card()
-                watched = self.result(self.watch("--attach-active"), 9)
+                watched = self.watch_sync("--attach-active", rc=9)
                 self.assertEqual((watched["turn_id"], watched["call_id"]), (TURN, CALL))
-                passive = self.result(self.watch("--attach-active", "--no-question-pause", timeout="0.3"), 3)
+                passive = self.watch_sync("--attach-active", "--no-question-pause", timeout="0.3", rc=3)
                 self.assertEqual((passive["status"], passive["turn_id"]), ("timeout", TURN))
 
     def test_attach_with_limited_question_history_ignores_old_calls_and_pauses_on_fresh_calls(self):
@@ -1219,7 +1228,7 @@ print("Queued message aaaa for thread " + thread + ".")
         with self.rollout.open("ab") as stream:
             stream.write(b'{"type":"response_item","payload":{"name":"request_user_input_async"\n')
         self.open_card()
-        watched = self.result(self.watch("--attach-active", timeout="0.3"), 3)
+        watched = self.watch_sync("--attach-active", timeout="0.3", rc=3)
         self.assertEqual((watched["status"], watched["turn_id"]), ("timeout", TURN))
 
     def test_printed_standalone_commands_quote_option_shaped_project_and_runtime_with_spaces(self):
@@ -1248,9 +1257,9 @@ print("Queued message aaaa for thread " + thread + ".")
 
     def test_generated_standalone_commands_keep_question_owner_when_a_later_turn_opens(self):
         self.open_card()
-        pause = self.result(self.watch("--attach-active"), 9)
+        pause = self.watch_sync("--attach-active", rc=9)
         self.open_card(OTHER, "later")
-        self.assertEqual(self.result(self.watch("--attach-active"), 9)["call_id"], OTHER)
+        self.assertEqual(self.watch_sync("--attach-active", rc=9)["call_id"], OTHER)
         command = shlex.split(pause["watch_command"])
         self.assertIn("--attach-active", command)
         self.assertIn("--turn-id=" + TURN, command)
@@ -1260,7 +1269,7 @@ print("Queued message aaaa for thread " + thread + ".")
         self.assertEqual(watched.returncode, 9, (watched.stdout, watched.stderr))
         card = json.loads(watched.stdout)
         self.assertEqual((card["status"], card["turn_id"], card["call_id"]), ("question_pending", TURN, CALL))
-        receipt = self.result(self.answer())
+        receipt = self.answer_sync()
         command = shlex.split(receipt["watch_command"])
         watched = subprocess.run(
             [*command, "--timeout", "0.3"], env=self.env, capture_output=True, text=True, timeout=9,
@@ -1363,7 +1372,7 @@ print("Queued message aaaa for thread " + thread + ".")
 
     def test_active_watch_file_only_continues_on_pinned_turn(self):
         self.open_card()
-        refused = self.result(self.answer("--watch", "--round-id", "round-999"), 1)
+        refused = self.answer_sync("--watch", "--round-id", "round-999", rc=1)
         self.assertEqual(refused["status"], "rejected")
         self.assertFalse(self.replies.exists())
         process = self.answer("--watch", "--timeout", "4")
@@ -1405,9 +1414,9 @@ print("Queued message aaaa for thread " + thread + ".")
                 self.assertEqual(self.status()["active_turn_count"], 0)
                 self.append(event("task_started", anonymous, START))
                 self.assertEqual(self.status()["active_turn_count"], 1)
-                preview = self.result(self.dispatch("--dry-run"), 1)
+                preview = self.dispatch_sync("--dry-run", rc=1)
                 self.assertEqual(preview["reason"], "active_turn_in_progress")
-                answer = self.result(self.answer(), 1)
+                answer = self.answer_sync(rc=1)
                 self.assertEqual(answer["reason"], "different_active_turn")
                 self.assertFalse(log.exists())
 
@@ -1443,7 +1452,7 @@ print("Queued message aaaa for thread " + thread + ".")
                             event("task_complete", "later"))
                 if delayed:
                     self.append(completion())
-                answer = self.result(self.answer(), 1)
+                answer = self.answer_sync(rc=1)
                 self.assertEqual((answer["status"], answer["answered_by"]), ("already_answered", "desktop_user"))
                 self.assertFalse(log.exists())
 
@@ -1459,7 +1468,7 @@ item("new-turn", payload)
 emit("task_complete", "new-turn")
 print("Queued message abcd for thread " + thread + ".")
 ''')
-        result = self.result(self.answer("--watch", "--timeout", "3"))
+        result = self.answer_sync("--watch", "--timeout", "3")
         self.assertEqual((result["status"], result["turn_id"]), ("task_complete", "new-turn"))
         self.assertEqual(result["answer_receipt"]["delivery_mode"], "idle_turn_queue_fallback")
         self.assertEqual(result["queued_message_id"], "abcd")
@@ -1509,22 +1518,22 @@ print("Queued message abcd for thread " + thread + ".")
              "question": item["question"], "answer": answer}
             for item, answer in zip(expected_titles, ("Yes", "x = y\nSecond line"))
         ]])
-        self.assertEqual(self.result(self.answer_batch("--answer-item=0=No"), 1)["status"], "already_answered")
+        self.assertEqual(self.answer_batch_sync("--answer-item=0=No", rc=1)["status"], "already_answered")
         self.assertEqual(log.read_text().count("\n"), 1)
 
     def test_idle_batch_reserves_once_and_refuses_replay_without_watch(self):
         self.open_card(questions=[{"title": "Choose?"}, {"title": "Choose again?"}])
         self.append(event("task_complete", TURN))
         log = self.queue_script('print("Queued message bbbb for thread " + thread + ".")')
-        receipt = self.result(self.answer_batch("--answer-item=1=a=b", "--answer-item=0=Yes"))
+        receipt = self.answer_batch_sync("--answer-item=1=a=b", "--answer-item=0=Yes")
         self.assertEqual(receipt["delivery_mode"], "idle_turn_queue_fallback")
         self.assertNotIn("desktop_card_note", receipt)
-        self.assertEqual(self.result(self.answer_batch("--answer-item=0=No", "--answer-item=1=No"), 1)["status"],
+        self.assertEqual(self.answer_batch_sync("--answer-item=0=No", "--answer-item=1=No", rc=1)["status"],
                          "already_submitted")
         # Even if the owner is later observed as open again, the queue
         # reservation still excludes a second submission through the hook rail.
         self.append(event("task_started", TURN))
-        self.assertEqual(self.result(self.answer_batch("--answer-item=0=No"), 1)["status"], "already_submitted")
+        self.assertEqual(self.answer_batch_sync("--answer-item=0=No", rc=1)["status"], "already_submitted")
         self.assertEqual({p.name for p in self.replies.iterdir()}, {CALL + ".queue.json"})
         self.assertEqual(log.read_text().count("\n"), 1)
 
@@ -1552,7 +1561,7 @@ with rollout.open("a") as stream:
         stream.write(json.dumps(row) + "\\n")
 print("Queued message aaaa for thread " + thread + ".")
 ''')
-        paused = self.result(self.dispatch("--timeout", "3"), 9)
+        paused = self.dispatch_sync("--timeout", "3", rc=9)
         self.assertEqual((paused["turn_id"], paused["round_id"]), (TURN, "round-001"))
         self.append(event("task_complete", TURN))
         self.queue_script('''
@@ -1561,7 +1570,7 @@ item("new-turn", payload)
 emit("task_complete", "new-turn")
 print("Queued message bbbb for thread " + thread + ".")
 ''')
-        refused = self.result(self.answer("--watch", "--round-id", "round-001"), 1)
+        refused = self.answer_sync("--watch", "--round-id", "round-001", rc=1)
         self.assertEqual(refused["reason"], "different_round")
         self.assertEqual(len(log.read_text().splitlines()), 1)
         command = shlex.split(paused["answer_command"])
@@ -1603,7 +1612,7 @@ print("Queued message bbbb for thread " + thread + ".")
                 ]
                 log = self.queue_script("\n".join(script))
                 before = len(log.read_text().splitlines()) if log.exists() else 0
-                watch = self.result(self.answer("--watch", "--timeout", "1", call=call))
+                watch = self.answer_sync("--watch", "--timeout", "1", call=call)
                 self.assertEqual((watch["status"], watch["turn_id"], watch["queued_message_id"]),
                                  ("task_complete", "followup", "bbbb"))
                 self.assertEqual(len(log.read_text().splitlines()), before + 1)
@@ -1634,7 +1643,7 @@ item("demo-turn", payload)
 emit("task_complete", "demo-turn")
 print("Queued message bbbb for thread " + thread + ".")
 ''')
-        watched = self.result(self.answer("--watch", "--timeout", "0.6"), 3)
+        watched = self.answer_sync("--watch", "--timeout", "0.6", rc=3)
         self.assertEqual((watched["status"], watched["turn_id"]), ("timeout", None))
 
     def test_idle_fallback_rejects_exact_reply_correlated_to_two_queue_openings(self):
@@ -1649,7 +1658,7 @@ emit("task_complete", "first")
 emit("task_complete", "second")
 print("Queued message bbbb for thread " + thread + ".")
 ''')
-        watched = self.result(self.answer("--watch", "--timeout", "1"), 1)
+        watched = self.answer_sync("--watch", "--timeout", "1", rc=1)
         self.assertEqual(watched["status"], "error")
         self.assertIn("more than one queued turn", watched["note"])
         self.assertEqual(len(log.read_text().splitlines()), 1)
@@ -1663,7 +1672,7 @@ item("new-turn", payload)
 emit("turn_aborted", None)
 print("Queued message bbbb for thread " + thread + ".")
 ''')
-        result = self.result(self.answer("--watch", "--timeout", "1"), 4)
+        result = self.answer_sync("--watch", "--timeout", "1", rc=4)
         self.assertEqual((result["status"], result["turn_id"]), ("turn_aborted", "new-turn"))
         self.assertEqual(self.status()["active_turn_count"], 0)
 
@@ -1682,7 +1691,7 @@ begin({competing!r})
 emit("turn_aborted", None)
 print("Queued message bbbb for thread " + thread + ".")
 ''')
-                result = self.result(self.answer("--watch", "--timeout", "0.5", call=call), 3)
+                result = self.answer_sync("--watch", "--timeout", "0.5", call=call, rc=3)
                 self.assertEqual((result["status"], result["turn_id"]), ("timeout", "new-turn"))
                 self.assertEqual(self.status()["active_turn_count"], 1)
 
@@ -1695,7 +1704,7 @@ item("other-turn", "Unrelated input")
 emit("task_complete", "other-turn")
 print("Queued message abcd for thread " + thread + ".")
 ''')
-        result = self.result(self.answer("--watch", "--timeout", "0.7"), 3)
+        result = self.answer_sync("--watch", "--timeout", "0.7", rc=3)
         self.assertEqual(result["status"], "timeout")
         self.assertIsNone(result["turn_id"])
         self.assertEqual(result["answer_receipt"]["queued_message_id"], "abcd")
@@ -1711,9 +1720,9 @@ print("Queued message abcd for thread " + thread + ".")
                 status = self.status()
                 self.assertEqual(status["active_turn_count"], 1)
                 self.assertEqual([card["call_id"] for card in status["pending_questions"]], [CALL])
-                paused = self.result(self.watch("--attach-active"), 9)
+                paused = self.watch_sync("--attach-active", rc=9)
                 self.assertEqual((paused["turn_id"], paused["call_id"]), (TURN, CALL))
-                receipt = self.result(self.answer())
+                receipt = self.answer_sync()
                 self.assertEqual((receipt["turn_id"], receipt["delivery_mode"]), (TURN, "active_turn_file_only"))
                 reply = Path(receipt["reply_file"])
                 self.assertEqual(json.loads(reply.read_bytes())["answer"], "Yes")
@@ -1725,7 +1734,7 @@ print("Queued message abcd for thread " + thread + ".")
         self.append(event("turn_aborted", None, thread_id=THREAD))
         status = self.status()
         self.assertEqual((status["active_turn_count"], status["pending_questions"]), (0, []))
-        stopped = self.result(self.watch("--from-offset", str(cursor)), 4)
+        stopped = self.watch_sync("--from-offset", str(cursor), rc=4)
         self.assertEqual(stopped["status"], "turn_aborted")
 
     def test_conflicting_terminal_identity_cannot_close_card_or_enable_queue(self):
@@ -1741,7 +1750,7 @@ print("Queued message abcd for thread " + thread + ".")
                 self.open_card()
                 self.append(terminal)
                 queue = self.queue_script('raise SystemExit("Unexpected enqueue")')
-                answer = self.result(self.answer(), 1)
+                answer = self.answer_sync(rc=1)
                 self.assertEqual(answer["reason"], "unverified_question_turn")
                 status = self.status()
                 self.assertEqual((status["active_turn_count"], status["pending_questions"]), (1, []))
@@ -1758,7 +1767,7 @@ emit("task_complete", "next", thread_id="foreign-thread")
 emit("task_complete", "next", turnId="different-turn")
 print("Queued message bbbb for thread " + thread + ".")
 ''')
-        watch = self.result(self.answer("--watch", "--timeout", "0.6"), 3)
+        watch = self.answer_sync("--watch", "--timeout", "0.6", rc=3)
         self.assertEqual((watch["status"], watch["turn_id"]), ("timeout", "next"))
 
     def test_fallback_watch_correlates_exact_parsed_reply_within_keyed_multipart_message(self):
@@ -1776,7 +1785,7 @@ emit("item_completed", "next", item={"type": "UserMessage", "content": [
 emit("task_complete", "next")
 print("Queued message bbbb for thread " + thread + ".")
 ''')
-        watch = self.result(self.answer("--watch", "--timeout", "2"))
+        watch = self.answer_sync("--watch", "--timeout", "2")
         self.assertEqual((watch["status"], watch["turn_id"]), ("task_complete", "next"))
 
     def test_idle_queue_reservation_blocks_replay_for_accepted_or_ambiguous_submission(self):
@@ -1786,20 +1795,20 @@ print("Queued message bbbb for thread " + thread + ".")
                 self.open_card(call, turn)
                 self.append(event("task_complete", turn))
                 log = self.queue_script(behavior)
-                self.result(self.answer(call=call), int(index != 0))
-                self.assertEqual(self.result(self.answer(call=call), 1)["status"], "already_submitted")
+                self.answer_sync(call=call, rc=int(index != 0))
+                self.assertEqual(self.answer_sync(call=call, rc=1)["status"], "already_submitted")
         self.assertEqual(len(log.read_text().splitlines()), 2)
 
     def test_idle_queue_explicit_refusal_releases_reservation_for_retry(self):
         self.open_card()
         self.append(event("task_complete", TURN))
         log = self.queue_script('print("rejected", file=sys.stderr)\nsys.exit(1)')
-        refused = self.result(self.answer(), 1)
+        refused = self.answer_sync(rc=1)
         self.assertEqual(refused["reason"], "queue_rejected")
         fence = self.replies / (CALL + ".queue.json")
         self.assertFalse(fence.exists())
         self.queue_script('print("Queued message abcd for thread " + thread + ".")')
-        self.assertEqual(self.result(self.answer())["queued_message_id"], "abcd")
+        self.assertEqual(self.answer_sync()["queued_message_id"], "abcd")
         self.assertEqual(json.loads(fence.read_bytes())["state"], "accepted")
         self.assertEqual(len(log.read_text().splitlines()), 2)
 
@@ -1810,9 +1819,9 @@ print("Queued message bbbb for thread " + thread + ".")
         queued = json.dumps({"input": [{"text": "Environment context"}, {"text": native}]})
         live._seed_queue_db(self.home, [("demo-queue-item", THREAD, queued, 1)])
         log = self.queue_script('print("rejected", file=sys.stderr)\nsys.exit(1)')
-        refused = self.result(self.answer(), 1)
+        refused = self.answer_sync(rc=1)
         self.assertEqual(refused["reason"], "queue_outcome_unknown")
-        self.assertEqual(self.result(self.answer(), 1)["status"], "already_submitted")
+        self.assertEqual(self.answer_sync(rc=1)["status"], "already_submitted")
         self.assertEqual(len(log.read_text().splitlines()), 1)
 
     def test_idle_queue_retains_fence_for_multipart_or_torn_queue_reply(self):
@@ -1828,8 +1837,8 @@ print("Queued message bbbb for thread " + thread + ".")
                 queued = body[:-1] + ', "input":[]}' if torn else body
                 live._seed_queue_db(self.home, [("fixture-queue-row", THREAD, queued, 1)])
                 log = self.queue_script('print("rejected", file=sys.stderr)\nsys.exit(1)')
-                self.assertEqual(self.result(self.answer(call=call), 1)["reason"], "queue_outcome_unknown")
-                self.assertEqual(self.result(self.answer(call=call), 1)["status"], "already_submitted")
+                self.assertEqual(self.answer_sync(call=call, rc=1)["reason"], "queue_outcome_unknown")
+                self.assertEqual(self.answer_sync(call=call, rc=1)["status"], "already_submitted")
                 self.assertEqual(len(log.read_text().splitlines()), index + 1)
 
     def test_idle_queue_retains_fence_for_late_or_uninspectable_native_reply(self):
@@ -1845,8 +1854,8 @@ print("Queued message bbbb for thread " + thread + ".")
                 queued = json.dumps([{"type": "text", "text": native}])
                 live._seed_queue_db(self.home, [("demo-queue-item", THREAD, queued, 1)])
                 log = self.queue_script('print("rejected", file=sys.stderr)\nsys.exit(1)')
-                self.assertEqual(self.result(self.answer(call=call), 1)["reason"], "queue_outcome_unknown")
-                self.assertEqual(self.result(self.answer(call=call), 1)["status"], "already_submitted")
+                self.assertEqual(self.answer_sync(call=call, rc=1)["reason"], "queue_outcome_unknown")
+                self.assertEqual(self.answer_sync(call=call, rc=1)["status"], "already_submitted")
                 self.assertEqual(len(log.read_text().splitlines()), index + 1)
 
     def test_idle_preexisting_active_reply_and_different_active_turn_refused(self):
@@ -1854,16 +1863,16 @@ print("Queued message bbbb for thread " + thread + ".")
         self.write_record(CALL + ".json", self.reply_record())
         self.append(event("task_complete", TURN))
         log = self.queue_script('raise SystemExit("Unexpected enqueue")')
-        self.assertEqual(self.result(self.answer(), 1)["status"], "already_submitted")
+        self.assertEqual(self.answer_sync(rc=1)["status"], "already_submitted")
         self.append(event("task_started", "other-turn"))
-        result = self.result(self.answer(), 1)
+        result = self.answer_sync(rc=1)
         self.assertEqual(result["reason"], "different_active_turn")
         self.assertFalse(log.exists())
 
     def test_unknown_owner_is_not_eligible_for_fallback(self):
         self.append(function_call(), completion(turn="unknown-turn"))
         log = self.queue_script('raise SystemExit("Unexpected enqueue")')
-        self.assertEqual(self.result(self.answer(), 1)["reason"], "unverified_question_turn")
+        self.assertEqual(self.answer_sync(rc=1)["reason"], "unverified_question_turn")
         self.assertFalse(log.exists())
 
     def test_symlink_reply_directory_and_fifo_sidecar_refuse_without_blocking(self):
@@ -1871,13 +1880,13 @@ print("Queued message bbbb for thread " + thread + ".")
         other = self.base / "other"
         other.mkdir(mode=0o700)
         self.replies.symlink_to(other, target_is_directory=True)
-        self.assertEqual(self.result(self.answer(), 1)["status"], "rejected")
+        self.assertEqual(self.answer_sync(rc=1)["status"], "rejected")
         self.assertEqual(list(other.iterdir()), [])
         self.replies.unlink()
         self.replies.mkdir(mode=0o700)
         os.mkfifo(self.replies / (CALL + ".json"), mode=0o600)
         self.assertFalse(self.status()["pending_questions"][0]["reply_submitted"])
-        self.assertEqual(self.result(self.answer(), 1)["status"], "rejected")
+        self.assertEqual(self.answer_sync(rc=1)["status"], "rejected")
 
     def test_unbound_hook_has_no_side_effects(self):
         self.open_card()
@@ -2077,13 +2086,13 @@ print("Queued message bbbb for thread " + thread + ".")
         self.open_card()
         wire = bridge._question_wire()
         too_large = '"' * 8192
-        refused = self.result(self.answer(answer=too_large), 1)
+        refused = self.answer_sync(answer=too_large, rc=1)
         self.assertEqual((refused["reason"], refused["reply_limit_bytes"]), ("reply_too_large", 16384))
         self.assertIn("Shorten the answer", refused["note"])
         self.assertFalse(self.replies.exists())
         remaining = wire.REPLY_LIMIT - len(wire.encode_reply_json(self.reply_record(answer="")))
         boundary_answer = '"' * (remaining // 2) + "a" * (remaining % 2)
-        result = self.result(self.answer(answer=boundary_answer))
+        result = self.answer_sync(answer=boundary_answer)
         data = Path(result["reply_file"]).read_bytes()
         self.assertEqual(len(data), wire.REPLY_LIMIT)
         self.assertEqual(json.loads(data)["answer"], boundary_answer)
@@ -2100,10 +2109,10 @@ print("Queued message bbbb for thread " + thread + ".")
         remaining = wire.REPLY_LIMIT - len(wire.encode_reply_json(batch))
         boundary = '"' * (remaining // 2) + "z" * (remaining % 2)
         common = "--answer-item=0=" + batch["answers"][0]["answer"]
-        receipt = self.result(self.answer_batch(common, "--answer-item=1=" + boundary + "z"), 1)
+        receipt = self.answer_batch_sync(common, "--answer-item=1=" + boundary + "z", rc=1)
         self.assertEqual(receipt["reason"], "reply_too_large")
         self.assertFalse(self.replies.exists())
-        receipt = self.result(self.answer_batch(common, "--answer-item=1=" + boundary))
+        receipt = self.answer_batch_sync(common, "--answer-item=1=" + boundary)
         self.assertEqual(len(Path(receipt["reply_file"]).read_bytes()), wire.REPLY_LIMIT)
         self.assertNotIn("desktop_card_note", receipt)
 
@@ -2115,7 +2124,7 @@ print("Queued message bbbb for thread " + thread + ".")
         quote_answer = '"' * 8192
         for mode in (("--answer-item=0=" + quote_answer,),
                      ("--answers-json=" + json.dumps([{"question_index": 0, "answer": quote_answer}]),)):
-            receipt = self.result(self.answer_batch(*mode), 1)
+            receipt = self.answer_batch_sync(*mode, rc=1)
             self.assertEqual(receipt["reason"], "reply_too_large")
             self.assertFalse(self.replies.exists())
             self.assertFalse(log.exists())
@@ -2124,11 +2133,11 @@ print("Queued message bbbb for thread " + thread + ".")
         remaining = wire.REPLY_LIMIT - len(bridge._question_replies_xml(CALL, items).encode("utf-8"))
         boundary = '"' * (remaining // 2) + "z" * (remaining % 2)
         common = "--answer-item=0=" + items[0]["answer"]
-        receipt = self.result(self.answer_batch(common, "--answer-item=1=" + boundary + "z"), 1)
+        receipt = self.answer_batch_sync(common, "--answer-item=1=" + boundary + "z", rc=1)
         self.assertEqual(receipt["reason"], "reply_too_large")
         self.assertFalse(self.replies.exists())
         self.assertFalse(log.exists())
-        self.result(self.answer_batch(common, "--answer-item=1=" + boundary))
+        self.answer_batch_sync(common, "--answer-item=1=" + boundary)
         self.assertEqual(len(json.loads(log.read_text()).encode("utf-8")), wire.REPLY_LIMIT)
 
     def test_idle_native_wire_keeps_independent_8_kib_answer_limit(self):
@@ -2136,7 +2145,7 @@ print("Queued message bbbb for thread " + thread + ".")
         self.append(event("task_complete", TURN))
         log = self.queue_script('print("Queued message bbbb for thread " + thread + ".")')
         answer = '"' * 8192
-        self.assertEqual(self.result(self.answer(answer=answer))["delivery_mode"], "idle_turn_queue_fallback")
+        self.assertEqual(self.answer_sync(answer=answer)["delivery_mode"], "idle_turn_queue_fallback")
         native = json.loads(log.read_text())
         self.assertEqual(bridge._question_wire().native_replies(native).envelopes[0][0]["answer"], answer)
         self.assertFalse((self.replies / (CALL + ".json")).exists())

@@ -250,8 +250,12 @@ The [skill](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex
 
 The v2 bridge runs on macOS. Linux `inotify` pull requests are welcome.
 
+Run tests in parallel, exercise both PATH environments, or use standard unittest discovery.
+
 ```bash
-python3 -B -m unittest discover -s tests -v
+python3 -B scripts/run_tests.py
+python3 -B scripts/run_tests.py --dual-env
+python3 -B -m unittest discover -s tests
 bash -n scripts/install.sh
 ```
 
@@ -507,8 +511,12 @@ bridge dispatch --project example-project --round-id ROUND_ID --dry-run --json
 
 v2 桥接功能支持 macOS，欢迎提交 Linux `inotify` 支持的 PR。
 
+可并行运行测试、依次验证无 Codex 和常规 PATH 环境，或使用 unittest 的标准测试发现命令。
+
 ```bash
-python3 -B -m unittest discover -s tests -v
+python3 -B scripts/run_tests.py
+python3 -B scripts/run_tests.py --dual-env
+python3 -B -m unittest discover -s tests
 bash -n scripts/install.sh
 ```
 

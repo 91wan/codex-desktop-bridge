@@ -24,7 +24,7 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import unquote, urlsplit
 
-from _loader import bridge
+from _loader import bridge, invoke_bridge
 
 
 def _seed_queue_db(codex_home: Path, rows: list[tuple[str, str, str, int]]) -> Path:
@@ -192,6 +192,21 @@ class TestCliJsonFlags(unittest.TestCase):
         assert_json_flag(bridge.build_parser(), ())
 
 
+def _at_kqueue_wait(follower, *callbacks):
+    """Advance the fixture only after the watcher has drained the previous step."""
+    real_wait = follower.watcher.wait
+    steps = iter(callbacks)
+
+    def wait(_timeout):
+        step = next(steps, None)
+        if step is None:
+            raise AssertionError("Unexpected kqueue wait after the fixture's final write")
+        step()
+        return real_wait(0)
+
+    return mock.patch.object(follower.watcher, "wait", side_effect=wait)
+
+
 class TestRound2P1EventAndFingerprintFixes(unittest.TestCase):
     def test_p1_1_short_file_append_does_not_replay_old_events(self) -> None:
         """P1-1: growing a file from 85B -> 934B must verify True and NOT replay pre-watch task_complete."""
@@ -236,7 +251,6 @@ class TestRound2P1EventAndFingerprintFixes(unittest.TestCase):
             st = bridge.TurnWatchState(run_token=token)
 
             def rewrite_same_inode() -> None:
-                time.sleep(0.15)
                 # Keep identical header (>512B), rewrite rest in-place to a LARGER size with our token BEFORE old offset!
                 ev_user = json.dumps({
                     "type": "response_item",
@@ -255,9 +269,9 @@ class TestRound2P1EventAndFingerprintFixes(unittest.TestCase):
                     f.write((header + ev_user + ev_done + pad_tail).encode("utf-8"))
                     f.flush()
 
-            threading.Thread(target=rewrite_same_inode, daemon=True).start()
             try:
-                status = follower.wait_for_terminal(st, timeout_sec=5.0, start_timeout_sec=4.0)
+                with _at_kqueue_wait(follower, rewrite_same_inode):
+                    status = follower.wait_for_terminal(st, timeout_sec=5.0, start_timeout_sec=4.0)
             finally:
                 follower.close()
             self.assertEqual(status, "task_complete")
@@ -278,8 +292,7 @@ class TestRound2P1EventAndFingerprintFixes(unittest.TestCase):
             st = bridge.TurnWatchState(run_token=token)
             matched_ids: list[str] = []
 
-            def split_across_rotation() -> None:
-                time.sleep(0.1)
+            def write_marker() -> None:
                 with open(p, "ab") as f:
                     f.write((json.dumps({
                         "type": "response_item",
@@ -291,23 +304,26 @@ class TestRound2P1EventAndFingerprintFixes(unittest.TestCase):
                         },
                     }) + "\n").encode("utf-8"))
                     f.flush()
-                time.sleep(0.2)
-                # Rotate: rename old file away, wait 0.2s, create new file containing ONLY task_complete(turn-persist)
+
+            def rotate() -> None:
+                self.assertEqual(matched_ids, ["turn-persist"])
                 p.rename(tmp_path / "rollout-2026-11-30-tidrot2.jsonl.old")
-                time.sleep(0.2)
+
+            def write_terminal() -> None:
+                self.assertTrue(follower.pending_reopen)
                 p.write_text(
                     json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "turn-persist", "last_agent_message": "SPLIT_OK"}}) + "\n",
                     encoding="utf-8",
                 )
 
-            threading.Thread(target=split_across_rotation, daemon=True).start()
             try:
-                status = follower.wait_for_terminal(
-                    st,
-                    timeout_sec=5.0,
-                    start_timeout_sec=4.0,
-                    on_checkpoint=lambda cp: matched_ids.append(cp["target_turn_id"]),
-                )
+                with _at_kqueue_wait(follower, write_marker, rotate, write_terminal):
+                    status = follower.wait_for_terminal(
+                        st,
+                        timeout_sec=5.0,
+                        start_timeout_sec=4.0,
+                        on_checkpoint=lambda cp: matched_ids.append(cp["target_turn_id"]),
+                    )
             finally:
                 follower.close()
             self.assertEqual(status, "task_complete")
@@ -327,15 +343,15 @@ class TestRound2P1EventAndFingerprintFixes(unittest.TestCase):
             st = bridge.TurnWatchState(run_token="proj:round-001:gap", target_turn_id="turn-gap", active_turns={"turn-gap"})
 
             def recreate_later() -> None:
-                time.sleep(0.25)
+                self.assertTrue(follower.pending_reopen)
                 p.write_text(
                     json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "turn-gap", "last_agent_message": "GAP_OK"}}) + "\n",
                     encoding="utf-8",
                 )
 
-            threading.Thread(target=recreate_later, daemon=True).start()
             try:
-                status = follower.wait_for_terminal(st, timeout_sec=5.0, start_timeout_sec=3.0)
+                with _at_kqueue_wait(follower, recreate_later):
+                    status = follower.wait_for_terminal(st, timeout_sec=5.0, start_timeout_sec=3.0)
             finally:
                 follower.close()
             self.assertEqual(status, "task_complete")
@@ -560,26 +576,28 @@ class TestRound2P1EventAndFingerprintFixes(unittest.TestCase):
             follower.open()
             st = bridge.TurnWatchState(run_token=None)
 
-            def writer() -> None:
-                time.sleep(0.1)
-                # Grow past 512B with non-terminal noise, then trigger NOTE_ATTRIB via utime
-                with open(p, "ab") as f:
-                    f.write((json.dumps({"type": "event_msg", "payload": {"type": "token_count", "pad": "x" * 800}}) + "\n").encode("utf-8"))
-                    f.flush()
-                os.utime(p, None)
-                time.sleep(0.15)
-                ev = json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t-live", "last_agent_message": "LIVE_OK"}}) + "\n"
-                with open(p, "ab") as f:
-                    f.write(ev[:30].encode("utf-8"))
-                    f.flush()
-                time.sleep(0.1)
-                with open(p, "ab") as f:
-                    f.write(ev[30:].encode("utf-8"))
-                    f.flush()
+            ev = json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t-live", "last_agent_message": "LIVE_OK"}}) + "\n"
+            noise = json.dumps({"type": "event_msg", "payload": {"type": "token_count", "pad": "x" * 800}}) + "\n"
 
-            threading.Thread(target=writer, daemon=True).start()
+            def grow_and_touch() -> None:
+                with p.open("ab") as stream:
+                    stream.write(noise.encode("utf-8"))
+                os.utime(p, None)
+
+            def begin_line() -> None:
+                self.assertEqual(follower.parsed_offset, start_off + len(noise))
+                with p.open("ab") as stream:
+                    stream.write(ev[:30].encode("utf-8"))
+
+            def finish_line() -> None:
+                self.assertEqual(follower.offset, start_off + len(noise) + 30)
+                self.assertEqual(follower.parsed_offset, start_off + len(noise))
+                with p.open("ab") as stream:
+                    stream.write(ev[30:].encode("utf-8"))
+
             try:
-                status = follower.wait_for_terminal(st, timeout_sec=5.0, start_timeout_sec=0)
+                with _at_kqueue_wait(follower, grow_and_touch, begin_line, finish_line):
+                    status = follower.wait_for_terminal(st, timeout_sec=5.0, start_timeout_sec=0)
             finally:
                 follower.close()
             self.assertEqual(status, "task_complete")
@@ -602,13 +620,15 @@ class TestRound2P1EventAndFingerprintFixes(unittest.TestCase):
             follower.open()
             token = "proj:round-001:busy123"
             st = bridge.TurnWatchState(run_token=token, active_turns=pre_active)
-            ready = threading.Event()
+            now = 100.0
 
-            def run_seq() -> None:
-                if not ready.wait(timeout=5.0):
-                    return
-                # The prior turn must keep the watcher alive beyond the 0.25s start timeout.
-                time.sleep(0.65)
+            def pass_start_deadline() -> None:
+                nonlocal now
+                # Reevaluate the watchdog while the prior turn is still open.
+                now += 0.65
+
+            def finish_prior_and_target() -> None:
+                self.assertEqual(st.active_turns, {"prior-turn"})
                 lines = [
                     json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "prior-turn"}}),
                     json.dumps({
@@ -626,15 +646,14 @@ class TestRound2P1EventAndFingerprintFixes(unittest.TestCase):
                     f.write(("\n".join(lines) + "\n").encode("utf-8"))
                     f.flush()
 
-            writer = threading.Thread(target=run_seq)
-            writer.start()
             try:
-                status = follower.wait_for_terminal(
-                    st, timeout_sec=5.0, start_timeout_sec=0.25,
-                    queued_msg_id="msg-busy", on_wait=ready.set,
-                )
+                with (_at_kqueue_wait(follower, pass_start_deadline, finish_prior_and_target),
+                      mock.patch.object(bridge, "time", wraps=time) as clock):
+                    clock.monotonic.side_effect = lambda: now
+                    status = follower.wait_for_terminal(
+                        st, timeout_sec=5.0, start_timeout_sec=0.25, queued_msg_id="msg-busy",
+                    )
             finally:
-                writer.join()
                 follower.close()
             self.assertEqual(status, "task_complete")
 
@@ -1573,21 +1592,27 @@ class TestRound3AdversarialFixes(unittest.TestCase):
             follower.open()
             tok = "p:round-001:batch99"
             st = bridge.TurnWatchState(run_token=tok)
-            ready = threading.Event()
+            now = 100.0
 
-            def write_sequence() -> None:
-                if not ready.wait(timeout=6.0):
-                    return
-                # At +0.90s, append both prior-turn events in one write so they share a drain batch.
-                time.sleep(0.90)
+            def write_prior_batch() -> None:
+                nonlocal now
+                # Both events arrive together at +0.90s, within the initial idle window.
+                now = 100.90
                 with open(p, "ab") as f:
                     f.write((
                         json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t-prior"}}) + "\n"
                         + json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t-prior"}}) + "\n"
                     ).encode("utf-8"))
                     f.flush()
-                # At +2.00s, the 1.55s initial deadline has passed and the refreshed deadline is at +2.45s.
-                time.sleep(1.10)
+
+            def pass_initial_deadline() -> None:
+                nonlocal now
+                self.assertFalse(st.active_turns)
+                self.assertEqual(follower.parsed_offset, p.stat().st_size)
+                # Watchdog iteration after the original +1.55s and before the refreshed +2.45s deadline.
+                now = 102.0
+
+            def write_target() -> None:
                 with open(p, "ab") as f:
                     f.write((
                         json.dumps({
@@ -1602,15 +1627,14 @@ class TestRound3AdversarialFixes(unittest.TestCase):
                     ).encode("utf-8"))
                     f.flush()
 
-            writer = threading.Thread(target=write_sequence)
-            writer.start()
             try:
-                status = follower.wait_for_terminal(
-                    st, timeout_sec=6.0, start_timeout_sec=1.55,
-                    queued_msg_id="msg-b", on_wait=ready.set,
-                )
+                with (_at_kqueue_wait(follower, write_prior_batch, pass_initial_deadline, write_target),
+                      mock.patch.object(bridge, "time", wraps=time) as clock):
+                    clock.monotonic.side_effect = lambda: now
+                    status = follower.wait_for_terminal(
+                        st, timeout_sec=6.0, start_timeout_sec=1.55, queued_msg_id="msg-b",
+                    )
             finally:
-                writer.join()
                 follower.close()
             self.assertEqual(status, "task_complete")
 
@@ -3734,11 +3758,11 @@ class TestReconcile(unittest.TestCase):
                 stream.write(self.record(event))
 
     def cli(self, command, *args, project=True):
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            rc = bridge.main(["--bridges-dir", str(self.root), "--codex-home", str(self.home),
-                              command, *(("--project", self.project) if project else ()), *args])
-        return rc, out.getvalue(), err.getvalue()
+        return invoke_bridge(
+            ["--bridges-dir", str(self.root), "--codex-home", str(self.home),
+             command, *(("--project", self.project) if project else ()), *args],
+            cwd=self.base, env=dict(os.environ, CODEX_HOME=str(self.home), CODEX_BRIDGE_SIDEBAR_BADGE="0"),
+        )
 
     def reconcile(self, *args, project=True, expected=0):
         guarded = ("find_codex_binary", "_probe_codex_cli", "get_queued_items_for_thread", "KqueueWatcher",

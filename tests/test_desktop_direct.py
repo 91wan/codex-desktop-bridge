@@ -26,6 +26,22 @@ from test_bridge import _seed_queue_db
 DIRECT_SERVER_ARGS = ["--disable", "plugins", "app-server", "--stdio"]
 
 
+@contextlib.contextmanager
+def virtual_clock(on_advance=None):
+    elapsed = 0.0
+
+    def advance(delay):
+        nonlocal elapsed
+        elapsed += delay
+        if on_advance is not None:
+            on_advance(elapsed)
+
+    with mock.patch.object(bridge, "time", wraps=time) as clock:
+        clock.monotonic.side_effect = lambda: elapsed
+        clock.sleep.side_effect = advance
+        yield
+
+
 FAKE_CLI = r'''
 import json
 import os
@@ -516,6 +532,29 @@ class DesktopDirectTests(unittest.TestCase):
         self.writer = "idle"
         return self.options["id"]
 
+    def seed_bound_chat(self):
+        """Seed the durable result of new-task for archive-only contracts."""
+        thread = self.options["id"]
+        rollout = self.codex / "sessions" / "2025" / "01" / "01" / f"rollout-2025-01-01T00-01-00-{thread}.jsonl"
+        rollout.parent.mkdir(parents=True, exist_ok=True)
+        self.append_archive_events(rollout, {"type": "session_meta", "payload": {
+            "id": thread, "cwd": str(self.workspace), "source": "vscode", "originator": "codex-desktop-bridge",
+            **({"history_mode": self.options["history_mode"]} if "history_mode" in self.options else {}),
+        }})
+        self.change(
+            "INSERT INTO threads (id, rollout_path, updated_at, originator, source, cwd, first_user_message, "
+            "archived, archived_at, attached_thread_parent_id) VALUES (?, ?, 1, ?, 'vscode', ?, '', 0, NULL, NULL)",
+            (thread, str(rollout), "codex-desktop-bridge", str(self.workspace)),
+        )
+        self.slot.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.slot.with_name(".state.lock").touch(mode=0o600)
+        self.slot.write_text(json.dumps({
+            "project": "target", "bound": True, "thread_id": thread, "codex_home": str(self.codex),
+            "repo_path": str(self.workspace), "rollout_path": str(rollout), "codex_bin": str(self.selected_cli),
+        }), encoding="utf-8")
+        self.writer = "idle"
+        return thread
+
     def use_paginated_history(self):
         self.options["history_mode"] = "paginated"
         self.change("ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'paginated'")
@@ -859,7 +898,7 @@ class DesktopDirectTests(unittest.TestCase):
 
     def test_direct_settings_resume_timeout_keeps_recovery_without_replay(self):
         self.options["settings_rpc_failure"] = {"thread/resume": "stall"}
-        result = self.receipt(self.new("--thinking", "high", "--timeout", "4"), 6, "recovery_required", "timeout")
+        result = self.receipt(self.new("--thinking", "high", "--timeout", "2.75"), 6, "recovery_required", "timeout")
         self.assertIn("Do not rerun new-task --direct", result["recovery"]["instruction"])
         self.assertEqual(self.methods().count("thread/resume"), 1)
         self.assertFalse(self.slot.exists())
@@ -1047,15 +1086,24 @@ class DesktopDirectTests(unittest.TestCase):
                         raise OSError("fixture could not start")
                     return launch(argv, **kwargs)
 
-                with mock.patch.object(bridge.subprocess, "Popen", side_effect=spawn):
+                real_probe = bridge._probe_app_server
+
+                def probe_with_headroom(binary, scratch, *, timeout=2.0):
+                    return real_probe(binary, scratch, timeout=max(timeout, 8.0))
+
+                with (mock.patch.object(bridge.subprocess, "Popen", side_effect=spawn),
+                      mock.patch.object(bridge, "_probe_app_server", side_effect=probe_with_headroom)):
                     result = self.new()
                 self.assertEqual(args.count(DIRECT_SERVER_ARGS), 1)
                 self.assertIn(["app-server", "--help"], args)
                 self.assertNotIn("thread/start", self.methods())
                 self.assertFalse(self.slot.exists())
+                startup_methods = [entry["request"]["method"] for entry in self.events()[before:] if "request" in entry]
                 if failure == "initialize_rpc_error":
                     self.receipt(result, 1, "rejected", "app_server_rejected")
+                    self.assertEqual(startup_methods, ["initialize"])
                 else:
+                    self.assertEqual(startup_methods, [])
                     receipt = self.receipt(result, 1, "rejected", "app_server_startup_failed")
                     self.assertEqual(receipt["detail"],
                                      "The direct app server could not start or initialize with the plugin suppression override.")
@@ -1514,7 +1562,7 @@ class DesktopDirectTests(unittest.TestCase):
                 self.assertIn("does not advertise app-server --stdio", plain.output)
                 self.assertIn("process group is still present", plain.output)
             with self.clean_test_helpers():
-                receipt = self.receipt(self.new("--timeout", "1.85"), 3, "timeout", "timeout")
+                receipt = self.receipt(self.new("--timeout", "1.60"), 3, "timeout", "timeout")
                 self.assertEqual(receipt["process_cleanup"], "unverified")
                 self.assertIn("process group is still present", receipt["process_cleanup_detail"])
         self.assertFalse(self.requests())
@@ -1649,7 +1697,7 @@ class DesktopDirectTests(unittest.TestCase):
     def test_timeout_bounded_for_stalled_native_process(self):
         self.options.update(transport="stall", ignore_term=True)
         start = time.monotonic()
-        receipt = self.receipt(self.new("--timeout", "4"), 6, "recovery_required", "timeout")
+        receipt = self.receipt(self.new("--timeout", "2.75"), 6, "recovery_required", "timeout")
         self.assertLess(time.monotonic() - start, 7)
         self.assertNotIn("thread_id", receipt)
         self.assertEqual(self.methods().count("thread/start"), 1)
@@ -1975,7 +2023,7 @@ class DesktopDirectTests(unittest.TestCase):
         self.assertFalse(self.events())
 
     def test_archive_lost_ack_retains_binding_and_recovers_archived_victim_without_replay(self):
-        thread = self.create_for_archive()
+        thread = self.seed_bound_chat()
         self.options.update(archive_lost_ack=True, archive_catalog="original")
         first = self.receipt(self.archive(), 6, "recovery_required", "app_server_eof")
         self.assertEqual(first["thread_id"], thread)
@@ -2006,7 +2054,7 @@ class DesktopDirectTests(unittest.TestCase):
         self.assertTrue(self.state()["bound"])
 
     def test_archive_native_subtree_follows_transitive_edges_with_any_status_and_cycles(self):
-        target = self.create_for_archive()
+        target = self.seed_bound_chat()
         intermediate = self.add_spawned_thread(target, status="closed")
         grandchild = self.add_spawned_thread(intermediate, status="open", project="protected")
         self.change("INSERT INTO thread_spawn_edges VALUES (?,?,?)", (grandchild, target, "closed"))
@@ -2027,7 +2075,7 @@ class DesktopDirectTests(unittest.TestCase):
         self.assertFalse(self.state()["bound"])
 
     def test_archive_unknown_lineage_with_other_binding_blocks_native_request_only(self):
-        target = self.create_for_archive()
+        target = self.seed_bound_chat()
         self.add_spawned_thread(target, project="protected")
         self.change("DROP TABLE thread_spawn_edges")
         self.receipt(self.archive(), 1, "rejected", "archive_scope_unverified")
@@ -2071,7 +2119,7 @@ class DesktopDirectTests(unittest.TestCase):
         self.assertEqual(self.get_field("archived", protected), 0)
 
     def test_archive_refuses_state_db_replaced_after_native_scope_check(self):
-        self.create_for_archive()
+        self.seed_bound_chat()
         check = bridge._assert_direct_archive_subtree
 
         def changed(*args):
@@ -2102,7 +2150,7 @@ class DesktopDirectTests(unittest.TestCase):
         self.assertFalse(self.calls)
 
     def test_archive_unbind_durability_uncertainty_preserves_exact_receipt(self):
-        thread = self.create_for_archive()
+        thread = self.seed_bound_chat()
         with mock.patch.object(bridge, "_sync_directory_chain", side_effect=OSError("fixture sync failed")) as sync:
             result = self.receipt(self.archive(), 6, "recovery_required", "durability_unconfirmed")
         self.assertEqual(sync.call_count, 2)
@@ -2199,7 +2247,7 @@ class DesktopDirectTests(unittest.TestCase):
         for scratch_dir in ("/var/tmp", "/tmp"):
             with self.subTest(scratch_dir=scratch_dir):
                 self.make_fixture(scratch_dir=scratch_dir)
-                thread = self.create_for_archive()
+                thread = self.seed_bound_chat()
                 original = Path(self.get_field("rollout_path"))
                 aliased = Path("/") / original.relative_to("/private")
                 self.assertTrue(aliased.is_relative_to(scratch_dir))
@@ -2221,7 +2269,7 @@ class DesktopDirectTests(unittest.TestCase):
                 self.assertFalse(self.state()["bound"])
 
     def test_self_archive_turn_history_admits_only_settled_records(self):
-        self.create_for_archive()
+        self.seed_bound_chat()
         self.writer = "active"
         original = Path(self.get_field("rollout_path"))
         initial = self.slot.read_bytes()
@@ -2280,7 +2328,7 @@ class DesktopDirectTests(unittest.TestCase):
                     self.assertEqual(self.slot.read_bytes(), initial)
 
     def test_direct_archive_reports_latest_open_turn_and_attach_command(self):
-        self.create_for_archive()
+        self.seed_bound_chat()
         self.writer = "active"
         original = Path(self.get_field("rollout_path"))
         prefix = original.read_bytes()
@@ -2339,7 +2387,7 @@ class DesktopDirectTests(unittest.TestCase):
         self.assertEqual(len(self.events()), before)
 
     def test_direct_archive_attach_command_accepts_option_like_project_names(self):
-        self.create_for_archive()
+        self.seed_bound_chat()
         self.writer = "active"
         project = "-option"
         state = {**self.state(), "project": project}
@@ -2357,7 +2405,7 @@ class DesktopDirectTests(unittest.TestCase):
         self.assertTrue(args.attach_active)
 
     def test_self_archive_rejects_symlink_and_missing_preflight_schema(self):
-        self.create_for_archive()
+        self.seed_bound_chat()
         self.writer = "active"
         original = Path(self.get_field("rollout_path"))
         initial = self.slot.read_bytes()
@@ -2374,7 +2422,7 @@ class DesktopDirectTests(unittest.TestCase):
         self.assertEqual(self.slot.read_bytes(), initial)
 
     def test_self_archive_rejects_prebound_descendant_and_unverified_lineage(self):
-        thread = self.create_for_archive()
+        thread = self.seed_bound_chat()
         self.writer = "active"
         child = self.add_spawned_thread(thread, project="protected")
         self.change("UPDATE thread_spawn_edges SET parent_thread_id=? WHERE child_thread_id=?", (thread.upper(), child))
@@ -2427,7 +2475,7 @@ class DesktopDirectTests(unittest.TestCase):
         self.assertEqual(self.slot.read_bytes(), initial)
 
     def test_self_archive_rechecks_writer_and_falls_back_to_app_server(self):
-        self.create_for_archive()
+        self.seed_bound_chat()
         with (self.queue_process() as (_, calls),
               mock.patch.object(bridge, "_direct_writer_state", side_effect=["active", "idle", "idle", "idle"])):
             result = self.receipt(self.archive(), 0, "archived")
@@ -2437,7 +2485,7 @@ class DesktopDirectTests(unittest.TestCase):
         self.assertEqual(self.methods().count("thread/archive"), 1)
 
     def test_self_archive_launch_holds_both_locks_but_wait_allows_unrelated_bind(self):
-        thread = self.create_for_archive()
+        thread = self.seed_bound_chat()
         friend = self.add_spawned_thread(str(uuid.uuid4()))
         original = Path(self.get_field("rollout_path"))
         self.writer = "active"
@@ -2500,7 +2548,7 @@ class DesktopDirectTests(unittest.TestCase):
         self.assertEqual(confirmation.call_count, 4)
 
     def test_self_archive_requires_post_enqueue_timestamp_even_after_writer_and_move(self):
-        thread = self.create_for_archive()
+        thread = self.seed_bound_chat()
         original = Path(self.get_field("rollout_path"))
         self.writer = "active"
         initial = self.slot.read_bytes()
@@ -2521,7 +2569,7 @@ class DesktopDirectTests(unittest.TestCase):
 
     def test_self_archive_detects_only_matching_post_offset_completion(self):
         self.use_paginated_history()
-        self.create_for_archive()
+        self.seed_bound_chat()
         self.writer = "active"
         original = Path(self.get_field("rollout_path"))
         initial = self.slot.read_bytes()
@@ -2558,7 +2606,8 @@ class DesktopDirectTests(unittest.TestCase):
                     self.append_archive_events(original, *records)
                     return 0
 
-                with self.queue_process(wait=wait), mock.patch.object(bridge.secrets, "token_hex", return_value=request_id):
+                with (self.queue_process(wait=wait), virtual_clock(),
+                      mock.patch.object(bridge.secrets, "token_hex", return_value=request_id)):
                     reason = "archive_unconfirmed" if case in ("ours", "native", "ours-with-error", "marker-before-start") else "timeout"
                     result = self.receipt(self.archive("--timeout", "0.6"), 6, "recovery_required", reason)
                 self.assertEqual(result["request_id"], request_id)
@@ -2567,7 +2616,7 @@ class DesktopDirectTests(unittest.TestCase):
                 self.assertEqual(self.slot.read_bytes(), initial)
 
     def test_self_archive_correlates_unkeyed_user_message_only_to_sole_eligible_queue_turn(self):
-        thread = self.create_for_archive()
+        thread = self.seed_bound_chat()
         self.writer = "active"
         original = Path(self.get_field("rollout_path"))
         initial = self.slot.read_bytes()
@@ -2611,7 +2660,7 @@ class DesktopDirectTests(unittest.TestCase):
                     self.append_archive_events(original, *records)
                     return 0
 
-                with self.queue_process(wait=wait) as (_, calls):
+                with self.queue_process(wait=wait) as (_, calls), virtual_clock():
                     with mock.patch.object(bridge.secrets, "token_hex", return_value=request_id):
                         result = self.receipt(self.archive("--timeout", "0.55"), 6, "recovery_required", reason)
                     self.assertEqual(len(calls), 1)
@@ -2621,7 +2670,7 @@ class DesktopDirectTests(unittest.TestCase):
                 self.assertEqual(self.slot.read_bytes(), initial)
 
     def test_self_archive_distinguishes_typed_startup_from_competing_user_input(self):
-        thread = self.create_for_archive()
+        thread = self.seed_bound_chat()
         self.writer = "active"
         original = Path(self.get_field("rollout_path"))
         initial = self.slot.read_bytes()
@@ -2681,7 +2730,7 @@ class DesktopDirectTests(unittest.TestCase):
                     self.append_archive_events(original, queued, *records, done)
                     return 0
 
-                with self.queue_process(wait=wait) as (_, calls):
+                with self.queue_process(wait=wait) as (_, calls), virtual_clock():
                     with mock.patch.object(bridge.secrets, "token_hex", return_value=request_id):
                         result = self.receipt(self.archive("--timeout", "0.65"), 6, "recovery_required", reason)
                     self.assertEqual(len(calls), 1)
@@ -2700,7 +2749,7 @@ class DesktopDirectTests(unittest.TestCase):
         for case, position, malformed_owner, include_context in cases:
             with self.subTest(case=case):
                 self.make_fixture()
-                thread = self.create_for_archive()
+                thread = self.seed_bound_chat()
                 self.writer = "active"
                 initial = self.slot.read_bytes()
                 request_id = "a" * 32
@@ -2754,9 +2803,9 @@ class DesktopDirectTests(unittest.TestCase):
             pending_archive = True
             return 0
 
-        def advance(delay):
+        def advance(now):
             nonlocal elapsed, pending_archive
-            elapsed += delay
+            elapsed = now
             append_due_bytes()
             if pending_archive and elapsed >= archive_delay:
                 pending_archive = False
@@ -2766,9 +2815,7 @@ class DesktopDirectTests(unittest.TestCase):
 
         with (self.queue_process(wait=wait) as (_, calls),
               mock.patch.object(bridge.secrets, "token_hex", return_value=request_id),
-              mock.patch.object(bridge, "time", wraps=bridge.time) as clock):
-            clock.monotonic.side_effect = lambda: elapsed
-            clock.sleep.side_effect = advance
+              virtual_clock(advance)):
             result = self.archive("--timeout", "1")
             self.assertEqual(len(calls), 1)
         return result
@@ -2803,7 +2850,7 @@ class DesktopDirectTests(unittest.TestCase):
         for case, records, expects_early_failure in cases:
             with self.subTest(case=case):
                 self.make_fixture()
-                thread = self.create_for_archive()
+                thread = self.seed_bound_chat()
                 self.writer = "active"
                 initial = self.slot.read_bytes()
                 execution = self.archive_with_delayed_readback(thread, records, request_id)
@@ -2848,7 +2895,7 @@ class DesktopDirectTests(unittest.TestCase):
         for case, input_kind, position, expects_early_failure in cases:
             with self.subTest(case=case):
                 self.make_fixture()
-                thread = self.create_for_archive()
+                thread = self.seed_bound_chat()
                 self.writer = "active"
                 initial = self.slot.read_bytes()
                 start = event("task_started", "sole")
@@ -2913,7 +2960,7 @@ class DesktopDirectTests(unittest.TestCase):
         for case, records, expects_early_failure in cases:
             with self.subTest(case=case):
                 self.make_fixture()
-                thread = self.create_for_archive()
+                thread = self.seed_bound_chat()
                 self.writer = "active"
                 initial = self.slot.read_bytes()
                 execution = self.archive_with_delayed_readback(thread, records, request_id)
@@ -2962,7 +3009,7 @@ class DesktopDirectTests(unittest.TestCase):
         for case, records, writes, expected_suffix in cases:
             with self.subTest(case=case):
                 self.make_fixture()
-                thread = self.create_for_archive()
+                thread = self.seed_bound_chat()
                 self.writer = "active"
                 original = Path(self.get_field("rollout_path"))
                 initial = self.slot.read_bytes()
@@ -3026,7 +3073,7 @@ class DesktopDirectTests(unittest.TestCase):
         for case, records, writes, expects_early_failure in cases:
             with self.subTest(case=case):
                 self.make_fixture()
-                thread = self.create_for_archive()
+                thread = self.seed_bound_chat()
                 self.writer = "active"
                 initial = self.slot.read_bytes()
                 execution = self.archive_with_delayed_readback(thread, records, request_id, tail_writes=writes)
@@ -3067,7 +3114,7 @@ class DesktopDirectTests(unittest.TestCase):
         for form, identity, context in cases:
             with self.subTest(form=form, identity=identity, context=context):
                 self.make_fixture()
-                thread = self.create_for_archive()
+                thread = self.seed_bound_chat()
                 self.writer = "active"
                 initial = self.slot.read_bytes()
                 turn = "second" if context == "second-owner" else "first"
@@ -3090,7 +3137,7 @@ class DesktopDirectTests(unittest.TestCase):
                     self.assertEqual(self.get_field("archived", thread), 1)
 
     def test_self_archive_rechecks_rollout_after_prompt_assembly(self):
-        self.create_for_archive()
+        self.seed_bound_chat()
         self.writer = "active"
         original = Path(self.get_field("rollout_path"))
         initial = self.slot.read_bytes()
@@ -3112,7 +3159,7 @@ class DesktopDirectTests(unittest.TestCase):
         self.assertEqual(self.slot.read_bytes(), initial)
 
     def test_self_archive_preserves_binding_on_queue_wait_and_launch_uncertainty(self):
-        self.create_for_archive()
+        self.seed_bound_chat()
         self.writer = "active"
         initial = self.slot.read_bytes()
         for failing_stage, exception, reason in (
@@ -3139,7 +3186,7 @@ class DesktopDirectTests(unittest.TestCase):
                 self.assertEqual(self.slot.read_bytes(), initial)
 
     def test_self_archive_delayed_execution_after_timeout_can_only_clean_up_existing_archive(self):
-        thread = self.create_for_archive()
+        thread = self.seed_bound_chat()
         original = Path(self.get_field("rollout_path"))
         self.writer = "active"
         initial = self.slot.read_bytes()
@@ -3156,7 +3203,7 @@ class DesktopDirectTests(unittest.TestCase):
         self.assertFalse(self.state()["bound"])
 
     def test_self_archive_reproves_rollout_after_wait_and_preserves_binding_on_change(self):
-        thread = self.create_for_archive()
+        thread = self.seed_bound_chat()
         original = Path(self.get_field("rollout_path"))
         self.writer = "active"
         initial = self.slot.read_bytes()
@@ -3180,7 +3227,7 @@ class DesktopDirectTests(unittest.TestCase):
         self.assertEqual(self.slot.read_bytes(), initial)
 
     def test_self_archive_refuses_move_back_to_sessions_during_final_rollout_selection(self):
-        thread = self.create_for_archive()
+        thread = self.seed_bound_chat()
         original = Path(self.get_field("rollout_path"))
         relocated = self.codex / "archived_sessions" / original.name
         self.writer = "active"
@@ -3214,7 +3261,7 @@ class DesktopDirectTests(unittest.TestCase):
         self.assertEqual(self.slot.read_bytes(), initial)
 
     def test_self_archive_bounds_final_namespace_contention_and_keeps_binding(self):
-        thread = self.create_for_archive()
+        thread = self.seed_bound_chat()
         original = Path(self.get_field("rollout_path"))
         self.writer = "active"
         initial = self.slot.read_bytes()
@@ -3233,7 +3280,7 @@ class DesktopDirectTests(unittest.TestCase):
             self.assertEqual(self.slot.read_bytes(), initial)
 
     def test_archive_refuses_open_turn_unknown_writer_queue_and_inflight(self):
-        thread = self.create_for_archive()
+        thread = self.seed_bound_chat()
         before = len(self.events())
         initial = self.slot.read_bytes()
         self.append_archive_events(Path(self.get_field("rollout_path")), self.archive_event("task_started", "open"))
@@ -3258,7 +3305,7 @@ class DesktopDirectTests(unittest.TestCase):
         self.assertEqual(len(self.events()), before)
 
     def test_direct_modes_refuse_pending_relay_and_unsettled_round_history(self):
-        thread = self.create_for_archive()
+        thread = self.seed_bound_chat()
         before = len(self.events())
         state = self.state()
         claim = {"action": "archive", "project": "target", "launcher_project": "launcher", "launcher_round_id": "round-001",
@@ -3287,7 +3334,7 @@ class DesktopDirectTests(unittest.TestCase):
         self.check_reaped()
 
     def test_archive_refuses_replaced_rollout_and_ambiguous_archived_evidence(self):
-        thread = self.create_for_archive()
+        thread = self.seed_bound_chat()
         active = Path(self.get_field("rollout_path"))
         original = active.read_bytes()
         active.write_text(json.dumps({"type": "session_meta", "payload": {"id": str(uuid.uuid4())}}) + "\n")
@@ -3388,7 +3435,7 @@ class DesktopDirectTests(unittest.TestCase):
                 config.unlink()
 
     def test_runtime_discovery_status_paths_and_block_reasons(self):
-        thread = self.create_for_archive()
+        thread = self.seed_bound_chat()
         original = Path(self.get_field("rollout_path"))
         initial = self.slot.read_bytes()
 
@@ -3453,7 +3500,7 @@ class DesktopDirectTests(unittest.TestCase):
             with self.subTest(phase=phase, code=code, persistent=persistent):
                 # Restore the binding after each case so the same fixture can be reused.
                 if not self.slot.exists():
-                    thread = self.create_for_archive()
+                    thread = self.seed_bound_chat()
                     initial = self.slot.read_bytes()
                     original = Path(self.get_field("rollout_path"))
                 else:

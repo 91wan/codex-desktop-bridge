@@ -8,7 +8,6 @@ import importlib.util
 import io
 import json
 import os
-import py_compile
 from pathlib import Path
 import re
 import shlex
@@ -21,13 +20,12 @@ from html.parser import HTMLParser
 from types import SimpleNamespace
 from unittest import mock
 
-from _loader import PACKAGE_DIR, ROOT, bridge
+from _loader import BRIDGE, PACKAGE_DIR, ROOT, bridge, cached_cli
 from test_config_models import FIXTURE_SERVER, NEW_DEFAULTS, NEW_SOURCES, NEW_UNSET
 
 
 SERVER = ROOT / "mcp" / "server.py"
 APP = ROOT / "mcp" / "app.html"
-BRIDGE = PACKAGE_DIR / "bridge.py"
 URI = "ui://codex-desktop-bridge/defaults.html"
 MIME = "text/html;profile=mcp-app"
 
@@ -47,30 +45,14 @@ class McpAppTests(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         cls.addClassCleanup(scratch.cleanup)
         layout = Path(scratch.name).resolve()
-        # Compile the current source once for repeated fixture subprocesses. Real
-        # stdio and Bridge entry-point tests also run straight from the checkout.
-        bytecode = layout / "bridge.pyc"
-        py_compile.compile(str(BRIDGE), cfile=str(bytecode), doraise=True)
-        cls.cached_bridge_import = (
-            "import sys\n"
-            "from importlib import machinery, util\n"
-            f'loader = machinery.SourcelessFileLoader("bridge", {str(bytecode)!r})\n'
-            f'spec = util.spec_from_file_location("bridge", {str(BRIDGE)!r}, loader=loader)\n'
-            "bridge = util.module_from_spec(spec)\n"
-            'sys.modules["bridge"] = bridge\n'
-            "loader.exec_module(bridge)\n"
-        )
-        cls.cached_cli = layout / "skills" / PACKAGE_DIR.name / "bridge.py"
-        cls.cached_cli.parent.mkdir(parents=True)
-        cls.cached_cli.write_text(
-            cls.cached_bridge_import
-            + f"sys.argv[0] = {str(BRIDGE)!r}\n"
-            + "raise SystemExit(bridge.main())\n",
-            encoding="utf-8",
-        )
+        cls.cached_cli, cls.cached_bridge_import = cached_cli()
+        bridge_entry = layout / "skills" / PACKAGE_DIR.name / "bridge.py"
+        bridge_entry.parent.mkdir(parents=True)
+        shutil.copyfile(cls.cached_cli, bridge_entry)
         cls.cached_server = layout / "mcp" / "server.py"
         cls.cached_server.parent.mkdir()
         shutil.copyfile(SERVER, cls.cached_server)
+        shutil.copyfile(APP, layout / "mcp" / "app.html")
 
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -105,11 +87,12 @@ class McpAppTests(unittest.TestCase):
     def probes(self):
         return sum("argv" in json.loads(line) for line in self.log.read_text().splitlines())
 
-    def exchange(self, *messages, server=SERVER):
+    def exchange(self, *messages, server=None):
+        server = self.cached_server if server is None else server
         payload = b"".join((message if isinstance(message, bytes) else json.dumps(message).encode()) + b"\n"
                            for message in messages)
         proc = subprocess.run([sys.executable, "-B", str(server)], input=payload, env=self.env,
-                              capture_output=True, timeout=20)
+                              cwd=self.base, capture_output=True, timeout=20)
         self.assertEqual(proc.returncode, 0, proc.stderr.decode())
         return [json.loads(line) for line in proc.stdout.splitlines()]
 
@@ -120,16 +103,17 @@ class McpAppTests(unittest.TestCase):
             request["params"] = params
         return request
 
-    def tool(self, name, args, *, server=SERVER):
+    def tool(self, name, args, *, server=None):
         response, = self.exchange(self.request("tools/call", {"name": name, "arguments": args}), server=server)
         return response
 
-    def update(self, args, *, server=SERVER):
+    def update(self, args, *, server=None):
         return self.tool("app_update_defaults", args, server=server)["result"]
 
-    def list_profiles(self, *flags, cli=BRIDGE):
+    def list_profiles(self, *flags, cli=None):
+        cli = self.cached_cli if cli is None else cli
         proc = subprocess.run([sys.executable, "-B", str(cli), "profiles", "--json", *flags],
-                              env=self.env, capture_output=True, timeout=5)
+                              env=self.env, cwd=self.base, capture_output=True, timeout=5)
         self.assertEqual(proc.returncode, 0, proc.stderr.decode())
         return json.loads(proc.stdout)
 
@@ -146,6 +130,7 @@ class McpAppTests(unittest.TestCase):
             self.request("missing", request_id=4),
             self.request("ping", [], 5),
             self.request("ping", request_id=6),
+            server=SERVER,
         )
         self.assertEqual(len(replies), 9)
         initialize = replies[0]["result"]
@@ -180,6 +165,7 @@ class McpAppTests(unittest.TestCase):
             self.request("resources/read", {"uri": URI}),
             self.request("resources/read", {"uri": "ui://demo-project/unknown.html"}),
             self.request("tools/list"),
+            server=SERVER,
         )
         resource, = listed["result"]["resources"]
         self.assertEqual(resource, {
@@ -242,7 +228,7 @@ class McpAppTests(unittest.TestCase):
         self.profile("team-review.md", "<!-- INLINE_DIRECTIVE: Confirm test evidence. -->\n# Body only\n")
         self.root.joinpath("config.json").write_text('{"thinking":"alternate-effort","default_profile":"team-review"}')
         self.config.chmod(0o600)
-        result = self.tool("open_codex_defaults", {})["result"]
+        result = self.tool("open_codex_defaults", {}, server=SERVER)["result"]
         data = result["structuredContent"]
         self.assertIs(result["isError"], False)
         self.assertEqual(data["catalog"]["status"], "ok")
@@ -370,7 +356,7 @@ class McpAppTests(unittest.TestCase):
         self.config.write_bytes(before)
         self.config.chmod(0o600)
         proc = subprocess.run([sys.executable, "-B", str(BRIDGE), "config", "set", "--ui-locale=en", "--json"],
-                              env=self.env, capture_output=True, timeout=5)
+                              env=self.env, cwd=self.base, capture_output=True, timeout=5)
         self.assertEqual(proc.returncode, 1, proc.stderr.decode())
         receipt = json.loads(proc.stdout)
         self.assertEqual(receipt["status"], "error")
@@ -877,7 +863,7 @@ class McpAppTests(unittest.TestCase):
         (self.profiles / "folder.md").mkdir()
         os.mkfifo(self.profiles / "fifo.md")
         (self.profiles / "link.md").symlink_to(self.profiles / "without.md")
-        result = self.list_profiles()
+        result = self.list_profiles(cli=BRIDGE)
         custom = {row["name"]: row for row in result["profiles"] if row["source"] == "custom"}
         self.assertEqual({name for name, row in custom.items() if row["valid"]}, {"with", "without"})
         for name, expected in {

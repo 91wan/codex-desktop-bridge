@@ -20,7 +20,7 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
-from _loader import PACKAGE_DIR, bridge
+from _loader import BRIDGE, bridge, cached_cli, invoke_bridge
 from test_bridge import _add_subagent, _seed_queue_db, _seed_state_db, _seed_subagent_schema
 from test_dispatch_profile import tree_image
 
@@ -111,8 +111,8 @@ class LiveWatchFixture(unittest.TestCase):
         _seed_queue_db(self.home, [])
         self.state_file = self.runtime / "projects" / "fixture" / "state.json"
         self.round_dir = self.state_file.parent / "rounds" / "round-001"
-        self.cli = [
-            sys.executable, "-B", str(PACKAGE_DIR / "bridge.py"),
+        self.cli = [sys.executable, "-B", str(cached_cli()[0])]
+        self.cli_args = [
             "--codex-home", str(self.home), "--bridges-dir", str(self.runtime),
         ]
         self.env = {
@@ -121,9 +121,9 @@ class LiveWatchFixture(unittest.TestCase):
             "CODEX_BIN": str(self.base / "fixture-codex"),
             "FIXTURE_ROLLOUT": str(self.rollout),
         }
-        binding = self.result(self.launch(
+        binding = self.run_inprocess(
             "bind", "--project", "fixture", "--thread", "fixture-thread", CODEX_BIN="/usr/bin/true",
-        ))
+        )
         self.assertEqual(binding["state"]["thread_id"], "fixture-thread")
 
     def append(self, *items):
@@ -131,10 +131,11 @@ class LiveWatchFixture(unittest.TestCase):
             for item in items:
                 stream.write((json.dumps(item, ensure_ascii=False) + "\n").encode("utf-8"))
 
-    def launch(self, *args, json_output=True, **environment):
+    def launch(self, *args, json_output=True, raw_source=False, **environment):
+        prefix = [sys.executable, "-B", str(BRIDGE)] if raw_source else self.cli
         child = subprocess.Popen(
-            [*self.cli, *args, *(("--json",) if json_output else ())],
-            env={**self.env, **environment}, stdin=subprocess.DEVNULL,
+            [*prefix, *self.cli_args, *args, *(("--json",) if json_output else ())],
+            cwd=self.base, env={**self.env, **environment}, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
         )
 
@@ -148,7 +149,17 @@ class LiveWatchFixture(unittest.TestCase):
 
     def result(self, child, rc=0, *, json_output=True):
         stdout, stderr = child.communicate(timeout=9)
-        self.assertEqual(child.returncode, rc, (stdout, stderr))
+        return self.check_output(child.returncode, stdout, stderr, rc, json_output)
+
+    def run_inprocess(self, *args, json_output=True, rc=0, **environment):
+        actual, stdout, stderr = invoke_bridge(
+            [*self.cli_args, *args, *(("--json",) if json_output else ())],
+            cwd=self.base, env={**self.env, **environment}, capture_exit=True,
+        )
+        return self.check_output(actual, stdout, stderr, rc, json_output)
+
+    def check_output(self, actual, stdout, stderr, rc, json_output):
+        self.assertEqual(actual, rc, (stdout, stderr))
         if json_output:
             self.assertEqual(stderr, "")
             return json.loads(stdout)
@@ -157,12 +168,20 @@ class LiveWatchFixture(unittest.TestCase):
     def watch(self, *args, timeout="5", **env):
         return self.launch("watch", "--project", "fixture", "--timeout", timeout, *args, **env)
 
+    def watch_sync(self, *args, rc=0, timeout="5", json_output=True, **env):
+        return self.run_inprocess("watch", "--project", "fixture", "--timeout", timeout, *args,
+                                  rc=rc, json_output=json_output, **env)
+
     def dispatch(self, *args, json_output=True):
         return self.launch("dispatch", "--project", "fixture", "--mode", "custom",
                            "--task-text", "Synthetic task", *args, json_output=json_output)
 
+    def dispatch_sync(self, *args, rc=0, json_output=True, **env):
+        return self.run_inprocess("dispatch", "--project", "fixture", "--mode", "custom",
+                                  "--task-text", "Synthetic task", *args, rc=rc, json_output=json_output, **env)
+
     def status(self, *args):
-        return self.result(self.launch("status", *(args or ("--project", "fixture"))))
+        return self.run_inprocess("status", *(args or ("--project", "fixture")))
 
     def assert_open(self, result, active_id, started_at, count):
         self.assertEqual(
@@ -226,7 +245,7 @@ class ActiveTurnTests(LiveWatchFixture):
         self.assert_open(self.status(), None, None, None)
         os.mkfifo(self.rollout)
         self.assert_open(self.status(), None, None, None)
-        self.result(self.watch("--attach-active"), 1, json_output=False)
+        self.watch_sync("--attach-active", rc=1, json_output=False)
         self.assertFalse((self.runtime / ".sidebar_badges").exists())
 
     def test_live_status_and_attach_watch_project_client_turn_id(self):
@@ -279,7 +298,7 @@ class ActiveTurnTests(LiveWatchFixture):
         self.append(event("task_started", None, START, client_turn_id="first-client"),
                     event("task_started", None, START, client_turn_id="second-client"),
                     event("task_complete", None, END, client_turn_id="terminal-client"))
-        result = self.result(self.watch("--from-offset", str(offset), timeout="0"))
+        result = self.watch_sync("--from-offset", str(offset), timeout="0")
         self.assertEqual((result["status"], result["client_turn_id"]), ("task_complete", "terminal-client"))
         self.append(event("task_complete", None, END))
 
@@ -287,7 +306,7 @@ class ActiveTurnTests(LiveWatchFixture):
         self.append(event("task_started", None, START, client_turn_id="anonymous-client"),
                     event("task_started", "keyed", START, client_turn_id="keyed-client"),
                     event("task_complete", None, END))
-        result = self.result(self.watch("--from-offset", str(offset), timeout="0"))
+        result = self.watch_sync("--from-offset", str(offset), timeout="0")
         self.assertEqual((result["status"], result["client_turn_id"]), ("task_complete", "anonymous-client"))
         self.append(event("task_complete", "keyed", END))
 
@@ -302,7 +321,7 @@ class ActiveTurnTests(LiveWatchFixture):
                 self.append(event("task_started", None, START, client_turn_id="anonymous-client"),
                             event("task_started", "parallel", START, client_turn_id="keyed-client"),
                             event("turn_aborted", None, END, **fields))
-                result = self.result(self.watch("--from-offset", str(offset), timeout="0"), 4)
+                result = self.watch_sync("--from-offset", str(offset), timeout="0", rc=4)
                 self.assertEqual((result["status"], result["turn_id"], result["client_turn_id"]),
                                  ("turn_aborted", None, expected_id))
             self.append(event("task_complete", "parallel", END))
@@ -310,7 +329,7 @@ class ActiveTurnTests(LiveWatchFixture):
         offset = self.rollout.stat().st_size
         self.append(event("task_started", "sole", START, client_turn_id="keyed-client"),
                     event("turn_aborted", None, END))
-        result = self.result(self.watch("--from-offset", str(offset), timeout="0"), 4)
+        result = self.watch_sync("--from-offset", str(offset), timeout="0", rc=4)
         self.assertEqual((result["status"], result["turn_id"], result["client_turn_id"]),
                          ("turn_aborted", None, "keyed-client"))
 
@@ -342,7 +361,7 @@ class ActiveTurnTests(LiveWatchFixture):
                              'print(f"Queued'),
                     encoding="utf-8",
                 )
-                receipt = self.result(self.dispatch("--timeout", "2"), expected_code)
+                receipt = self.dispatch_sync("--timeout", "2", rc=expected_code)
                 saved = json.loads((Path(receipt["task_path"]).parent / "result.json").read_bytes())
                 self.assertEqual((receipt["status"], receipt["turn_id"], receipt["client_turn_id"]),
                                  (expected_status, "queued", expected_id))
@@ -350,12 +369,13 @@ class ActiveTurnTests(LiveWatchFixture):
                                  (expected_status, "queued", expected_id))
 
     def test_no_open_turn_and_conflicting_flags(self):
-        _, stderr = self.result(self.watch("--attach-active"), 1, json_output=False)
+        _, stderr = self.result(self.watch("--attach-active", raw_source=True), 1, json_output=False)
         self.assertIn("No active open turn", stderr)
         self.assertIn("plain watch", stderr)
         for flags in (("--from-offset", "0"), ("--resume-inflight",), ("--round-id", "round-001"), ("--reverify-report",)):
             with self.subTest(flags=flags):
-                _, stderr = self.result(self.watch("--attach-active", *flags), 1, json_output=False)
+                _, stderr = self.run_inprocess("watch", "--project", "fixture", "--timeout", "5", "--attach-active", *flags,
+                                               rc=1, json_output=False)
                 self.assertIn(f"--attach-active cannot be combined with {flags[0]}", stderr)
 
     def test_attach_unkeyed_turn_ignores_keyed_completion_and_uses_opening_timestamp(self):
@@ -375,11 +395,13 @@ class ActiveTurnTests(LiveWatchFixture):
         self.append(event("task_started", None, START), event("turn_started", None, START))
         self.append(event("task_complete", None, END))
         self.assert_open(self.status(), None, None, 1)
-        _, stderr = self.result(self.watch("--attach-active"), 1, json_output=False)
+        _, stderr = self.run_inprocess("watch", "--project", "fixture", "--timeout", "5", "--attach-active",
+                                       rc=1, json_output=False)
         self.assertIn("latest open turn is ambiguous", stderr)
         self.append(event("turn_complete", None, END))
         self.assert_open(self.status(), None, None, 0)
-        _, stderr = self.result(self.watch("--attach-active"), 1, json_output=False)
+        _, stderr = self.run_inprocess("watch", "--project", "fixture", "--timeout", "5", "--attach-active",
+                                       rc=1, json_output=False)
         self.assertIn("No active open turn", stderr)
 
     def test_rewritten_anonymous_opening_cannot_match_a_replacement(self):
@@ -439,10 +461,10 @@ class ReviewerLoopTests(LiveWatchFixture):
     def test_repeat_guarded_resume_keeps_owner_and_original_quota_until_terminal(self):
         thread = self.configure_real_tree()
         self.fixture_queue()
-        preview = self.result(self.dispatch("--dry-run", "--max-reviewers", "2"))
+        preview = self.dispatch_sync("--dry-run", "--max-reviewers", "2")
         self.assertEqual(preview["max_reviewers_per_round"], 2)
         self.assertFalse(self.round_dir.exists())
-        paused = self.result(self.dispatch("--max-reviewers=1", "--rework", "--batch-id=batch"), 10)
+        paused = self.dispatch_sync("--max-reviewers=1", "--rework", "--batch-id=batch", rc=10)
         self.assertEqual((paused["turn_id"], paused["thread_id"], paused["observed_reviewers"]), ("queued", thread, 2))
         self.assertEqual(paused["subagent_telemetry"]["active_children"], 0)
         self.assertNotIn("interrupt_command", paused)
@@ -454,11 +476,11 @@ class ReviewerLoopTests(LiveWatchFixture):
         self.assertIsNone(dispatch["checkpoint"]["terminal_status"])
         self.assertFalse((self.round_dir / "result.json").exists())
         for _ in range(2):
-            again = self.result(self.watch("--resume-inflight", "--round-id", "round-001", "--max-reviewers=1"), 10)
+            again = self.watch_sync("--resume-inflight", "--round-id", "round-001", "--max-reviewers=1", rc=10)
             self.assertEqual((again["round_id"], again["turn_id"]), ("round-001", "queued"))
             self.assertEqual(json.loads(self.state_file.read_bytes()), before)
         self.append(event("turn_aborted", "queued", END, reason="interrupted"))
-        stopped = self.result(self.watch("--resume-inflight", "--round-id", "round-001", "--no-loop-guard"), 4)
+        stopped = self.watch_sync("--resume-inflight", "--round-id", "round-001", "--no-loop-guard", rc=4)
         self.assertEqual(stopped["abort_reason"], "interrupted")
         self.assertEqual(stopped["subagent_telemetry"]["scope"], "turn")
         self.assertEqual(stopped["subagent_telemetry"]["spawned_total"], 2)
@@ -638,7 +660,7 @@ class TerminalObservationTests(LiveWatchFixture):
             self.usage("resp-two", usage=second, turn_token_usage={"total_tokens": 200}),
             self.snapshot(40, 40), event("turn_complete", "ours", END), self.usage("after-terminal"),
         )
-        result = self.result(self.watch("--from-offset", str(floor)))
+        result = self.watch_sync("--from-offset", str(floor))
         totals = {"input_tokens": 150, "cached_input_tokens": 30, "output_tokens": 50,
                   "reasoning_output_tokens": 12, "total_tokens": 200}
         self.assertEqual(result["token_usage"], {"coverage": "observed", "source": "token_usage_record", "totals": totals,
