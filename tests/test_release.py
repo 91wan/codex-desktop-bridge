@@ -2,7 +2,9 @@
 
 import contextlib
 import datetime as dt
+import fcntl
 import fnmatch
+import http.server
 import importlib.metadata
 import importlib.util
 import io
@@ -11,11 +13,13 @@ import os
 import re
 import shlex
 import shutil
+import socketserver
 import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import xml.etree.ElementTree as ET
 import zipfile
@@ -120,6 +124,7 @@ def _path_findings(path):
 def _isolated_env(home, **extra):
     env = dict(os.environ)
     for key in (
+        "ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN",
         "ANTIGRAVITY_PLUGINS_DIR", "CODEX_BIN", "CODEX_BRIDGE_BIN", "CODEX_BRIDGE_HOME",
         "CODEX_DESKTOP_BRIDGE_HOME", "CODEX_HOME", "PYTHONPATH", "PYTHONHOME",
     ):
@@ -167,7 +172,7 @@ class ReleaseLayoutTests(unittest.TestCase):
             manifest["description"],
             "Orchestrate and review tasks in live Codex Desktop chats from Antigravity via codex queue and macOS kqueue.",
         )
-        self.assertEqual(manifest["version"], "2.8.1")
+        self.assertEqual(manifest["version"], "2.8.2")
         self.assertEqual(manifest["author"], {"name": "91wan", "url": "https://github.com/91wan"})
         self.assertEqual(manifest["homepage"], PROJECT_URL)
         self.assertEqual(manifest["repository"], PROJECT_URL)
@@ -194,6 +199,9 @@ class ReleaseLayoutTests(unittest.TestCase):
         skill = (PACKAGE_DIR / "SKILL.md").read_text(encoding="utf-8")
         self.assertEqual(PACKAGE_DIR.name, manifest["name"])
         self.assertRegex(skill, r"\A---\nname: " + BRAND + r"\n")
+        frontmatter, end, _ = skill.partition("\n---\n")
+        self.assertTrue(end)
+        self.assertIn("\nmetadata:\n  icon: swap_horiz\n", frontmatter + "\n")
         for name in ("protocol.md", "recovery.md"):
             self.assertIn("references/" + name, skill)
             self.assertTrue((PACKAGE_DIR / "references" / name).is_file())
@@ -374,7 +382,7 @@ class ReleaseLayoutTests(unittest.TestCase):
                     )
                     self.assertEqual(run.returncode, 0, run.stderr)
                 wheel, = wheels.glob("*.whl")
-                self.assertTrue(wheel.name.startswith("codex_desktop_bridge-2.8.1-"))
+                self.assertTrue(wheel.name.startswith("codex_desktop_bridge-2.8.2-"))
                 with zipfile.ZipFile(wheel) as archive:
                     metadata, = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
                     self.assertIn(f"Version: {manifest['version']}", archive.read(metadata).decode("utf-8").splitlines())
@@ -428,6 +436,21 @@ class ReleaseLayoutTests(unittest.TestCase):
             self.assertEqual(Path(resolved.stdout.strip()), installed / "templates")
 
 
+def _installer():
+    script = ROOT / "scripts" / "install.sh"
+    definitions = script.read_text(encoding="utf-8").split("<<'PY'\n", 1)[1].rsplit("\ntry:\n    main()", 1)[0]
+    installer = {}
+    exec(compile(definitions, str(script), "exec"), installer)
+    return installer
+
+
+class RefreshServer(http.server.HTTPServer):
+    def server_bind(self):
+        # Skip HTTPServer's reverse DNS lookup.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
+
 class InstallerTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -447,6 +470,168 @@ class InstallerTests(unittest.TestCase):
             ["bash", str(ROOT / "scripts" / "install.sh"), "--source", str(self.source), *args],
             env=_isolated_env(self.home, **extra), cwd=self.base, capture_output=True, text=True, timeout=12,
         )
+
+    def refresh_env(self):
+        self.requests = []
+        self.reply_status = 200
+        self.stall = False
+        stop = threading.Event()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(handler, *args):
+                pass
+
+            def do_POST(handler):
+                body = handler.rfile.read(int(handler.headers["Content-Length"]))
+                self.requests.append((handler.path, handler.headers["Content-Type"],
+                                      handler.headers["x-codeium-csrf-token"], json.loads(body)))
+                if self.target.parent.exists():
+                    # The installer must have released its lock before sending.
+                    fd = os.open(self.target.parent, os.O_RDONLY)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    finally:
+                        os.close(fd)
+                handler.send_response(self.reply_status)
+                handler.end_headers()
+                if self.stall:
+                    # Keep the socket active past the total deadline.
+                    for _ in range(30):
+                        if stop.wait(0.1):
+                            break
+                        try:
+                            handler.wfile.write(b".")
+                        except OSError:
+                            break
+
+        server = RefreshServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(stop.set)
+        return dict(ANTIGRAVITY_LS_ADDRESS=f"127.0.0.1:{server.server_port}",
+                    ANTIGRAVITY_CSRF_TOKEN="fixture-csrf", CODEX_BRIDGE_NO_REFRESH_MCP="")
+
+    def test_refresh_default_install(self):
+        env = self.refresh_env()
+        result = self.install(**env)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(result.stdout.splitlines(), [
+            f"Installed {self.target}", f"Refreshed MCP server {BRAND}_defaults",
+        ])
+        self.assertEqual(self.requests, [(
+            "/exa.language_server_pb.LanguageServerService/RefreshMcpServers", "application/json",
+            env["ANTIGRAVITY_CSRF_TOKEN"], {"serverName": f"{BRAND}_defaults"},
+        )])
+
+    def test_refresh_failures_leave_install_intact(self):
+        env = self.refresh_env()
+        for status, stall in ((500, False), (200, True)):
+            with self.subTest(status=status, stall=stall):
+                self.reply_status, self.stall = status, stall
+                self.requests.clear()
+                result = self.install(**env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(self.requests), 1)
+                self.assertRegex(result.stderr, r"\AWarning: MCP refresh failed[^\n]*\n\Z")
+                self.assertNotIn(env["ANTIGRAVITY_CSRF_TOKEN"], result.stdout + result.stderr)
+                self.assertEqual(result.stdout.splitlines(), [f"Installed {self.target}"])
+                for path in PLUGIN_FILES:
+                    self.assertEqual((self.target / path).read_bytes(), (self.source / path).read_bytes())
+
+    def test_refresh_rejects_invalid_inputs_before_connecting(self):
+        env = self.refresh_env()
+        address = env["ANTIGRAVITY_LS_ADDRESS"]
+        token = env["ANTIGRAVITY_CSRF_TOKEN"]
+        invalid_addresses = (
+            "example.com:8080", "192.168.1.10:8080", "http://" + address, "user@" + address, address + "/",
+            address + "\r\n", address + "?q", address + "#x", " " + address, "localhost:0", "[::1]:65536",
+        )
+        invalid_tokens = (token + "\r\nx:y", token + " x", token + "字", token + "\x7f")
+        main = _installer()["main"]
+        argv = ["-", "install.sh", "--source", str(self.source)]
+        # Run the full install in-process so even a validation regression cannot dial an external host.
+        with mock.patch("http.client.HTTPConnection") as connection, mock.patch.object(sys, "argv", argv):
+            for addr, csrf in ([(a, token) for a in invalid_addresses] + [(address, t) for t in invalid_tokens]):
+                with self.subTest(address=addr, token=csrf):
+                    out, err = io.StringIO(), io.StringIO()
+                    env.update(ANTIGRAVITY_LS_ADDRESS=addr, ANTIGRAVITY_CSRF_TOKEN=csrf)
+                    with (mock.patch.dict(os.environ, _isolated_env(self.home, **env), clear=True),
+                          contextlib.redirect_stdout(out), contextlib.redirect_stderr(err)):
+                        self.assertIsNone(main())
+                    connection.assert_not_called()
+                    self.assertEqual(out.getvalue().splitlines(), [f"Installed {self.target}"])
+                    self.assertRegex(err.getvalue(), r"\AWarning: MCP refresh skipped[^\n]*\n\Z")
+                    self.assertNotIn(token, out.getvalue() + err.getvalue())
+        self.assertEqual(self.requests, [])
+
+    def test_refresh_pins_loopback_and_only_retries_connect(self):
+        refresh = _installer()["refresh_mcp"]
+        for host, fail_connect, addresses in (
+            ("LOCALHOST", True, ["127.0.0.1", "::1"]), ("localhost", False, ["127.0.0.1"]),
+            ("127.0.0.1", True, ["127.0.0.1"]), ("[::1]", True, ["::1"]),
+        ):
+            with self.subTest(host=host, fail_connect=fail_connect), mock.patch("http.client.HTTPConnection") as client:
+                if fail_connect:
+                    client.return_value.connect.side_effect = OSError
+                client.return_value.request.side_effect = OSError
+                with self.assertRaises(OSError):
+                    refresh(host, 8080, "fixture-csrf")
+                self.assertEqual([call.args[0] for call in client.call_args_list], addresses)
+                self.assertEqual(client.return_value.close.call_count, len(addresses))
+                self.assertTrue(all(0 < call.kwargs["timeout"] <= 2 for call in client.call_args_list))
+
+    def test_refresh_custom_directories_and_opt_out(self):
+        env = self.refresh_env()
+        custom = str(self.base / "custom")
+        for args, settings in (
+            (("--plugins-dir", custom), {}), ((), {"ANTIGRAVITY_PLUGINS_DIR": custom}),
+            (("--no-refresh-mcp",), {}), ((), {"CODEX_BRIDGE_NO_REFRESH_MCP": "1"}),
+            ((), {"CODEX_BRIDGE_NO_REFRESH_MCP": " YeS "}),
+        ):
+            with self.subTest(args=args, settings=settings):
+                result = self.install(*args, **{**env, **settings})
+                self.assertEqual((result.returncode, result.stderr, self.requests), (0, "", []))
+        env["CODEX_BRIDGE_NO_REFRESH_MCP"] = "1"
+        result = self.install("--plugins-dir", custom, "--refresh-mcp", **env)
+        self.assertEqual((result.returncode, result.stderr, len(self.requests)), (0, "", 1))
+
+    def test_refresh_uninstall_and_conflicting_flags(self):
+        env = self.refresh_env()
+        self.assertEqual(self.install("--no-refresh-mcp", **env).returncode, 0)
+        for flag in ("--uninstall", "--no-refresh-mcp"):
+            result = self.install(flag, "--refresh-mcp", **env)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("error:", result.stderr)
+            self.assertTrue(self.target.exists())
+        self.assertEqual(self.install("--uninstall", **env).returncode, 0)
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.requests, [])
+
+    def test_refresh_uses_effective_disabled_setting(self):
+        env = self.refresh_env()
+        self.fixture_layout(self.target, "2.8.0", PLUGIN_FILES, disabled=True)
+        result = self.install("--refresh-mcp", **env)
+        self.assertEqual((result.returncode, self.requests), (0, []))
+        self.assertIs(json.loads((self.target / "plugin.json").read_bytes())["disabled"], True)
+        path = self.source / "plugin.json"
+        manifest = json.loads(path.read_bytes())
+        for disabled in (True, False):
+            path.write_text(json.dumps({**manifest, "disabled": disabled}), encoding="utf-8")
+            result = self.install("--dev", **env)
+            self.assertTrue(self.target.is_symlink())
+            self.assertEqual((result.returncode, len(self.requests)), (0, 0 if disabled else 1))
+
+    def test_refresh_missing_or_empty_inputs_are_silent(self):
+        env = self.refresh_env()
+        for key in ("ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN"):
+            missing = env.copy()
+            missing.pop(key)
+            for settings in (missing, {**env, key: ""}):
+                result = self.install("--refresh-mcp", **settings)
+                self.assertEqual((result.returncode, result.stderr, self.requests), (0, "", []))
 
     def test_installer_syntax(self):
         result = subprocess.run(
@@ -517,7 +702,7 @@ class InstallerTests(unittest.TestCase):
                         result = self.install()
                         self.assertEqual(result.returncode, 0, result.stderr)
                         data = json.loads((self.target / "plugin.json").read_bytes())
-                        self.assertEqual(data["version"], "2.8.1")
+                        self.assertEqual(data["version"], "2.8.2")
                         self.assertIs(data["disabled"], True)
                         self.assertEqual({p.relative_to(self.target) for p in self.target.rglob("*") if p.is_file()},
                                          PLUGIN_FILES)
@@ -572,8 +757,8 @@ class InstallerTests(unittest.TestCase):
                 self.assertTrue(self.target.is_dir())
                 shutil.rmtree(self.target)
 
-    def test_copy_upgrade_from_v27_and_v280_preserves_disabled_and_replaces_payload(self):
-        for version in ("2.7.0", "2.7.1", "2.7.2", "2.8.0"):
+    def test_copy_upgrade_from_v27_and_v28_preserves_disabled_and_replaces_payload(self):
+        for version in ("2.7.0", "2.7.1", "2.7.2", "2.8.0", "2.8.1"):
             with self.subTest(version=version):
                 self.assert_copy_upgrade_with_full_hooks(version, PLUGIN_FILES)
                 shutil.rmtree(self.target)
@@ -583,7 +768,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual((self.target / PROFILES_GUIDE).exists(), PROFILES_GUIDE in fixture_files)
         installed_bridge = self.target / SKILL_PATH / "bridge.py"
         prior = f'BRIDGE_VERSION = "{version}"'.encode()
-        installed_bridge.write_bytes(installed_bridge.read_bytes().replace(b'BRIDGE_VERSION = "2.8.1"', prior))
+        installed_bridge.write_bytes(installed_bridge.read_bytes().replace(b'BRIDGE_VERSION = "2.8.2"', prior))
         self.assertIn(prior, installed_bridge.read_bytes())
         policy = self.target / HOOK_DIR / "guard-policy.example.json"
         original_policy = json.loads(policy.read_bytes())
@@ -598,7 +783,7 @@ class InstallerTests(unittest.TestCase):
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
         manifest = json.loads((self.target / "plugin.json").read_bytes())
-        self.assertEqual(manifest["version"], "2.8.1")
+        self.assertEqual(manifest["version"], "2.8.2")
         self.assertIs(manifest["disabled"], True)
         self.assertEqual({p.relative_to(self.target) for p in self.target.rglob("*") if p.is_file()}, PLUGIN_FILES)
         for path in PLUGIN_FILES - {Path("plugin.json")}:
@@ -733,10 +918,7 @@ class InstallerTests(unittest.TestCase):
                 extra.rmdir()
 
     def test_installer_rechecks_manifest_identity_during_validation_and_before_replacement(self):
-        script = ROOT / "scripts" / "install.sh"
-        definitions = script.read_text(encoding="utf-8").split("<<'PY'\n", 1)[1].rsplit("\ntry:\n    main()", 1)[0]
-        installer = {}
-        exec(compile(definitions, str(script), "exec"), installer)
+        installer = _installer()
         self.fixture_layout(self.target, "2.2.6", HISTORICAL_PLUGIN_FILES)
         manifest = self.target / "plugin.json"
         original = manifest.read_bytes()
@@ -798,7 +980,7 @@ class InstallerTests(unittest.TestCase):
         self.fixture_layout(old_source, "2.2.6", HISTORICAL_PLUGIN_FILES)
         denied = self.install("--source", str(old_source))
         self.assertNotEqual(denied.returncode, 0)
-        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.8.1")
+        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.8.2")
 
     def test_historical_installer_refuses_direct_copy_downgrade(self):
         previous = None
@@ -827,7 +1009,7 @@ class InstallerTests(unittest.TestCase):
         blocked = downgrade()
         self.assertNotEqual(blocked.returncode, 0)
         self.assertIn("Unexpected or missing files", blocked.stderr)
-        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.8.1")
+        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.8.2")
         self.assertEqual(self.install("--uninstall").returncode, 0)
         installed = downgrade()
         self.assertEqual(installed.returncode, 0, installed.stderr)

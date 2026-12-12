@@ -117,4 +117,5 @@ def _load_bridge():
 # Test entry points and subprocesses must never inherit live Antigravity badging.
 # Dedicated HTTP fixtures opt back in with their own loopback address and credentials.
 os.environ["CODEX_BRIDGE_SIDEBAR_BADGE"] = "0"
+os.environ["CODEX_BRIDGE_NO_REFRESH_MCP"] = "1"
 bridge = _load_bridge()

@@ -135,7 +135,7 @@ class McpAppTests(unittest.TestCase):
         self.assertEqual(len(replies), 9)
         initialize = replies[0]["result"]
         self.assertEqual(initialize["protocolVersion"], "2026-01-01")
-        self.assertEqual(initialize["serverInfo"], {"name": "codex-desktop-bridge-defaults", "version": "2.8.1"})
+        self.assertEqual(initialize["serverInfo"], {"name": "codex-desktop-bridge-defaults", "version": "2.8.2"})
         self.assertEqual(initialize["capabilities"], {
             "tools": {}, "resources": {}, "extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": [MIME]}},
         })
@@ -187,7 +187,7 @@ class McpAppTests(unittest.TestCase):
         self.assertEqual(open_tool["_meta"], {
             "ui": {"resourceUri": URI},
             "com.google.antigravity/ui": {"entrypoints": [
-                {"type": "aux_pane", "title": "Codex Defaults"},
+                {"type": "aux_pane", "title": "Codex Defaults", "hideFloatingComposer": True},
                 {"type": "global", "title": "Codex Bridge"},
             ]},
         })
@@ -244,7 +244,7 @@ class McpAppTests(unittest.TestCase):
         self.assertEqual([row["file_uri"] for row in data["profiles"]],
                          [None, None, (self.profiles / "team-review.md").resolve().as_uri()])
         reopened = self.tool("app_get_defaults", {})["result"]["structuredContent"]
-        self.assertEqual((data["server_version"], reopened["server_version"]), ("2.8.1", "2.8.1"))
+        self.assertEqual((data["server_version"], reopened["server_version"]), ("2.8.2", "2.8.2"))
         self.assertEqual(reopened["profiles"], data["profiles"])
         self.assertTrue(data["config_exists"])
         self.assertEqual(self.probes(), 2)
@@ -640,7 +640,7 @@ class McpAppTests(unittest.TestCase):
             for change in ("replace", "remove", "symlink", "hardlink", "fifo"):
                 with self.subTest(target=target, change=change):
                     server, manifest = self.panel_layout()
-                    manifest.write_text('{"version":"2.8.1"}')
+                    manifest.write_text('{"version":"2.8.2"}')
                     panel = self.panel_module(server)
                     self.assertIsNone(panel.detect_server_drift())
                     path = getattr(panel, target)
@@ -655,21 +655,21 @@ class McpAppTests(unittest.TestCase):
                             path.symlink_to(backup)
                         elif change == "fifo":
                             os.mkfifo(path)
-                    self.assert_restart(panel, None if target == "PLUGIN_JSON" and change != "replace" else "2.8.1")
+                    self.assert_restart(panel, None if target == "PLUGIN_JSON" and change != "replace" else "2.8.2")
 
     def test_manifest_presence_strict_json_version_and_size(self):
         server, manifest = self.panel_layout()
         panel = self.panel_module(server)
         self.assertIsNone(panel.detect_server_drift())
-        manifest.write_text('{"version":"2.8.1"}')
-        self.assert_restart(panel, "2.8.1")
+        manifest.write_text('{"version":"2.8.2"}')
+        self.assert_restart(panel, "2.8.2")
         manifest.write_text('{"version":"2.8.0"}')
         self.assert_restart(self.panel_module(server), "2.8.0")
-        for raw in (b'{"version":"bad","version":"2.8.1"}', b'{"version":NaN}', b"\xff", b"[" * 2000):
+        for raw in (b'{"version":"bad","version":"2.8.2"}', b'{"version":NaN}', b"\xff", b"[" * 2000):
             with self.subTest(raw=raw[:24]):
                 manifest.write_bytes(raw)
                 self.assert_restart(self.panel_module(server), None)
-        manifest.write_bytes(b'{"version":"2.8.1"}'.ljust(65536))
+        manifest.write_bytes(b'{"version":"2.8.2"}'.ljust(65536))
         self.assertIsNone(self.panel_module(server).detect_server_drift())
         manifest.write_bytes(manifest.read_bytes() + b" ")
         self.assert_restart(self.panel_module(server), None)

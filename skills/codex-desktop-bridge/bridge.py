@@ -87,7 +87,7 @@ try:
 except ImportError:  # Python 3.10
     tomllib = None
 
-BRIDGE_VERSION = "2.8.1"
+BRIDGE_VERSION = "2.8.2"
 SIDEBAR_BADGE_RUNNING = "🟢 "
 SIDEBAR_BADGE_ERROR = "🔴 "
 SIDEBAR_BADGE_QUESTION = "🟡 "

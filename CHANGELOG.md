@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.8.2] - 2026-12-12
+
+- In Antigravity 2.40.0, hide the floating composer in the Defaults side pane and show the `swap_horiz` skill icon.
+- After installing or upgrading an enabled plugin in the default directory, request a hot reload of only `codex-desktop-bridge_defaults`. Use `--no-refresh-mcp` to skip it.
+- 适配 Antigravity 2.40.0，在默认设置侧栏隐藏浮动输入框，并为技能添加 `swap_horiz` 图标。
+- 在默认目录安装或升级已启用的插件后，仅请求热重载 `codex-desktop-bridge_defaults`，可用 `--no-refresh-mcp` 跳过。
+
 ## v2.8.1
 
 - Count native Multi-Agent v2 roles from `agent_path` in status, settled results and the Exit 10 Reviewer guard. Doctor now reports whether direct chats can use v2.

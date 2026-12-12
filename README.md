@@ -59,7 +59,9 @@ For development, run `bash scripts/install.sh --dev` from a checkout kept outsid
 
 A copy upgrade preserves the installed manifest’s `disabled` setting. A development link uses the linked checkout’s setting, and the installer reports a change when the values differ. Antigravity’s saved plugin preference takes precedence over the manifest.
 
-The v2.8.1 installer can upgrade verified v2.0.0–v2.8.0 copy installs. To downgrade, verify and uninstall the v2.8.1 copy before installing the older version. The bundled hook templates require manual activation in Codex. [Optional PreToolUse templates](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md)
+Inside Antigravity 2.40.0+, `install.sh` automatically requests a hot reload of `codex-desktop-bridge_defaults` after installing or upgrading an enabled plugin in the default directory. Skip it with `--no-refresh-mcp` or `CODEX_BRIDGE_NO_REFRESH_MCP=1`. Use `--refresh-mcp` to opt in for a custom directory. A failed reload does not affect installation.
+
+The v2.8.2 installer can upgrade verified copies from v2.0.0 through the previous release. To downgrade, verify and uninstall the v2.8.2 copy before installing the older version. The bundled hook templates require manual activation in Codex. [Optional PreToolUse templates](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md)
 
 With the plugin installed, check readiness.
 
@@ -341,7 +343,9 @@ git clone https://github.com/91wan/codex-desktop-bridge.git "$plugins_dir/codex-
 
 复制升级会保留已安装清单中的 `disabled` 设置。开发链接使用所指向源码的设置，两者不同时安装器会提示。Antigravity 中已保存的插件设置优先于清单。
 
-v2.8.1 安装器支持升级经核验的 v2.0.0–v2.8.0 复制安装。降级前先核验并卸载 v2.8.1，再安装旧版。随附的 Hook 模板需要在 Codex 中由操作者手动启用。[可选 PreToolUse 模板](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md)
+在 Antigravity 2.40.0+ 中，如果安装或升级到默认目录的插件已启用，`install.sh` 会自动请求热重载 `codex-desktop-bridge_defaults`。可用 `--no-refresh-mcp` 或 `CODEX_BRIDGE_NO_REFRESH_MCP=1` 跳过。自定义目录可用 `--refresh-mcp` 开启。热重载失败不影响安装。
+
+v2.8.2 安装器支持升级从 v2.0.0 到上一版本经核验的复制安装。降级前先核验并卸载 v2.8.2，再安装旧版。随附的 Hook 模板需要在 Codex 中由操作者手动启用。[可选 PreToolUse 模板](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md)
 
 安装后检查运行条件。
 

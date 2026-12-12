@@ -14,7 +14,7 @@ import time
 import unicodedata
 
 
-VERSION = "2.8.1"
+VERSION = "2.8.2"
 SERVER_PY = Path(__file__).resolve()
 APP_DIR = SERVER_PY.parent
 PLUGIN_JSON = APP_DIR.parent / "plugin.json"
@@ -68,7 +68,7 @@ TOOLS = [
     }, {
         "ui": {"resourceUri": RESOURCE["uri"]},
         "com.google.antigravity/ui": {"entrypoints": [
-            {"type": "aux_pane", "title": "Codex Defaults"},
+            {"type": "aux_pane", "title": "Codex Defaults", "hideFloatingComposer": True},
             {"type": "global", "title": "Codex Bridge"},
         ]},
     }),

@@ -5,7 +5,7 @@ import { z } from "zod";
 
 import { formatDuration, resolveLocale, translate } from "./i18n.js";
 
-const appVersion = "2.8.1";
+const appVersion = "2.8.2";
 const app = new App({ name: "Codex Bridge Defaults", version: appVersion });
 const toggleAuxPaneSchema = z.object({ isError: z.boolean().optional() }).passthrough();
 const byId = (id) => document.getElementById(id);

@@ -10,12 +10,15 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 import sys
 import tempfile
+import time
 
 
 NAME = "codex-desktop-bridge"
+MCP_SERVER_NAME = f"{NAME}_defaults"
 REPOSITORY = "https://github.com/91wan/codex-desktop-bridge"
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 SKILL_PATH = Path("skills") / NAME
@@ -292,6 +295,75 @@ def scopes_overlap(source, target):
     )
 
 
+def refresh_mcp(host, port, token):
+    import http.client
+
+    hosts = ("127.0.0.1", "::1") if host.casefold() == "localhost" else (host.strip("[]"),)
+    headers = {"Content-Type": "application/json", "x-codeium-csrf-token": token}
+    body = json.dumps({"serverName": MCP_SERVER_NAME})
+
+    def expire(signum, frame):
+        raise TimeoutError
+
+    # A socket timeout alone restarts with every read. Bound even a trickling
+    # response across both addresses in this single-threaded installer.
+    previous = signal.signal(signal.SIGALRM, expire)
+    try:
+        deadline = time.monotonic() + 2.0
+        signal.setitimer(signal.ITIMER_REAL, 2.0)
+        for address in hosts:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            connection = http.client.HTTPConnection(address, port, timeout=remaining)
+            try:
+                try:
+                    connection.connect()
+                except OSError:
+                    if address != hosts[-1]:
+                        continue
+                    raise
+                connection.request("POST", "/exa.language_server_pb.LanguageServerService/RefreshMcpServers",
+                                   body=body, headers=headers)
+                with connection.getresponse() as response:
+                    response.read(4096)
+                    return response.status
+            finally:
+                connection.close()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def maybe_refresh_mcp(args, manifest, default_plugins_target):
+    if args.no_refresh_mcp or manifest["disabled"] is not False:
+        return
+    opted_out = os.environ.get("CODEX_BRIDGE_NO_REFRESH_MCP", "").strip().casefold() in {"1", "true", "yes", "on"}
+    if not args.refresh_mcp and (not default_plugins_target or opted_out):
+        return
+    address = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
+    token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+    if not address or not token:
+        return
+    match = re.fullmatch(r"(127\.0\.0\.1|localhost|\[::1\]):([0-9]{1,5})", address, re.IGNORECASE | re.ASCII)
+    if not match or not 1 <= int(match[2]) <= 65535:
+        print("Warning: MCP refresh skipped (invalid loopback address).", file=sys.stderr)
+        return
+    if not re.fullmatch(r"[\x21-\x7e]+", token):
+        print("Warning: MCP refresh skipped (invalid CSRF token).", file=sys.stderr)
+        return
+    try:
+        status = refresh_mcp(match[1], int(match[2]), token)
+    except Exception:
+        # Exception messages and response text may contain sensitive data.
+        print("Warning: MCP refresh failed. Installation succeeded.", file=sys.stderr)
+        return
+    if 200 <= status < 300:
+        print(f"Refreshed MCP server {MCP_SERVER_NAME}")
+    else:
+        print(f"Warning: MCP refresh failed (HTTP {status}).", file=sys.stderr)
+
+
 def parse_args():
     parser = argparse.ArgumentParser(prog="install.sh", description="Install the native Antigravity plugin.")
     mode = parser.add_mutually_exclusive_group()
@@ -299,7 +371,13 @@ def parse_args():
     mode.add_argument("--uninstall", action="store_true", help="Remove a verified install")
     parser.add_argument("--source", type=Path, help="Source repository or extracted package directory")
     parser.add_argument("--plugins-dir", type=Path, help="Antigravity plugins directory")
-    return parser.parse_args(sys.argv[2:])
+    refresh = parser.add_mutually_exclusive_group()
+    refresh.add_argument("--refresh-mcp", action="store_true", help="Request an MCP refresh even for a custom directory")
+    refresh.add_argument("--no-refresh-mcp", action="store_true", help="Skip the MCP refresh")
+    args = parser.parse_args(sys.argv[2:])
+    if args.uninstall and args.refresh_mcp:
+        parser.error("--refresh-mcp cannot be used with --uninstall")
+    return args
 
 
 def main():
@@ -310,6 +388,7 @@ def main():
     if os.path.lexists(legacy):
         print(f"Legacy skill detected at {legacy}. Review and move it yourself to avoid a duplicate skill.", file=sys.stderr)
 
+    default_plugins_target = args.plugins_dir is None and not os.environ.get("ANTIGRAVITY_PLUGINS_DIR")
     plugins = args.plugins_dir or Path(os.environ.get("ANTIGRAVITY_PLUGINS_DIR") or config / "plugins")
     plugins = plugins.expanduser().resolve()
     destination = plugins / NAME
@@ -374,7 +453,10 @@ def main():
         if setting_notice is not None:
             print(setting_notice, file=sys.stderr)
         action = "Removed" if args.uninstall else "Linked" if args.dev else "Installed"
-        print(f"{action} {destination}")
+        print(f"{action} {destination}", flush=True)
+
+    if not args.uninstall:
+        maybe_refresh_mcp(args, manifest, default_plugins_target)
 
 
 try:

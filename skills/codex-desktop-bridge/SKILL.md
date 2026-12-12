@@ -4,6 +4,8 @@ description: >-
   Coordinates Antigravity design and review with work in a live Codex Desktop chat.
   Discovers Desktop Projects, creates and binds chats directly or through a launcher, dispatches
   Markdown handoffs, and watches for completion through codex queue and macOS kqueue.
+metadata:
+  icon: swap_horiz
 ---
 
 # Codex Desktop Bridge
