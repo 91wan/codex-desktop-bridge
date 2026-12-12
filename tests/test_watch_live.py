@@ -462,8 +462,9 @@ class ReviewerLoopTests(LiveWatchFixture):
         db_path = _seed_state_db(self.home, [(thread, "Fixture", str(self.rollout), str(self.repo))])
         with contextlib.closing(sqlite3.connect(db_path)) as db, db:
             _seed_subagent_schema(db)
-            for _ in range(2):
-                _add_subagent(db, self.home, thread, "queued", "queued", created=1767225602000, status="closed")
+            for path in ("/root/reviewer_63", "/root/coder_reviewer"):
+                _add_subagent(db, self.home, thread, "queued", "queued", created=1767225602000,
+                              status="closed", native_path=path)
         return thread
 
     def test_repeat_guarded_resume_keeps_owner_and_original_quota_until_terminal(self):

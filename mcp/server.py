@@ -14,8 +14,11 @@ import time
 import unicodedata
 
 
-VERSION = "2.8.0"
-APP_DIR = Path(__file__).resolve().parent
+VERSION = "2.8.1"
+SERVER_PY = Path(__file__).resolve()
+APP_DIR = SERVER_PY.parent
+PLUGIN_JSON = APP_DIR.parent / "plugin.json"
+MANIFEST_LIMIT = 64 * 1024
 BRIDGE_PY = APP_DIR.parent / "skills" / "codex-desktop-bridge" / "bridge.py"
 LINE_LIMIT = 1024 * 1024
 CLI_STDOUT_LIMIT = 512 * 1024
@@ -100,6 +103,57 @@ class InvalidParams(ValueError):
 
 class BridgeCommandError(RuntimeError):
     pass
+
+
+def disk_file(path, *, optional=False, read_manifest=False):
+    try:
+        before = path.lstat()
+    except FileNotFoundError:
+        if optional:
+            return None, None
+        raise
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+        raise ValueError("Unsafe plugin file.")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not os.path.samestat(before, info) or info.st_nlink != 1:
+            raise ValueError("Plugin file changed while opening.")
+        data = None
+        if read_manifest:
+            if info.st_size > MANIFEST_LIMIT:
+                raise ValueError("Plugin manifest too large.")
+            data = stream.read(MANIFEST_LIMIT)
+            if len(data) != info.st_size:
+                raise ValueError("Incomplete plugin manifest.")
+        after = path.lstat()
+        if (not os.path.samestat(info, after) or after.st_nlink != 1
+                or info.st_size != after.st_size or info.st_mtime_ns != after.st_mtime_ns):
+            raise ValueError("Plugin file changed while checking.")
+        return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size), data
+
+
+def startup_fingerprints():
+    return (disk_file(SERVER_PY)[0], disk_file(BRIDGE_PY)[0], disk_file(PLUGIN_JSON, optional=True)[0])
+
+
+STARTUP = startup_fingerprints()
+
+
+def detect_server_drift():
+    disk_version = None
+    try:
+        manifest_id, raw = disk_file(PLUGIN_JSON, optional=True, read_manifest=True)
+        if raw is not None:
+            manifest = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=invalid_constant)
+            if isinstance(manifest, dict) and isinstance(manifest.get("version"), str):
+                disk_version = manifest["version"]
+        current = (disk_file(SERVER_PY)[0], disk_file(BRIDGE_PY)[0], manifest_id)
+        if current == STARTUP and disk_version in (None, VERSION):
+            return None
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {"running_version": VERSION, "disk_version": disk_version}
 
 
 def read_resource():
@@ -265,6 +319,7 @@ def defaults_snapshot(include_hidden=False, timeout=5):
         warnings.append(str(exc))
 
     return {
+        "server_version": VERSION,
         "defaults_status": "verified" if effective is not None else "unavailable",
         "bridge_defaults": models.get("bridge_defaults"),
         "codex_defaults": models.get("codex_defaults"),
@@ -475,12 +530,36 @@ def set_ui_locale(locale):
     }, error=status != "ok")
 
 
+def restart_required(name, args, drift):
+    message = ("The plugin changed on disk. Toggle codex-desktop-bridge off and on in Plugins, "
+               "or restart Antigravity to reload the MCP server.")
+    common = {"defaults_status": "server_restart_required", "server_version": VERSION, **drift}
+    snapshot = {
+        **common, "bridge_defaults": None, "codex_defaults": None, "effective_defaults": None, "sources": None,
+        "catalog": {"status": "unavailable", "reason": "server_restart_required", "detail": message,
+                    "cli_source": None, "cli_version": None},
+        "models": [], "profiles": [], "profiles_dir": None, "config_path": None, "config_exists": None,
+        "include_hidden": bool(args.get("include_hidden", False)), "warnings": [],
+    }
+    if name in ("open_codex_defaults", "app_get_defaults"):
+        return result(message, snapshot, error=True)
+    fields = ({"snapshot": snapshot} if name == "app_update_defaults" else
+              {"ui_locale": None, "effective_ui_locale": None, "source": None})
+    return result(message, {
+        **common, "status": "error", "receipt": {"status": "error", "detail": message},
+        "receipt_verified": False, "recovery": None, "retry_commands": {}, **fields,
+    }, error=True)
+
+
 def call_tool(params):
     name = params.get("name")
     if not isinstance(name, str):
         raise InvalidParams("tools/call requires a tool name.")
     args = params.get("arguments", {})
     validate_tool_args(name, args)
+    drift = detect_server_drift()
+    if drift is not None:
+        return restart_required(name, args, drift)
     if name == "app_update_defaults":
         return update_defaults(args)
     if name == "app_set_ui_locale":

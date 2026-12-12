@@ -108,7 +108,7 @@ async function fixture(label, offline = false) {
   });
   try {
     await client.connect(transport);
-    assert.equal(client.getServerVersion().version, "2.8.0");
+    assert.equal(client.getServerVersion().version, "2.8.1");
     const { contents } = await client.readResource({ uri });
     assert.equal(contents[0].text, generated);
     const call = async (params) => client.callTool(params);
@@ -408,6 +408,33 @@ try {
         }
       }
     }
+
+    let upgraded = false;
+    const stale = { ...live, call: (params) => upgraded && params.name === "app_get_defaults"
+      ? { isError: true, content: [{ type: "text", text: "Restart required" }],
+        structuredContent: { defaults_status: "server_restart_required", running_version: "2.8.1", disk_version: "9.0.0" } }
+      : live.call(params) };
+    await openView(stale, 320, "light", "en-US", async ({ frame, calls }) => {
+      upgraded = true;
+      await frame.locator("#refresh").click();
+      await frame.locator('#error[data-restart="true"]').waitFor();
+      await frame.locator("#refresh:enabled").waitFor();
+      for (const [key, notice] of [["zh", /重启 Antigravity/], ["en", /restart Antigravity/]]) {
+        await frame.locator("#lang-" + key).click();
+        assert.match(await frame.locator("#error").textContent(), notice);
+        assert.equal(await frame.locator("#locale-error").textContent(), "");
+        assert.ok(await frame.locator("#fields").evaluate((fieldset) => fieldset.disabled && fieldset.matches(":disabled")));
+        assert.ok(await frame.locator("#model").isDisabled());
+        const widths = await frame.locator("#error").evaluate((banner) => [
+          document.documentElement.clientWidth, document.documentElement.scrollWidth,
+          banner.clientWidth, banner.scrollWidth,
+        ]);
+        assert.equal(widths[0], 320);
+        assert.equal(widths[1], widths[0]);
+        assert.equal(widths[3], widths[2]);
+      }
+      assert.ok(!calls.some(({ name }) => name === "app_set_ui_locale"));
+    });
 
     const longModel = "m".repeat(128);
     const longEffort = "e".repeat(64);

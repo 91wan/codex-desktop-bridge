@@ -167,7 +167,7 @@ class ReleaseLayoutTests(unittest.TestCase):
             manifest["description"],
             "Orchestrate and review tasks in live Codex Desktop chats from Antigravity via codex queue and macOS kqueue.",
         )
-        self.assertEqual(manifest["version"], "2.8.0")
+        self.assertEqual(manifest["version"], "2.8.1")
         self.assertEqual(manifest["author"], {"name": "91wan", "url": "https://github.com/91wan"})
         self.assertEqual(manifest["homepage"], PROJECT_URL)
         self.assertEqual(manifest["repository"], PROJECT_URL)
@@ -206,8 +206,11 @@ class ReleaseLayoutTests(unittest.TestCase):
         locked = json.loads((ui / "package-lock.json").read_bytes())
         self.assertEqual((locked["version"], locked["packages"][""]["version"]), (version, version))
         self.assertIn(f'VERSION = "{version}"', (ROOT / "mcp" / "server.py").read_text())
-        self.assertIn(f'name: "Codex Bridge Defaults", version: "{version}"', (ui / "src" / "app.js").read_text())
-        self.assertIn(f'name:"Codex Bridge Defaults",version:"{version}"', (ROOT / "mcp" / "app.html").read_text())
+        source = (ui / "src" / "app.js").read_text()
+        self.assertIn(f'const appVersion = "{version}"', source)
+        self.assertIn('name: "Codex Bridge Defaults", version: appVersion', source)
+        bundle = (ROOT / "mcp" / "app.html").read_text()
+        self.assertRegex(bundle, rf'([\w$]+)="{re.escape(version)}",[^;]+name:"Codex Bridge Defaults",version:\1\b')
 
     def test_readme_has_in_page_language_switch_and_identical_chinese_body(self):
         readme = (ROOT / "README.md").read_bytes().decode("utf-8")
@@ -371,7 +374,7 @@ class ReleaseLayoutTests(unittest.TestCase):
                     )
                     self.assertEqual(run.returncode, 0, run.stderr)
                 wheel, = wheels.glob("*.whl")
-                self.assertTrue(wheel.name.startswith("codex_desktop_bridge-2.8.0-"))
+                self.assertTrue(wheel.name.startswith("codex_desktop_bridge-2.8.1-"))
                 with zipfile.ZipFile(wheel) as archive:
                     metadata, = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
                     self.assertIn(f"Version: {manifest['version']}", archive.read(metadata).decode("utf-8").splitlines())
@@ -514,7 +517,7 @@ class InstallerTests(unittest.TestCase):
                         result = self.install()
                         self.assertEqual(result.returncode, 0, result.stderr)
                         data = json.loads((self.target / "plugin.json").read_bytes())
-                        self.assertEqual(data["version"], "2.8.0")
+                        self.assertEqual(data["version"], "2.8.1")
                         self.assertIs(data["disabled"], True)
                         self.assertEqual({p.relative_to(self.target) for p in self.target.rglob("*") if p.is_file()},
                                          PLUGIN_FILES)
@@ -569,8 +572,8 @@ class InstallerTests(unittest.TestCase):
                 self.assertTrue(self.target.is_dir())
                 shutil.rmtree(self.target)
 
-    def test_copy_upgrade_from_v27_preserves_disabled_and_replaces_payload(self):
-        for version in ("2.7.0", "2.7.1", "2.7.2"):
+    def test_copy_upgrade_from_v27_and_v280_preserves_disabled_and_replaces_payload(self):
+        for version in ("2.7.0", "2.7.1", "2.7.2", "2.8.0"):
             with self.subTest(version=version):
                 self.assert_copy_upgrade_with_full_hooks(version, PLUGIN_FILES)
                 shutil.rmtree(self.target)
@@ -580,7 +583,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual((self.target / PROFILES_GUIDE).exists(), PROFILES_GUIDE in fixture_files)
         installed_bridge = self.target / SKILL_PATH / "bridge.py"
         prior = f'BRIDGE_VERSION = "{version}"'.encode()
-        installed_bridge.write_bytes(installed_bridge.read_bytes().replace(b'BRIDGE_VERSION = "2.8.0"', prior))
+        installed_bridge.write_bytes(installed_bridge.read_bytes().replace(b'BRIDGE_VERSION = "2.8.1"', prior))
         self.assertIn(prior, installed_bridge.read_bytes())
         policy = self.target / HOOK_DIR / "guard-policy.example.json"
         original_policy = json.loads(policy.read_bytes())
@@ -595,7 +598,7 @@ class InstallerTests(unittest.TestCase):
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
         manifest = json.loads((self.target / "plugin.json").read_bytes())
-        self.assertEqual(manifest["version"], "2.8.0")
+        self.assertEqual(manifest["version"], "2.8.1")
         self.assertIs(manifest["disabled"], True)
         self.assertEqual({p.relative_to(self.target) for p in self.target.rglob("*") if p.is_file()}, PLUGIN_FILES)
         for path in PLUGIN_FILES - {Path("plugin.json")}:
@@ -795,7 +798,7 @@ class InstallerTests(unittest.TestCase):
         self.fixture_layout(old_source, "2.2.6", HISTORICAL_PLUGIN_FILES)
         denied = self.install("--source", str(old_source))
         self.assertNotEqual(denied.returncode, 0)
-        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.8.0")
+        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.8.1")
 
     def test_historical_installer_refuses_direct_copy_downgrade(self):
         previous = None
@@ -824,7 +827,7 @@ class InstallerTests(unittest.TestCase):
         blocked = downgrade()
         self.assertNotEqual(blocked.returncode, 0)
         self.assertIn("Unexpected or missing files", blocked.stderr)
-        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.8.0")
+        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.8.1")
         self.assertEqual(self.install("--uninstall").returncode, 0)
         installed = downgrade()
         self.assertEqual(installed.returncode, 0, installed.stderr)
@@ -1101,10 +1104,16 @@ class DoctorTests(unittest.TestCase):
     def doctor(self, *, runtime=None, codex_home=None, **extra):
         args = ["--codex-home", str(codex_home or self.codex), "--bridges-dir", str(runtime or self.runtime)]
         out, err = io.StringIO(), io.StringIO()
+        real_probe_cli = bridge._probe_cli_output
+
+        def probe_cli_with_headroom(binary, probe_args, scratch, *, timeout=2.0):
+            return real_probe_cli(binary, probe_args, scratch, timeout=max(timeout, 8.0))
+
         with (
             mock.patch.dict(os.environ, self.environment(**extra), clear=True),
             mock.patch.object(bridge, "DEFAULT_CODEX_HOME", self.codex),
             mock.patch.object(bridge, "DESKTOP_APP_BUNDLES", self.apps),
+            mock.patch.object(bridge, "_probe_cli_output", side_effect=probe_cli_with_headroom),
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
         ):
@@ -1311,6 +1320,9 @@ class DoctorTests(unittest.TestCase):
         config = self.codex / "config.toml"
         both_disabled = f"{migration}\tunder development false\n{compression} stable false\n".encode()
         self.assertEqual(bridge._parse_rollout_features(both_disabled), {migration: False, compression: False})
+        native = b"multi_agent_v2 stable false\nmulti_agent_v2_dynamic_tools stable true\n"
+        self.assertEqual(bridge._parse_rollout_features(native), {"multi_agent_v2": False})
+        self.assertEqual(bridge._parse_rollout_features(native + b"multi_agent_v2 stable true\n"), {})
         bad = f"{migration} invented-stage true\n{compression} stable true\n{compression} stable false\n".encode()
         self.assertEqual(bridge._parse_rollout_features(bad), {})
         for parser in (bridge.tomllib, None):

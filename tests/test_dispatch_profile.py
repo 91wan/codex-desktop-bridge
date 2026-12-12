@@ -1486,7 +1486,7 @@ class DispatchProfileTests(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(database)) as conn, conn:
             _seed_subagent_schema(conn)
             conn.execute("UPDATE threads SET tokens_used=15 WHERE id=?", (self.tid,))
-            child, _ = _add_subagent(conn, self.codex, self.tid, None, None)
+            child, _ = _add_subagent(conn, self.codex, self.tid, None, None, native_path="/root/reviewer-1")
         observed = read_status()
         telemetry = observed["subagent_telemetry"]
         self.assertEqual(telemetry["scope"], "thread_total")

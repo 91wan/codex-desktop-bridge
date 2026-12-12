@@ -135,7 +135,7 @@ class McpAppTests(unittest.TestCase):
         self.assertEqual(len(replies), 9)
         initialize = replies[0]["result"]
         self.assertEqual(initialize["protocolVersion"], "2026-01-01")
-        self.assertEqual(initialize["serverInfo"], {"name": "codex-desktop-bridge-defaults", "version": "2.8.0"})
+        self.assertEqual(initialize["serverInfo"], {"name": "codex-desktop-bridge-defaults", "version": "2.8.1"})
         self.assertEqual(initialize["capabilities"], {
             "tools": {}, "resources": {}, "extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": [MIME]}},
         })
@@ -203,9 +203,8 @@ class McpAppTests(unittest.TestCase):
         })
 
     def test_resource_rejects_links_non_utf8_and_oversize(self):
-        path = self.base / "app.html"
-        server = self.base / "server.py"
-        shutil.copyfile(SERVER, server)
+        server, _ = self.panel_layout()
+        path = server.with_name("app.html")
         original = self.base / "original.html"
         shutil.copyfile(APP, original)
         for make in (
@@ -245,6 +244,7 @@ class McpAppTests(unittest.TestCase):
         self.assertEqual([row["file_uri"] for row in data["profiles"]],
                          [None, None, (self.profiles / "team-review.md").resolve().as_uri()])
         reopened = self.tool("app_get_defaults", {})["result"]["structuredContent"]
+        self.assertEqual((data["server_version"], reopened["server_version"]), ("2.8.1", "2.8.1"))
         self.assertEqual(reopened["profiles"], data["profiles"])
         self.assertTrue(data["config_exists"])
         self.assertEqual(self.probes(), 2)
@@ -589,12 +589,90 @@ class McpAppTests(unittest.TestCase):
         self.assertEqual(json.loads(self.config.read_bytes()), {"model": "demo-model"})
         self.assertEqual(self.toml.read_bytes(), b'model = "native-model"\n')
 
+    def panel_layout(self):
+        root = Path(tempfile.mkdtemp(dir=self.base))
+        server = root / "mcp" / "server.py"
+        worker = root / "skills" / PACKAGE_DIR.name / "bridge.py"
+        server.parent.mkdir()
+        worker.parent.mkdir(parents=True)
+        shutil.copyfile(SERVER, server)
+        shutil.copyfile(self.cached_cli, worker)
+        return server, root / "plugin.json"
+
     @staticmethod
-    def panel_module():
-        spec = importlib.util.spec_from_file_location("panel_fixture", SERVER)
+    def panel_module(server=SERVER):
+        spec = importlib.util.spec_from_file_location("panel_fixture", server)
         panel = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(panel)
         return panel
+
+    def assert_restart(self, panel, disk):
+        version = panel.VERSION
+        common = {"defaults_status": "server_restart_required", "running_version": version,
+                  "server_version": version, "disk_version": disk}
+        with mock.patch.object(panel, "bridge_json") as invoke:
+            for name in ("open_codex_defaults", "app_get_defaults", "app_update_defaults", "app_set_ui_locale"):
+                args = {"ui_locale": "en"} if name == "app_set_ui_locale" else {"include_hidden": True}
+                if name == "app_update_defaults":
+                    args["model"] = "demo-model"
+                result = panel.call_tool({"name": name, "arguments": args})
+                self.assertIs(result["isError"], True)
+                message = result["content"][0]["text"]
+                self.assertIn("restart Antigravity", message)
+                snapshot = {
+                    **common, "bridge_defaults": None, "codex_defaults": None, "effective_defaults": None,
+                    "sources": None, "models": [], "profiles": [], "warnings": [], "profiles_dir": None,
+                    "config_path": None, "config_exists": None, "include_hidden": True,
+                    "catalog": {"status": "unavailable", "reason": "server_restart_required", "detail": message,
+                                "cli_source": None, "cli_version": None},
+                }
+                expected = snapshot
+                if name in ("app_update_defaults", "app_set_ui_locale"):
+                    fields = ({"snapshot": snapshot} if name == "app_update_defaults" else
+                              {"ui_locale": None, "effective_ui_locale": None, "source": None})
+                    expected = {**common, "status": "error", "receipt": {"status": "error", "detail": message},
+                                "receipt_verified": False, "recovery": None, "retry_commands": {}, **fields}
+                self.assertEqual(result["structuredContent"], expected, name)
+            invoke.assert_not_called()
+
+    def test_disk_drift_blocks_all_tools_before_any_bridge_invocation(self):
+        for target in ("SERVER_PY", "BRIDGE_PY", "PLUGIN_JSON"):
+            for change in ("replace", "remove", "symlink", "hardlink", "fifo"):
+                with self.subTest(target=target, change=change):
+                    server, manifest = self.panel_layout()
+                    manifest.write_text('{"version":"2.8.1"}')
+                    panel = self.panel_module(server)
+                    self.assertIsNone(panel.detect_server_drift())
+                    path = getattr(panel, target)
+                    backup = path.with_suffix(".old")
+                    if change == "hardlink":
+                        os.link(path, backup)
+                    else:
+                        path.rename(backup)
+                        if change == "replace":
+                            shutil.copy2(backup, path)
+                        elif change == "symlink":
+                            path.symlink_to(backup)
+                        elif change == "fifo":
+                            os.mkfifo(path)
+                    self.assert_restart(panel, None if target == "PLUGIN_JSON" and change != "replace" else "2.8.1")
+
+    def test_manifest_presence_strict_json_version_and_size(self):
+        server, manifest = self.panel_layout()
+        panel = self.panel_module(server)
+        self.assertIsNone(panel.detect_server_drift())
+        manifest.write_text('{"version":"2.8.1"}')
+        self.assert_restart(panel, "2.8.1")
+        manifest.write_text('{"version":"2.8.0"}')
+        self.assert_restart(self.panel_module(server), "2.8.0")
+        for raw in (b'{"version":"bad","version":"2.8.1"}', b'{"version":NaN}', b"\xff", b"[" * 2000):
+            with self.subTest(raw=raw[:24]):
+                manifest.write_bytes(raw)
+                self.assert_restart(self.panel_module(server), None)
+        manifest.write_bytes(b'{"version":"2.8.1"}'.ljust(65536))
+        self.assertIsNone(self.panel_module(server).detect_server_drift())
+        manifest.write_bytes(manifest.read_bytes() + b" ")
+        self.assert_restart(self.panel_module(server), None)
 
     @staticmethod
     def bridge_receipt(*args, **_subprocess_options):

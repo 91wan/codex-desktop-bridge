@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.8.1
+
+- Count native Multi-Agent v2 roles from `agent_path` in status, settled results and the Exit 10 Reviewer guard. Doctor now reports whether direct chats can use v2.
+- Stop MCP defaults calls when plugin files change. The panel explains how to reload in English and Chinese and keeps Refresh and language switching available.
+- 单项目状态、结算结果和退出码 10 的 Reviewer 上限检查支持通过 `agent_path` 识别原生 Multi-Agent v2 角色。Doctor 会提示直建会话的 v2 启用情况。
+- 插件文件变更后，旧 MCP 服务会暂停默认设置操作。面板显示中英文重载指引，仍可刷新和切换语言。
+
 ## v2.8.0
 
 - Set Planner, Coder and Reviewer models and reasoning efforts independently from the CLI or bilingual Defaults panel. Rounds pin these Bridge-only settings alongside the unchanged workflow profile.

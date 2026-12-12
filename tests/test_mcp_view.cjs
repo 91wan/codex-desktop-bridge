@@ -159,6 +159,87 @@ async function panel(replies, hostContext = {}, capabilities = {}, hostReplies =
   };
 }
 
+const currentVersion = JSON.parse(fs.readFileSync(path.join(sourceDir, "../package.json"))).version;
+const restart = { defaults_status: "server_restart_required", server_version: currentVersion,
+  running_version: currentVersion, disk_version: "9.0.0" };
+
+test("restart notices take priority on every tool and only a matching refresh unlocks editing", async () => {
+  for (const drift of [read(restart, true), read({ ...verified(), server_version: "1.0.0" })]) {
+    for (const tool of ["open_codex_defaults", "app_get_defaults", "app_update_defaults", "app_set_ui_locale"]) {
+      const replies = [read(unavailable, true), read({ ...verified("new-model"), server_version: currentVersion }),
+        localeReceipt("zh-CN")];
+      const view = await panel(tool === "open_codex_defaults" ? replies : [read(), drift, ...replies]);
+      if (tool === "open_codex_defaults") view.receive(drift);
+      await view.fallback();
+      const { id } = view;
+      if (tool === "app_get_defaults") await id("refresh").listeners.click();
+      if (tool === "app_update_defaults") await view.save(false, "new-model");
+      if (tool === "app_set_ui_locale") id("lang-zh").listeners.click();
+      await settle();
+      for (const key of ["fields", "save", "reset", "share", "sync"]) assert.equal(id(key).disabled, true, key);
+      assert.equal(id("refresh").disabled, false);
+      id("lang-zh").listeners.click();
+      assert.match(id("error").textContent, /插件已在磁盘升级.*重启 Antigravity/);
+      id("lang-en").listeners.click();
+      assert.match(id("error").textContent, /Toggle codex-desktop-bridge.*Running .*disk version/s);
+      assert.equal(id("locale-error").textContent, "");
+      assert.deepEqual(view.calls, tool === "open_codex_defaults" ? [] : ["app_get_defaults", tool]);
+      await id("refresh").listeners.click();
+      assert.match(id("error").textContent, /Toggle codex-desktop-bridge/);
+      await id("refresh").listeners.click();
+      assert.equal(id("error").textContent, "");
+      assert.equal(id("fields").disabled, false);
+      assert.equal(view.model(), "new-model");
+      id("lang-zh").listeners.click();
+      await settle();
+      assert.equal(view.calls.at(-1), "app_set_ui_locale");
+      assert.equal(id("locale-error").textContent, "");
+    }
+  }
+});
+
+test("nested restart responses stop update recovery and cancel queued language writes", async () => {
+  const first = deferred();
+  const view = await panel([read(), first.pending, mutation("ok", { ...verified(), server_version: "1.0" })]);
+  await view.fallback();
+  view.id("lang-zh").listeners.click();
+  view.id("lang-en").listeners.click();
+  await view.save(false, "new-model");
+  first.finish(read(unavailable, true));
+  await settle();
+  assert.deepEqual(view.calls, ["app_get_defaults", "app_set_ui_locale", "app_update_defaults"]);
+  assert.equal(view.id("locale-error").textContent, "");
+  assert.match(view.id("error").textContent, /Toggle codex-desktop-bridge/);
+  assert.equal(view.id("fields").disabled, true);
+});
+
+test("late reads cannot erase drift reported during a refresh", async () => {
+  const late = deferred();
+  const view = await panel([read(), late.pending]);
+  await view.fallback();
+  const refreshing = view.id("refresh").listeners.click();
+  view.receive(read(restart, true));
+  late.finish(read({ ...verified(), server_version: currentVersion }));
+  await refreshing;
+  assert.equal(view.id("fields").disabled, true);
+  assert.match(view.id("error").textContent, /Toggle codex-desktop-bridge/);
+});
+
+test("legacy read errors and incompatible snapshots include localized reload guidance", async () => {
+  for (const failure of [read(unavailable, true), read({ ...verified(), server_version: null }),
+    read({ defaults_status: "verified" })]) {
+    const view = await panel([failure, read(), failure]);
+    await view.fallback();
+    assert.match(view.id("error").textContent, /Could not load defaults.*If you just upgraded/s);
+    await view.id("refresh").listeners.click();
+    assert.equal(view.id("fields").disabled, false);
+    await view.id("refresh").listeners.click();
+    assert.match(view.id("error").textContent, /Could not refresh.*If you just upgraded.*last verified/s);
+    view.callbacks.hostcontextchanged({ locale: "zh-CN" });
+    assert.match(view.id("error").textContent, /无法刷新.*如刚升级插件.*重启 Antigravity/s);
+  }
+});
+
 test("incomplete or failed opening results leave the fallback active", async () => {
   for (const initial of [
     read({ bridge_defaults: verified().bridge_defaults }),

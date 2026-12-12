@@ -5,7 +5,8 @@ import { z } from "zod";
 
 import { formatDuration, resolveLocale, translate } from "./i18n.js";
 
-const app = new App({ name: "Codex Bridge Defaults", version: "2.8.0" });
+const appVersion = "2.8.1";
+const app = new App({ name: "Codex Bridge Defaults", version: appVersion });
 const toggleAuxPaneSchema = z.object({ isError: z.boolean().optional() }).passthrough();
 const byId = (id) => document.getElementById(id);
 const codexFields = ["model", "thinking"];
@@ -44,6 +45,7 @@ const dialog = byId("reset-dialog");
 
 let snapshot;
 let defaultsAvailable = false;
+let restartRequired;
 const pendingRetries = {};
 let draft = {};
 let busy = true;
@@ -189,6 +191,7 @@ function matchingDefaults(data) {
 
 function isVerifiedSnapshot(data) {
   return data?.defaults_status === "verified"
+    && (data.server_version === undefined || data.server_version === appVersion)
     && matchingDefaults(data)
     && isRecord(data.catalog) && ["ok", "unavailable"].includes(data.catalog.status)
     && [data.catalog.reason, data.catalog.detail, data.catalog.cli_version].every((value) =>
@@ -274,7 +277,7 @@ function renderPresetLabels() {
 
 function renderEffective() {
   const catalog = byId("catalog");
-  const live = snapshot?.catalog.status === "ok";
+  const live = !restartRequired && snapshot?.catalog.status === "ok";
   const status = t(!snapshot && busy ? "connecting" : live ? "live" : "offline");
   const cliVersion = live ? snapshot.catalog.cli_version : null;
   const version = /^v?\d+\.\d+/.exec(cliVersion ?? "")?.[0].replace(/^v/, "");
@@ -291,8 +294,8 @@ function renderEffective() {
   } else {
     catalog.textContent = status;
   }
-  if (!snapshot) return;
   catalog.dataset.live = String(live);
+  if (!snapshot) return;
   for (const field of summaryFields) {
     const value = document.createElement("span");
     value.className = "value";
@@ -502,9 +505,39 @@ sync.addEventListener("change", () => {
   renderControls();
 });
 
+function detectRestart(data) {
+  const drift = [data, data?.snapshot].find((item) => item?.defaults_status === "server_restart_required"
+    || (isText(item?.server_version) && item.server_version !== appVersion));
+  if (!drift) return false;
+  const running = isText(drift.running_version) ? drift.running_version : drift.server_version;
+  const disk = isText(drift.disk_version) ? drift.disk_version
+    : drift.defaults_status === "server_restart_required" ? undefined : appVersion;
+  restartRequired = { running, disk };
+  defaultsAvailable = false;
+  localeSequence++;
+  pendingLocale = localeRetry = undefined;
+  localeFailed = false;
+  statusKey = errorDetail = undefined;
+  errorKeys = [];
+  hiddenModels.checked = snapshot?.include_hidden ?? false;
+  renderEffective();
+  renderMessages();
+  renderRecovery();
+  renderControls();
+  return true;
+}
+
 function renderMessages() {
-  byId("status").textContent = statusKey ? t(statusKey) : "";
-  byId("error").textContent = [...errorKeys.map((key) => t(key)), errorDetail].filter(Boolean).join("\n");
+  byId("status").textContent = !restartRequired && statusKey ? t(statusKey) : "";
+  const error = byId("error");
+  error.dataset.restart = String(Boolean(restartRequired));
+  if (restartRequired) {
+    const { running, disk } = restartRequired;
+    error.textContent = t("serverRestartRequired") + (running && disk && running !== disk
+      ? "\n" + t("serverRestartVersions", restartRequired) : "");
+  } else {
+    error.textContent = [...errorKeys.map((key) => t(key)), errorDetail].filter(Boolean).join("\n");
+  }
   byId("locale-error").textContent = localeFailed ? t("localeFailed") : "";
   byId("locale-recovery").hidden = !localeRetry;
   byId("locale-recovery").textContent = localeRetry ? t("localeRetry") + "\n" + localeRetry : "";
@@ -530,15 +563,18 @@ async function withWork(action) {
 }
 
 async function readDefaults(includeHidden) {
+  const previous = restartRequired;
   const result = await app.callServerTool({ name: "app_get_defaults", arguments: { include_hidden: includeHidden } });
-  if (!toolSucceeded(result) || !isVerifiedSnapshot(result.structuredContent)) throw new Error();
+  if (detectRestart(result?.structuredContent) || previous !== restartRequired
+      || !toolSucceeded(result) || !isVerifiedSnapshot(result.structuredContent)
+      || (previous && result.structuredContent.server_version !== appVersion)) throw new Error();
   return result.structuredContent;
 }
 
 function renderRecovery() {
   const entries = Object.entries(pendingRetries);
   const recovery = byId("recovery");
-  recovery.hidden = entries.length === 0;
+  recovery.hidden = Boolean(restartRequired) || entries.length === 0;
   if (!entries.length) {
     recovery.textContent = "";
   } else if (!defaultsAvailable) {
@@ -565,6 +601,7 @@ function rememberRecovery(data) {
 }
 
 function showUnavailable(keys, detail) {
+  if (restartRequired) return;
   defaultsAvailable = false;
   renderRecovery();
   hiddenModels.checked = snapshot?.include_hidden ?? false;
@@ -575,10 +612,12 @@ async function refresh(preserveDraft) {
   await withWork(async () => {
     const observedLocale = localeObservation();
     try {
-      renderSnapshot(await readDefaults(hiddenModels.checked), preserveDraft, observedLocale);
+      const next = await readDefaults(hiddenModels.checked);
+      restartRequired = undefined;
+      renderSnapshot(next, preserveDraft, observedLocale);
       showStatus("refreshed");
     } catch {
-      showUnavailable(["refreshFailed"]);
+      showUnavailable(["refreshFailed", "serverRestartHint"]);
     }
   });
 }
@@ -653,7 +692,7 @@ function updateReceipt(result, args) {
 }
 
 async function writeLocale() {
-  if (localeWriting || !connected) return;
+  if (localeWriting || !connected || restartRequired) return;
   localeWriting = true;
   try {
     while (pendingLocale) {
@@ -662,6 +701,7 @@ async function writeLocale() {
       try {
         const args = { ui_locale: preference };
         const result = await app.callServerTool({ name: "app_set_ui_locale", arguments: args });
+        if (detectRestart(result?.structuredContent)) return;
         const data = updateReceipt(result, args);
         const stored = data.receipt_verified ? data.receipt.bridge_defaults.ui_locale : null;
         const source = data.receipt_verified ? stored === null ? "default" : "bridge_config" : null;
@@ -691,7 +731,8 @@ function chooseLocale(preference) {
   }
   revision++;
   localePreference = preference;
-  pendingLocale = { preference, sequence: ++localeSequence };
+  localeSequence++;
+  if (!restartRequired) pendingLocale = { preference, sequence: localeSequence };
   renderLanguage();
   void writeLocale();
 }
@@ -709,11 +750,13 @@ async function update(args) {
         name: "app_update_defaults",
         arguments: { ...args, include_hidden: hiddenModels.checked },
       });
+      if (detectRestart(result?.structuredContent) || restartRequired) return;
       const data = updateReceipt(result, args);
       let next = data.snapshot;
       if (!isVerifiedSnapshot(next) && !isUnavailableSnapshot(next)) {
         next = await readDefaults(hiddenModels.checked).catch(() => null);
       }
+      if (restartRequired) return;
       const refreshed = isVerifiedSnapshot(next);
       if (refreshed) renderSnapshot(next, false, observedLocale);
       else defaultsAvailable = false;
@@ -732,15 +775,16 @@ async function update(args) {
       if (refreshed) {
         showError(keys, data.receipt.detail);
       } else {
-        showUnavailable(["refreshFailed", ...keys], data.receipt.detail);
+        showUnavailable(["refreshFailed", "serverRestartHint", ...keys], data.receipt.detail);
       }
     } catch {
+      if (restartRequired) return;
       // The mutation may have persisted even when the host returned a contradictory or missing receipt.
       try {
         renderSnapshot(await readDefaults(hiddenModels.checked), false, observedLocale);
         showError(["updateUncertain"]);
       } catch {
-        showUnavailable(["updateRefreshFailed"]);
+        showUnavailable(["updateRefreshFailed", "serverRestartHint"]);
       }
     }
   });
@@ -826,6 +870,7 @@ app.addEventListener("toolresult", (result) => {
   const observed = hostInput ?? { revision: 0, locale: 0 };
   hostInput = undefined;
   const data = result?.structuredContent;
+  if (detectRestart(data) || restartRequired) return;
   if (toolSucceeded(result) && isVerifiedSnapshot(data) && revision === observed.revision && (!busy || revision === 0)
       && (!snapshot || (!sync.checked && Object.keys(patch()).length === 0))) {
     renderSnapshot(data, false, observed.locale);
@@ -840,16 +885,16 @@ async function connect() {
     applyContext(app.getHostContext());
     if (pendingLocale) void writeLocale();
     byId("share").hidden = !Boolean(app.getHostCapabilities()?.updateModelContext);
-    if (!snapshot) {
+    if (!snapshot && !restartRequired) {
       await new Promise((resolve) => setTimeout(resolve, 100));
-      if (!snapshot) {
+      if (!snapshot && !restartRequired) {
         const observedLocale = localeObservation();
         const next = await readDefaults(initialHidden);
         if (!snapshot) renderSnapshot(next, false, observedLocale);
       }
     }
   } catch {
-    if (!snapshot) showError([connected ? "loadFailed" : "connectFailed"]);
+    if (!snapshot && !restartRequired) showError(connected ? ["loadFailed", "serverRestartHint"] : ["connectFailed"]);
   } finally {
     busy = false;
     renderEffective();

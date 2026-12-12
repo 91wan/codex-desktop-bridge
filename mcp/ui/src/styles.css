@@ -164,6 +164,13 @@ button.danger { color: var(--danger); }
 }
 .banner, #warnings { margin: 0 0 8px; overflow-wrap: anywhere; white-space: pre-wrap; }
 .banner:empty { margin: 0; }
+#error[data-restart="true"] {
+  padding: 10px;
+  border: 1px solid currentColor;
+  border-radius: var(--radius);
+  background: var(--panel);
+  font-weight: 600;
+}
 #status { color: var(--success); }
 #error, #locale-error { color: var(--danger); }
 #recovery, #locale-recovery, #warnings { color: var(--warning); }

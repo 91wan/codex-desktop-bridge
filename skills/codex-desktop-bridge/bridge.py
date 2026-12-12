@@ -87,7 +87,7 @@ try:
 except ImportError:  # Python 3.10
     tomllib = None
 
-BRIDGE_VERSION = "2.8.0"
+BRIDGE_VERSION = "2.8.1"
 SIDEBAR_BADGE_RUNNING = "🟢 "
 SIDEBAR_BADGE_ERROR = "🔴 "
 SIDEBAR_BADGE_QUESTION = "🟡 "
@@ -6799,6 +6799,42 @@ def _subagent_first_attribution(
     raise ValueError("No verified first child opening.")
 
 
+_AGENT_PATH_ROLES = {
+    role: re.compile(rf"(?:^|[^A-Za-z0-9]){role}(?:[0-9]+)?(?:$|[^A-Za-z0-9])", re.ASCII | re.IGNORECASE)
+    for role in ("reviewer", "planner", "coder")
+}
+_AGENT_SOURCE_BYTES = 16 * 1024
+_AGENT_PATH_CHARS = 512
+
+
+def _subagent_role(message, title, source, agent_path) -> str:
+    text = message if message and message.strip() else title or ""
+    match = _SUBAGENT_ROLE.match(text.split("\n", 1)[0].split("\r", 1)[0])
+    if match:
+        return match[1].lower()
+    if isinstance(source, str) and 0 < len(source) <= _AGENT_SOURCE_BYTES:
+        try:
+            if len(source.encode("utf-8")) <= _AGENT_SOURCE_BYTES:
+                node = _strict_json(source)
+                for key in ("subagent", "thread_spawn", "agent_path"):
+                    node = node.get(key) if isinstance(node, dict) else None
+                if isinstance(node, str) and 0 < len(node) <= _AGENT_PATH_CHARS:
+                    agent_path = node
+        except (ValueError, RecursionError, TypeError):
+            pass
+    if not isinstance(agent_path, str) or not 0 < len(agent_path) <= _AGENT_PATH_CHARS:
+        return "other"
+    leaf = agent_path.rstrip("/").rsplit("/", 1)[-1]
+    return next((role for role, pattern in _AGENT_PATH_ROLES.items() if pattern.search(leaf)), "other")
+
+
+def _optional_agent_text(raw: Optional[bytes]) -> Optional[str]:
+    try:
+        return raw.decode("utf-8") if raw is not None else None
+    except UnicodeDecodeError:
+        return None
+
+
 def _subagent_rows(snapshot: sqlite3.Connection, thread: str, deadline: float):
     columns = _table_columns(snapshot, "threads")
     required = {"id", "rollout_path", "first_user_message", "title"}
@@ -6817,6 +6853,11 @@ def _subagent_rows(snapshot: sqlite3.Connection, thread: str, deadline: float):
     if any(not columns.intersection(pair) for pair in (fields[:2], fields[2:4])):
         raise ValueError("Subagent clock columns unavailable.")
     projection = ", ".join(f"t.{name}" if name in columns else "NULL" for name in fields)
+    # Fetch only bounded TEXT as bytes. SQLite's default decoder aborts the entire
+    # cursor on a single malformed TEXT value, and a real BLOB is not metadata.
+    for name, limit in (("source", _AGENT_SOURCE_BYTES), ("agent_path", 4 * _AGENT_PATH_CHARS)):
+        projection += (f", CASE WHEN typeof(t.{name}) = 'text' AND length(CAST(t.{name} AS BLOB)) <= {limit} "
+                       f"THEN CAST(t.{name} AS BLOB) END" if name in columns else ", NULL")
     query = (
         "SELECT e.child_thread_id, e.status, t.id, t.rollout_path, t.first_user_message, t.title, "
         f"{projection} FROM thread_spawn_edges AS e LEFT JOIN threads AS t ON t.id = e.child_thread_id "
@@ -6845,7 +6886,7 @@ def _subagent_rows(snapshot: sqlite3.Connection, thread: str, deadline: float):
                 raise ValueError("Unverified subagent edge.")
             visited.add(child)
             parents.append((child, depth + 1))
-            rows.append((parent, row))
+            rows.append((parent, (*row[:-2], _optional_agent_text(row[-2]), _optional_agent_text(row[-1]))))
     return roots[0][0], rows, snapshot.execute(reverse_query, (thread,)).fetchone() is not None
 
 
@@ -6910,7 +6951,8 @@ def _subagent_telemetry(
         budget = _SUBAGENT_TREE_PREFIX_BYTES
         for parent, row in rows:
             _relay_wait_budget(end, 0.0)
-            child, status, _, path, message, title, seconds, millis, updated_s, updated_ms, used = row
+            (child, status, _, path, message, title, seconds, millis, updated_s, updated_ms,
+             used, source, agent_path) = row
             created, width = _subagent_clock(seconds, millis)
             updated, updated_width = _subagent_clock(updated_s, updated_ms)
             if updated + updated_width <= created:
@@ -6937,9 +6979,7 @@ def _subagent_telemetry(
                 first_turns[child] = first
             if message is not None and not isinstance(message, str) or title is not None and not isinstance(title, str):
                 raise ValueError("Invalid child role metadata.")
-            source = message if message and message.strip() else title or ""
-            match = _SUBAGENT_ROLE.match(source.split("\n", 1)[0].split("\r", 1)[0])
-            role = match[1].lower() if match else "other"
+            role = _subagent_role(message, title, source, agent_path)
             counts[role] += 1
             active += status == "open"
             used = used if type(used) is int and used >= 0 else None
@@ -8466,10 +8506,11 @@ def _default_codex_model(raw_home: Optional[str]) -> Optional[str]:
 
 def _parse_rollout_features(data: bytes) -> dict[str, bool]:
     stages = {"under development", "experimental", "stable", "deprecated", "removed"}
+    flags = (*ROLLOUT_STORAGE_FLAGS, "multi_agent_v2")
     seen, values = set(), {}
     for raw in data.decode("utf-8", errors="replace").splitlines():
         fields = raw.split()
-        if not fields or fields[0] not in ROLLOUT_STORAGE_FLAGS:
+        if not fields or fields[0] not in flags:
             continue
         flag = fields[0]
         if flag in seen:
@@ -8570,7 +8611,7 @@ def _paginated_artifact_sample(home: Path) -> tuple[bool, bool]:
 
 def _doctor_rollout_checks(
     home: Optional[Path], config: Optional[dict[str, Any]], binary: Optional[Path], add: Callable[..., None],
-) -> None:
+) -> dict[str, bool]:
     try:
         defaults = _probe_rollout_features(binary)
         cleanup_unverified = False
@@ -8612,6 +8653,7 @@ def _doctor_rollout_checks(
     else:
         add("paginated_thread_history", "ok", "rollout",
             "No paginated history database artifacts found at the checked Codex home paths.")
+    return defaults
 
 
 def _doctor_hook_checks(home: Optional[Path], add: Callable[..., None]) -> list[dict[str, Any]]:
@@ -8699,7 +8741,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     except (OSError, ValueError, RuntimeError):
         home = None
     config = _root_codex_config(home) if home is not None else None
-    _doctor_rollout_checks(home, config, selected, add)
+    cli_defaults = _doctor_rollout_checks(home, config, selected, add)
     queue_ok = _doctor_sqlite_checks(args.codex_home, add)
     try:
         _local_desktop_home(args.codex_home)
@@ -8739,6 +8781,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                                        "state_threads_archive_timestamp", "state_thread_spawn_edges")
     )
     exit_code = int(not readiness["dispatch"])
+    if readiness["direct_new_task"] and "multi_agent_v2" in cli_defaults:
+        features = config.get("features") if isinstance(config, dict) else None
+        setting = features.get("multi_agent_v2") if isinstance(features, dict) else None
+        if setting is True or (config is not None and cli_defaults["multi_agent_v2"] and setting is not False):
+            add("direct_multi_agent_v2", "ok", "codex", "Native Multi-Agent v2 is enabled for direct Desktop chats.")
+        else:
+            add("direct_multi_agent_v2", "warning", "codex",
+                "Zero-turn chats (new-task --direct) may fall back to deprecated multi_agent_v1.",
+                "Set multi_agent_v2 = true under [features] in ~/.codex/config.toml.")
     if args.json:
         model = (config or {}).get("model")
         print(json.dumps({"checks": checks, "ready_for": readiness, "exit_code": exit_code,

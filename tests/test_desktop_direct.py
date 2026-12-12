@@ -3629,6 +3629,48 @@ class DesktopDirectTests(unittest.TestCase):
                 else:
                     self.assertEqual(faults, 1)
 
+    def test_doctor_native_advisory_uses_single_probe_and_preserves_readiness(self):
+        config = self.codex / "config.toml"
+        self.options["help"] = "--stdio"
+        with mock.patch.object(bridge, "_probe_rollout_features", return_value={}):
+            baseline = self.invoke("doctor", "--json")
+        self.assertTrue(baseline.json["ready_for"]["direct_new_task"])
+        self.assertNotIn("direct_multi_agent_v2", [row["id"] for row in baseline.json["checks"]])
+        for default, content, expected in (
+            (False, None, "warning"), (True, None, "ok"),
+            (False, "[features]\nmulti_agent_v2=true", "ok"),
+            (True, "[features]\nmulti_agent_v2=false", "warning"),
+            (True, "[broken", "warning"),
+        ):
+            for parser in (bridge.tomllib, None):
+                with self.subTest(default=default, config=content, fallback=parser is None):
+                    if content is not None:
+                        config.write_text(content)
+                    before = config.stat() if config.exists() else None
+                    with (mock.patch.object(bridge, "tomllib", parser),
+                          mock.patch.object(bridge, "_probe_rollout_features",
+                                            return_value={"multi_agent_v2": default}) as probe):
+                        result = self.invoke("doctor", "--json")
+                    probe.assert_called_once_with(self.selected_cli)
+                    self.assertEqual(result.rc, baseline.rc)
+                    for key in ("exit_code", "ready_for"):
+                        self.assertEqual(result.json[key], baseline.json[key])
+                    check = next(row for row in result.json["checks"] if row["id"] == "direct_multi_agent_v2")
+                    self.assertEqual((check["component"], check["status"]), ("codex", expected))
+                    if expected == "warning":
+                        self.assertIn("multi_agent_v1", check["detail"])
+                        self.assertIn("multi_agent_v2 = true", check["hint"])
+                    if before is None:
+                        self.assertFalse(config.exists())
+                    else:
+                        self.assertEqual(config.read_text(), content)
+                        self.assertEqual(config.stat().st_mtime_ns, before.st_mtime_ns)
+        self.options["help"] = "--stdio-proxy"
+        with mock.patch.object(bridge, "_probe_rollout_features", return_value={"multi_agent_v2": True}):
+            unavailable = self.invoke("doctor", "--json")
+        self.assertFalse(unavailable.json["ready_for"]["direct_new_task"])
+        self.assertNotIn("direct_multi_agent_v2", [row["id"] for row in unavailable.json["checks"]])
+
     def test_doctor_reports_direct_readiness_without_changing_legacy_checks(self):
         self.options["help"] = "--stdio-proxy"
         legacy = self.invoke("doctor", "--json")

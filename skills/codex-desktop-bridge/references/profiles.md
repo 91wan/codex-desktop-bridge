@@ -14,6 +14,10 @@ In **Subagent models** or `config set`, choose model and effort independently fo
 
 The dispatch line appears after the mode prompt and any inline directive, before the pinned profile reference. It instructs the controller to pass exact values to `spawn_agent` unless `task.md` overrides them. Profile text and SHA-256 stay unchanged. With no active values the prompt stays byte-identical. Raw dispatch skips the line and rejects explicit role flags. An effort of `persistent` may allow sleep without `task_complete`, so the watcher can reach `watch_timeout_sec`.
 
+For native Multi-Agent v2 (MAv2), pass the chosen `model` and `reasoning_effort` to `spawn_agent` with a readable `task_name` such as `release_reviewer`. Use `fork_turns="none"` for an independent review. Use `list_agents` for status, `send_message` for messages, `followup_task` for additional work and `interrupt_agent` to interrupt an existing child. Keep MAv1 first-line labels such as `[ROLE: REVIEWER]`. Telemetry and the Exit 10 guard use that label first, then the MAv2 `agent_path` leaf. Reviewer takes priority over other roles in a mixed leaf.
+
+When direct creation is ready and the CLI advertises v2, check the read-only `direct_multi_agent_v2` advisory in `doctor --json`. If zero-turn direct chats risk MAv1 fallback, the operator can set `multi_agent_v2 = true` under `[features]` in `~/.codex/config.toml`. This setting is independent of the workflow profile.
+
 ## Write the directive
 
 Use one leading `<!-- INLINE_DIRECTIVE: ... -->` comment on its own physical line, before the first heading or body line. A UTF-8 BOM, blank lines, and ordinary leading comments may precede it. Examples in the body and in code fences have no effect.

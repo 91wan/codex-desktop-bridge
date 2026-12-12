@@ -843,8 +843,12 @@ def _seed_subagent_schema(db):
     """)
 
 
+def _spawn_source(path):
+    return json.dumps({"subagent": {"thread_spawn": {"agent_path": path}}})
+
+
 def _add_subagent(db, home, parent, parent_turn, root_turn, *, created=2000, status="closed",
-                  label="[ROLE: REVIEWER]", title="", tokens=7, ms=True):
+                  label="[ROLE: REVIEWER]", title="", tokens=7, ms=True, native_path=None):
     child = str(uuid.uuid4())
     path = home / "sessions" / f"rollout-{child}.jsonl"
     turn = "opening-" + child
@@ -860,6 +864,9 @@ def _add_subagent(db, home, parent, parent_turn, root_turn, *, created=2000, sta
         (child, str(path), label, title, created // 1000, created if ms else None,
          (created + 1000) // 1000, created + 1000 if ms else None, tokens),
     )
+    if native_path is not None:
+        db.execute("UPDATE threads SET first_user_message='', title='', source=? WHERE id=?",
+                   (_spawn_source(native_path), child))
     db.execute("INSERT INTO thread_spawn_edges VALUES (?,?,?)", (parent, child, status))
     return child, turn
 
@@ -879,6 +886,71 @@ class TestSubagentTelemetry(unittest.TestCase):
     def sample(self, *, scope="turn", turn="ours", opening="1970-01-01T00:00:01.100Z", **options):
         return bridge._subagent_telemetry(self.home, self.thread, scope=scope, turn=turn,
                                           opening=opening, terminal="1970-01-01T00:00:07.000Z", **options)
+
+    def test_native_roles_boundaries_and_precedence(self):
+        for expected, leaves in {
+            "planner": ("planner", "planner_1", "planner2", "coder_planner"),
+            "coder": ("coder", "coder-1"),
+            "reviewer": ("reviewer", "reviewer_63", "reviewer_alpha", "reviewer-1", "reviewer2",
+                         "release_reviewer", "plan_reviewer", "coder_reviewer", "planner_REVIEWER///"),
+            "other": ("prereviewer", "reviewers", "helper", "explorer", "reviewer/helper"),
+        }.items():
+            for leaf in leaves:
+                with self.subTest(leaf=leaf):
+                    path = "/root/" + leaf
+                    self.assertEqual(bridge._subagent_role("", "", _spawn_source(path), "/root/coder"), expected)
+                    self.assertEqual(bridge._subagent_role("", "", None, path), expected)
+        reviewer = _spawn_source("/root/reviewer")
+        self.assertEqual(bridge._subagent_role("[ROLE: coder]", "[ROLE: planner]", reviewer, None), "coder")
+        self.assertEqual(bridge._subagent_role(" \n", "[role: planner]", reviewer, None), "planner")
+        self.assertEqual(bridge._subagent_role("intro\n[ROLE: coder]", "[ROLE: planner]", reviewer, None), "reviewer")
+        path = "/" * 504 + "reviewer"
+        for source, column in ((_spawn_source(path), None), (None, path)):
+            self.assertEqual(bridge._subagent_role("", "", source, column), "reviewer")
+        padded = reviewer[:-1] + ', "pad":"界"}'
+        padded += " " * (16384 - len(padded.encode()))
+        self.assertEqual(bridge._subagent_role("", "", padded, None), "reviewer")
+        for source in (padded + " ", "", 3, b"reviewer", "\ud800", "{", "[" * 2000, "[]",
+                       '{"subagent":false}', '{"subagent":{"thread_spawn":[]}}',
+                       '{"subagent":null,' + reviewer[1:], '{"bad":NaN,' + reviewer[1:],
+                       _spawn_source([]), _spawn_source(42), _spawn_source(""), _spawn_source("/" + path)):
+            with self.subTest(source=repr(source)[:40]):
+                self.assertEqual(bridge._subagent_role("", "", source, None), "other")
+                self.assertEqual(bridge._subagent_role("", "", source, "/root/coder"), "coder")
+        for column in ("/" + path, b"reviewer", 7, ""):
+            self.assertEqual(bridge._subagent_role("", "", None, column), "other")
+
+    def test_native_corrupt_optional_text_does_not_suppress_valid_reviewers(self):
+        self.setup_tree()
+        with contextlib.closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("ALTER TABLE threads ADD COLUMN agent_path TEXT")
+
+            def child(**kwargs):
+                return _add_subagent(db, self.home, self.thread, "ours", "ours", label="", **kwargs)[0]
+
+            first = child(native_path="/root/release_reviewer")
+            latest = child(created=3000)
+            db.execute("UPDATE threads SET agent_path=CAST(X'FF' AS TEXT) WHERE id=?", (first,))
+            db.execute("UPDATE threads SET source=CAST(X'FF' AS TEXT), agent_path='/root/reviewer_63' WHERE id=?",
+                       (latest,))
+            db.execute("UPDATE threads SET source=CAST(X'FF' AS TEXT), agent_path=CAST(X'FF' AS TEXT) WHERE id=?",
+                       (child(),))
+            db.execute("UPDATE threads SET source=?, agent_path=? WHERE id=?",
+                       (_spawn_source("/root/reviewer").encode(), b"/root/reviewer", child()))
+            db.execute("UPDATE threads SET source=?, agent_path='/root/planner' WHERE id=?",
+                       (_spawn_source("/root/reviewer") + " " * 16384, child()))
+            db.execute("UPDATE threads SET agent_path='/root/reviewer' WHERE id=?", (child(native_path="/root/helper"),))
+            child(native_path="/root/coder")
+        sample = self.sample()
+        self.assertEqual(sample["role_counts"], {"planner": 1, "coder": 1, "reviewer": 2, "other": 3})
+        self.assertEqual(sample["latest_reviewer"]["thread_id"], latest)
+
+    def test_plaintext_schema_without_native_columns(self):
+        self.setup_tree()
+        with contextlib.closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("ALTER TABLE threads RENAME COLUMN source TO legacy_source")
+            _add_subagent(db, self.home, self.thread, "ours", "ours")
+        self.assertEqual(self.sample()["role_counts"]["reviewer"], 1)
 
     def test_subagent_scopes_use_wal_time_buckets_and_first_turn_ancestry(self):
         self.setup_tree()
@@ -4315,7 +4387,7 @@ class TestReconcile(unittest.TestCase):
         self.append(opened, self.message(dispatched["run_token"], "ours"), closed)
         with contextlib.closing(sqlite3.connect(self.home / "state_5.sqlite")) as db, db:
             _seed_subagent_schema(db)
-            _add_subagent(db, self.home, self.thread, "ours", "ours")
+            _add_subagent(db, self.home, self.thread, "ours", "ours", native_path="/root/plan_reviewer")
         with mock.patch.object(bridge, "_subagent_telemetry", wraps=bridge._subagent_telemetry) as sampled:
             rc, _, err = self.cli("reconcile", "--json", "--apply")
         self.assertEqual(rc, 0, err)

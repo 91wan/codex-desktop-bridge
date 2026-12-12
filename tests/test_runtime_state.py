@@ -4,17 +4,19 @@ import json
 import os
 import select
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
 import textwrap
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
 from _loader import bridge
-from test_bridge import _seed_state_db
+from test_bridge import _add_subagent, _seed_state_db, _seed_subagent_schema
 
 
 class RuntimeStateTests(unittest.TestCase):
@@ -333,6 +335,25 @@ class RuntimeStateTests(unittest.TestCase):
                 self.assertEqual(code, 0, error)
                 dispatched = [call.args[0] for call in run.call_args_list if call.args[0][1:2] == ["queue"]]
                 self.assertEqual([command[0] for command in dispatched], [str(executable)])
+
+    def test_status_native_column_fallback_is_read_only(self):
+        project = self.bind()
+        thread = str(uuid.uuid4())
+        state = project / "state.json"
+        bridge._write_json_atomic(state, {**self.read(state), "thread_id": thread})
+        self.rollout.write_text(json.dumps({"type": "session_meta", "payload": {"id": thread}}) + "\n")
+        (self.codex_home / "sessions").mkdir()
+        path = _seed_state_db(self.codex_home, [(thread, "Thread", str(self.rollout), str(self.repo))])
+        with contextlib.closing(sqlite3.connect(path)) as db, db:
+            _seed_subagent_schema(db)
+            db.execute("ALTER TABLE threads ADD COLUMN agent_path TEXT")
+            child, _ = _add_subagent(db, self.codex_home, thread, None, None, label="")
+            db.execute("UPDATE threads SET agent_path='/root/reviewer' WHERE id=?", (child,))
+        before = self.footprint(self.codex_home)
+        telemetry = self.json_cli("status", "--project", "alpha")["subagent_telemetry"]
+        self.assertEqual(telemetry["role_counts"]["reviewer"], 1)
+        self.assertEqual(telemetry["latest_reviewer"]["thread_id"], child)
+        self.assertEqual(self.footprint(self.codex_home), before)
 
     def test_status_all_reports_health_busy_corrupt_and_missing_locks_without_writes(self):
         self.bind("healthy")
