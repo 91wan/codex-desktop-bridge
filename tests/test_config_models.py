@@ -99,9 +99,10 @@ for line in sys.stdin:
 '''
 
 
-NEW_DEFAULTS = {"watch_timeout_sec": 14400, "notify_interval_sec": None,
+EMPTY_ROLES = {role: {"model": None, "thinking": None} for role in ("planner", "coder", "reviewer")}
+NEW_DEFAULTS = {"role_models": EMPTY_ROLES, "watch_timeout_sec": 14400, "notify_interval_sec": None,
                 "max_reviewers_per_round": None, "ui_locale": "auto"}
-NEW_UNSET = dict.fromkeys(NEW_DEFAULTS)
+NEW_UNSET = dict.fromkeys(NEW_DEFAULTS) | {"role_models": EMPTY_ROLES}
 NEW_SOURCES = dict.fromkeys(NEW_DEFAULTS, "default")
 
 
@@ -165,11 +166,91 @@ class ConfigModelsTests(unittest.TestCase):
         self.config.write_bytes(raw)
         self.config.chmod(mode)
 
+    def test_role_sparse_updates_clears_and_all(self):
+        with mock.patch.object(bridge.subprocess, "Popen", side_effect=AssertionError("Must stay offline")):
+            self.invoke("config", "set", "--planner-model=demo-model", "--reviewer-thinking=high")
+            saved = self.invoke("config", "set", "--planner-thinking=persistent", "--coder-model=other-model")
+            roles = {"planner": {"model": "demo-model", "thinking": "persistent"},
+                     "reviewer": {"thinking": "high"}, "coder": {"model": "other-model"}}
+            self.assertEqual(json.loads(self.config.read_bytes()), {"role_models": roles})
+            self.assertEqual(stat.S_IMODE(self.config.stat().st_mode), 0o600)
+            self.assertEqual(saved["warnings"][0]["scopes"], ["planner"])
+            self.assertEqual(saved["bridge_defaults"]["role_models"]["coder"], {"model": "other-model", "thinking": None})
+            self.invoke("config", "set", "--unset=planner.thinking", "--unset=coder")
+            self.assertEqual(json.loads(self.config.read_bytes()), {"role_models": {
+                "planner": {"model": "demo-model"}, "reviewer": {"thinking": "high"}}})
+            self.invoke("config", "unset", "--reviewer-thinking", "--planner-model")
+            self.assertFalse(self.config.exists())
+            for clear in (("set", "--unset=role_models"), ("unset", "--role-models")):
+                self.invoke("config", "set", "--ui-locale=en", "--coder-thinking=high")
+                self.invoke("config", *clear)
+                self.assertEqual(json.loads(self.config.read_bytes()), {"ui_locale": "en"})
+            self.invoke("config", "set", "--model=demo-model", "--reviewer-model=demo-model")
+            for flag in ("--ui-locale", "--role-models", "--coder-thinking", "--model"):
+                self.invoke("config", "unset", "--all", flag, expected=1)
+                self.assertTrue(self.config.exists())
+            self.assertFalse(self.invoke("config", "unset", "--all")["exists"])
+            self.assertFalse(self.config.exists())
+
+    def test_role_invalid_schema_and_conflicts_are_atomic(self):
+        for target in ("role_models", "planner", "planner.model"):
+            self.invoke("config", "set", "--planner-model=demo-model", "--unset=" + target, expected=1)
+        for flag in ("--planner-model=", "--coder-thinking=bad id", "--reviewer-model=" + "a" * 129,
+                     "--reviewer-thinking=" + "x" * 65):
+            self.invoke("config", "set", flag, expected=1)
+        self.assertFalse(self.root.exists())
+        for raw in (b'{"role_models":{"coder":{"model":"demo","model":"other"}}}',
+                    b'{"role_models":{"planner":{"thinking":NaN}}}',
+                    b'{"role_models":{"reviewer":{"thinking":Infinity}}}'):
+            self.seed_bridge(raw)
+            self.invoke("config", "set", "--unset=role_models", expected=1)
+            self.assertEqual(self.config.read_bytes(), raw)
+        for value in (None, {}, [], {"other": {}}, {"coder": {}}, {"planner": "bad"}, {"coder": {"extra": 1}},
+                      *({"reviewer": {field: item}} for field in ("model", "thinking")
+                        for item in (None, 0, False, "", "中文", "high\n", "a" * 129))):
+            with self.subTest(value=value):
+                raw = json.dumps({"role_models": value}).encode()
+                self.seed_bridge(raw)
+                self.invoke("config", "unset", "--all", expected=1)
+                self.assertEqual(self.config.read_bytes(), raw)
+
+    def test_role_update_respects_serialized_config_limit(self):
+        self.seed_bridge(b'{"model":"demo-model"}')
+        with mock.patch.object(bridge, "_BRIDGE_CONFIG_LIMIT", 40):
+            self.invoke("config", "set", "--reviewer-thinking=high", expected=1)
+        self.assertEqual(self.config.read_bytes(), b'{"model":"demo-model"}')
+
+    def test_role_sync_isolation_and_persistent_warnings(self):
+        self.invoke("config", "set", "--planner-model=demo-model", "--sync-codex-config", expected=1)
+        self.assertFalse(self.config.exists())
+        self.assertFalse(self.codex_config.exists())
+        saved = self.invoke("config", "set", "--thinking=persistent", "--reviewer-thinking=persistent",
+                            "--planner-model=demo-model", "--sync-codex-config")
+        self.assertEqual(self.codex_config.read_text(), 'model_reasoning_effort = "persistent"\n')
+        warning, = saved["warnings"]
+        self.assertEqual(warning["code"], "persistent_reasoning_effort")
+        self.assertEqual(warning["scopes"], ["main", "reviewer"])
+        self.assertIn("watch_timeout_sec", warning["detail"])
+        self.invoke("config", "unset", "--thinking")
+        with mock.patch.object(bridge, "_probe_codex_catalog", return_value={
+            "status": "ok", "reason": None, "codex_defaults": {"model": None, "thinking": "persistent"},
+        }):
+            shown = self.invoke("config", "show")
+            self.assertEqual(shown["warnings"], [warning])
+            self.assertEqual(shown["sources"]["role_models"], "bridge_config")
+            out, err = self.invoke("config", "show", as_json=False)
+            self.assertIn("Planner=demo-model, Reviewer=effort:persistent", out)
+            self.assertIn(warning["detail"], err)
+        self.server()
+        models = self.invoke("models")
+        self.assertEqual(models["effective_defaults"]["role_models"], shown["bridge_defaults"]["role_models"])
+        self.assertEqual(models["sources"]["role_models"], "bridge_config")
+
     def test_show_missing_root_offline_then_native_config_only(self):
         result = self.invoke("config", "show")
         self.assertEqual(set(result), {
             "config_path", "exists", "bridge_defaults", "codex_defaults", "codex_probe", "effective_defaults", "sources",
-            "recommended_notification_timeout_sec",
+            "recommended_notification_timeout_sec", "warnings",
         })
         self.assertFalse(self.root.exists())
         self.assertFalse(result["exists"])
@@ -204,7 +285,7 @@ class ConfigModelsTests(unittest.TestCase):
                 "status": "ok", "config_path": str(self.config), "exists": True, "bridge_config_observed": True,
                 "bridge_defaults": {"model": "demo-model", "thinking": "demo-effort",
                                     "default_profile": "team-review", **NEW_UNSET},
-                "codex_config_synced": False, "codex_config_path": None,
+                "codex_config_synced": False, "codex_config_path": None, "warnings": [],
             })
             self.assertEqual(stat.S_IMODE(self.config.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE((self.root / ".config.lock").stat().st_mode), 0o600)
@@ -230,9 +311,9 @@ class ConfigModelsTests(unittest.TestCase):
         self.assertEqual(result["recommended_notification_timeout_sec"], 14400)
         self.assertEqual({key: result["effective_defaults"][key] for key in NEW_DEFAULTS},
                          {"watch_timeout_sec": 86400, "notify_interval_sec": 14400,
-                          "max_reviewers_per_round": None, "ui_locale": "en"})
+                          "max_reviewers_per_round": None, "ui_locale": "en", "role_models": EMPTY_ROLES})
         self.assertEqual({key: result["sources"][key] for key in NEW_SOURCES},
-                         dict.fromkeys(NEW_SOURCES, "bridge_config") | {"max_reviewers_per_round": "default"})
+                         dict.fromkeys(NEW_SOURCES, "bridge_config") | {"max_reviewers_per_round": "default", "role_models": "default"})
         self.assertEqual(self.invoke("config", "set", "--ui-locale=auto")["bridge_defaults"]["ui_locale"], "auto")
         self.assertEqual(self.invoke("config", "unset", "--watch-timeout", "--notify-interval",
                                      "--ui-locale")["bridge_defaults"], old["bridge_defaults"])
@@ -345,7 +426,7 @@ class ConfigModelsTests(unittest.TestCase):
         result = self.invoke("config", "set", "--unset=ui_locale")
         self.assertIs(result["bridge_config_observed"], True)
         self.assertIs(result["exists"], False)
-        self.assertTrue(all(value is None for value in result["bridge_defaults"].values()))
+        self.assertEqual(result["bridge_defaults"], {"model": None, "thinking": None, "default_profile": None, **NEW_UNSET})
         self.assertFalse(self.root.exists())
 
     def test_invalid_configs_profiles_and_arguments_fail_closed(self):
@@ -450,7 +531,9 @@ class ConfigModelsTests(unittest.TestCase):
             normal_replace(src, dst, **options)
 
         with mock.patch.object(bridge.os, "replace", side_effect=replace):
-            result = self.invoke("config", "set", "--model", "demo-model", "--sync-codex-config", expected=1)
+            result = self.invoke("config", "set", "--model", "demo-model", "--coder-thinking=persistent",
+                                 "--sync-codex-config", expected=1)
+        self.assertEqual(result["warnings"][0]["scopes"], ["coder"])
         self.assertEqual((result["status"], result["exists"], result["codex_config_synced"]), ("partial", True, False))
         self.assertEqual(result["bridge_defaults"]["model"], "demo-model")
         self.assertEqual(self.codex_config.read_bytes(), old)

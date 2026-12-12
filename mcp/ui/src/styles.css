@@ -20,7 +20,7 @@
   background: var(--canvas);
 }
 * { box-sizing: border-box; }
-body { margin: 0; }
+body { margin: 0; container: pane / inline-size; }
 [hidden] { display: none !important; }
 .visually-hidden {
   position: absolute;
@@ -123,6 +123,20 @@ select, input[type="text"], input[type="number"] { width: 100%; padding: 4px 8px
 .sync { margin-top: 8px; color: var(--muted); }
 details { margin-top: 5px; color: var(--muted); font-size: .83rem; }
 summary { cursor: pointer; width: fit-content; }
+#subagent-models { margin-top: 10px; border-top: 1px solid var(--subtle); padding-block: 8px 2px; color: var(--text); }
+#subagent-models summary { font-size: .93rem; font-weight: 620; }
+#role-count { margin-inline-start: 4px; color: var(--muted); font-size: .78rem; }
+.role-row { margin-top: 8px; }
+.role-row legend { padding: 0; font-weight: 650; }
+.role-pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .72fr); gap: 6px; }
+.role-pair > div { min-width: 0; overflow-wrap: anywhere; }
+.role-pair label { display: block; color: var(--muted); margin-bottom: 2px; }
+.role-pair select { padding-inline: 4px; text-overflow: ellipsis; }
+@container pane (max-width: 359px) {
+  .role-pair { grid-template-columns: minmax(0, 1fr); }
+}
+#persistent-notice { margin-top: 8px; padding: 7px; border-radius: var(--small-radius); background: var(--inset);
+  color: var(--warning); font-size: .84rem; }
 .preview {
   margin: 5px 0 0;
   padding: 6px 8px;

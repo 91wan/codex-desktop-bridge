@@ -87,9 +87,88 @@
             </details>
           </div>
 
+          <details id="subagent-models">
+            <summary><span data-text="subagentModels">Subagent models</span> <span id="role-count" class="badge"></span></summary>
+            <fieldset class="role-row">
+              <legend>Planner</legend>
+              <div class="role-pair">
+                <div>
+                  <label for="planner-model" data-text="summary_model"></label>
+                  <select id="planner-model"></select>
+                  <div id="custom-planner-model-field" class="custom" hidden>
+                    <label for="custom-planner-model" data-text="customModel"></label>
+                    <input id="custom-planner-model" type="text" maxlength="128" spellcheck="false" autocomplete="off"
+                           aria-describedby="invalid-planner-model" disabled>
+                    <p id="invalid-planner-model" class="validation" data-text="invalidModel" hidden></p>
+                  </div>
+                </div>
+                <div>
+                  <label for="planner-thinking" data-text="summary_thinking"></label>
+                  <select id="planner-thinking"></select>
+                  <div id="custom-planner-thinking-field" class="custom" hidden>
+                    <label for="custom-planner-thinking" data-text="customThinking"></label>
+                    <input id="custom-planner-thinking" type="text" maxlength="64" spellcheck="false" autocomplete="off"
+                           aria-describedby="invalid-planner-thinking" disabled>
+                    <p id="invalid-planner-thinking" class="validation" data-text="invalidThinking" hidden></p>
+                  </div>
+                </div>
+              </div>
+            </fieldset>
+            <fieldset class="role-row">
+              <legend>Coder</legend>
+              <div class="role-pair">
+                <div>
+                  <label for="coder-model" data-text="summary_model"></label>
+                  <select id="coder-model"></select>
+                  <div id="custom-coder-model-field" class="custom" hidden>
+                    <label for="custom-coder-model" data-text="customModel"></label>
+                    <input id="custom-coder-model" type="text" maxlength="128" spellcheck="false" autocomplete="off"
+                           aria-describedby="invalid-coder-model" disabled>
+                    <p id="invalid-coder-model" class="validation" data-text="invalidModel" hidden></p>
+                  </div>
+                </div>
+                <div>
+                  <label for="coder-thinking" data-text="summary_thinking"></label>
+                  <select id="coder-thinking"></select>
+                  <div id="custom-coder-thinking-field" class="custom" hidden>
+                    <label for="custom-coder-thinking" data-text="customThinking"></label>
+                    <input id="custom-coder-thinking" type="text" maxlength="64" spellcheck="false" autocomplete="off"
+                           aria-describedby="invalid-coder-thinking" disabled>
+                    <p id="invalid-coder-thinking" class="validation" data-text="invalidThinking" hidden></p>
+                  </div>
+                </div>
+              </div>
+            </fieldset>
+            <fieldset class="role-row">
+              <legend>Reviewer</legend>
+              <div class="role-pair">
+                <div>
+                  <label for="reviewer-model" data-text="summary_model"></label>
+                  <select id="reviewer-model"></select>
+                  <div id="custom-reviewer-model-field" class="custom" hidden>
+                    <label for="custom-reviewer-model" data-text="customModel"></label>
+                    <input id="custom-reviewer-model" type="text" maxlength="128" spellcheck="false" autocomplete="off"
+                           aria-describedby="invalid-reviewer-model" disabled>
+                    <p id="invalid-reviewer-model" class="validation" data-text="invalidModel" hidden></p>
+                  </div>
+                </div>
+                <div>
+                  <label for="reviewer-thinking" data-text="summary_thinking"></label>
+                  <select id="reviewer-thinking"></select>
+                  <div id="custom-reviewer-thinking-field" class="custom" hidden>
+                    <label for="custom-reviewer-thinking" data-text="customThinking"></label>
+                    <input id="custom-reviewer-thinking" type="text" maxlength="64" spellcheck="false" autocomplete="off"
+                           aria-describedby="invalid-reviewer-thinking" disabled>
+                    <p id="invalid-reviewer-thinking" class="validation" data-text="invalidThinking" hidden></p>
+                  </div>
+                </div>
+              </div>
+            </fieldset>
+          </details>
+          <div id="persistent-notice" class="banner" role="status" hidden></div>
           <label class="check sync" for="sync">
             <input id="sync" type="checkbox" disabled>
-            <span data-text="sync">Sync model and effort to Codex config.toml. Monitoring settings and language stay in Bridge.</span>
+            <span data-text="sync">Sync the main model and effort to Codex config.toml. Subagent models, monitoring settings and language stay in Bridge.</span>
           </label>
         </section>
 

@@ -65,7 +65,8 @@ for line in sys.stdin:
             "supportedReasoningEfforts": [{"reasoningEffort": "demo-effort", "description": "Fixture description"}],
         }]
         if request["params"].get("includeHidden"):
-            models.append({"id": "hidden-model", "model": "hidden-model", "hidden": True})
+            models.append({"id": "hidden-model", "model": "hidden-model", "hidden": True,
+                           "supportedReasoningEfforts": [{"reasoningEffort": "high", "description": "Hidden effort"}]})
         data = {"data": models, "nextCursor": None}
     elif method == "config/read":
         data = {"config": {"model": "demo-model", "model_reasoning_effort": "demo-effort"}}
@@ -107,7 +108,7 @@ async function fixture(label, offline = false) {
   });
   try {
     await client.connect(transport);
-    assert.equal(client.getServerVersion().version, "2.7.2");
+    assert.equal(client.getServerVersion().version, "2.8.0");
     const { contents } = await client.readResource({ uri });
     assert.equal(contents[0].text, generated);
     const call = async (params) => client.callTool(params);
@@ -202,6 +203,29 @@ async function waitForResult(page, calls, name, expectedCount = 1) {
   throw new Error("No completed tool call: " + name);
 }
 
+async function assertRoleLayout(frame, width) {
+  const layout = await frame.locator("html").evaluate((html) => ({
+    viewport: html.clientWidth,
+    scroll: html.scrollWidth,
+    rows: Array.from(html.querySelectorAll(".role-pair"), (row) => {
+      const [model, effort] = Array.from(row.querySelectorAll("select"), (node) => node.getBoundingClientRect());
+      const bounds = row.getBoundingClientRect();
+      return {
+        contained: model.width > 0 && effort.width > 0 && model.left >= bounds.left - .5 &&
+          effort.right <= bounds.right + .5 && row.scrollWidth <= row.clientWidth,
+        paired: Math.abs(model.top - effort.top) < .5 && model.right <= effort.left,
+        stacked: model.bottom <= effort.top && Math.abs(model.left - effort.left) < .5,
+      };
+    }),
+  }));
+  assert.equal(layout.viewport, width);
+  assert.ok(layout.scroll <= width, JSON.stringify(layout));
+  assert.equal(layout.rows.length, 3);
+  for (const row of layout.rows) {
+    assert.ok(row.contained && (width < 360 ? row.stacked : row.paired), JSON.stringify(layout));
+  }
+}
+
 async function assertLayout(frame, width, locale, theme, { compact = false, live = true } = {}) {
   const measured = await frame.locator("html").evaluate((html, locale) => {
     const find = (selector) => html.querySelector(selector);
@@ -269,7 +293,7 @@ async function assertLayout(frame, width, locale, theme, { compact = false, live
       labels: ["#refresh", "#share", "#lang-zh", "#lang-en"].every(named),
       refreshIconHidden: find("#refresh svg").getAttribute("aria-hidden"),
       pressed: find(locale === "zh-CN" ? "#lang-zh" : "#lang-en").getAttribute("aria-pressed"),
-      directiveOpen: find("details").open,
+      directiveOpen: find("#directive-preview").open,
     };
   }, locale);
   const detail = JSON.stringify(measured);
@@ -310,7 +334,7 @@ try {
       watch_timeout_sec: 7200, notify_interval_sec: 1800, max_reviewers_per_round: 3 };
     assert.equal((await callTool(live, "app_update_defaults", initial)).isError, false);
     for (const theme of ["light", "dark"]) {
-      for (const width of [288, 320, 360, 375, 378, 420, 760]) {
+      for (const width of [288, 320, 360, 375, 378, 420, 460, 760]) {
         for (const locale of ["zh-CN", "en"]) {
           const hostLocale = locale === "zh-CN" ? "en" : "zh-Hans";
           assert.equal((await callTool(live, "app_set_ui_locale", { ui_locale: locale })).isError, false);
@@ -331,6 +355,27 @@ try {
             assert.equal(await presets.nth(2).getAttribute("aria-pressed"), "true");
             assert.equal(await frame.locator("#effective-max_reviewers_per_round .value").textContent(), "3");
             await page.locator("iframe").screenshot({ path: join(screenshots, `${theme}-${width}-${locale}.png`) });
+
+            if ([320, 360, 460].includes(width)) {
+              const disclosure = frame.locator("#subagent-models");
+              assert.equal(await disclosure.getAttribute("open"), null);
+              assert.equal(await frame.locator("#role-count").textContent(),
+                locale === "zh-CN" ? "跟随工作流" : "Profile default");
+              await disclosure.locator("summary").press("Enter");
+              await frame.locator("#planner-model").selectOption(":custom");
+              await frame.locator("#custom-planner-model").fill("m".repeat(128));
+              await frame.locator("#planner-thinking").selectOption(":custom");
+              await frame.locator("#custom-planner-thinking").fill("bad id");
+              await frame.locator("#invalid-planner-thinking").waitFor();
+              assert.equal(await frame.locator("#save").isDisabled(), true);
+              await frame.locator("#custom-planner-thinking").fill("persistent");
+              await frame.locator("#persistent-notice").waitFor();
+              assert.equal(await frame.locator("#save").isEnabled(), true);
+              assert.equal(await frame.locator("#role-count").textContent(),
+                locale === "zh-CN" ? "已覆盖 1 项" : "1 overridden");
+              await assertRoleLayout(frame, width);
+              await disclosure.locator("summary").press("Enter");
+            }
 
             await presets.first().press("Enter");
             assert.equal(await presets.first().getAttribute("aria-pressed"), "true");
@@ -394,9 +439,20 @@ try {
       await watch.nth(1).press("Enter");
       assert.equal(await watch.nth(1).getAttribute("aria-pressed"), "true");
       assert.deepEqual(await watchBounds(), resting);
+      await frame.locator("#subagent-models summary").press("Enter");
+      await frame.locator("#reviewer-model").selectOption("demo-model");
+      await frame.locator("#reviewer-thinking").selectOption(":custom");
+      await frame.locator("#custom-reviewer-thinking").fill("persistent");
+      await frame.locator("#subagent-models summary").press("Enter");
       await frame.locator("#hidden-models").check();
       await waitForResult(page, calls, "app_get_defaults");
       await frame.locator('#model option[value="hidden-model"]').waitFor({ state: "attached" });
+      assert.equal(await frame.locator("#subagent-models").getAttribute("open"), null);
+      assert.equal(await frame.locator('#coder-model option[value="hidden-model"]').count(), 1);
+      assert.equal(await frame.locator('#coder-thinking option[value="high"]').count(), 1);
+      assert.equal(await frame.locator('#reviewer-thinking option[value="high"]').count(), 0);
+      assert.equal(await frame.locator("#custom-reviewer-thinking").inputValue(), "persistent");
+      assert.match(await frame.locator("#persistent-notice").textContent(), /watch_timeout_sec/);
       for (const [field, value] of [["model", "other-model"], ["thinking", "demo-effort"]]) {
         await frame.locator("#" + field).selectOption(":custom");
         const input = frame.locator("#custom-" + field);
@@ -406,7 +462,7 @@ try {
         assert.equal(await input.evaluate((element) => element.validity.patternMismatch), false);
       }
       await frame.locator("#sync").check();
-      await frame.locator("details summary").press("Enter");
+      await frame.locator("#directive-preview summary").press("Enter");
       assert.match(await frame.locator("#directive").textContent(), /Check fixture evidence/);
       await frame.locator("#watch_timeout_sec-presets button").last().press("Enter");
       await frame.locator("#custom-watch_timeout_sec").fill("59");
@@ -432,30 +488,35 @@ try {
       assert.equal(await reviewerInput.inputValue(), "20");
       assert.equal(await frame.locator("#sync").isChecked(), true);
       assert.equal(await frame.locator("#hidden-models").isChecked(), true);
-      assert.equal(await frame.locator("details").getAttribute("open"), "");
+      assert.equal(await frame.locator("#directive-preview").getAttribute("open"), "");
       await waitForResult(page, calls, "app_set_ui_locale");
       assert.equal((await readConfig(live)).model, "demo-model");
       await frame.locator("#sync").uncheck();
       await frame.locator("#save").press("Enter");
       const saved = await waitForResult(page, calls, "app_update_defaults");
+      const role_models = { reviewer: { model: "demo-model", thinking: "persistent" } };
+      assert.deepEqual(saved.arguments.role_models, role_models);
+      assert.match(await frame.locator("#persistent-notice").textContent(), /休眠/);
       assert.equal(saved.arguments.watch_timeout_sec, 14400);
       assert.equal(saved.arguments.notify_interval_sec, 75);
       assert.equal(saved.arguments.max_reviewers_per_round, 20);
       assert.ok(!Object.hasOwn(saved.arguments, "ui_locale"));
-      assert.deepEqual(await readConfig(live), { ...initial, model: "other-model", ui_locale: "zh-CN",
+      assert.deepEqual(await readConfig(live), { ...initial, role_models, model: "other-model", ui_locale: "zh-CN",
         thinking: "demo-effort", watch_timeout_sec: 14400, notify_interval_sec: 75, max_reviewers_per_round: 20 });
       await frame.locator("#share").press("Enter");
       await frame.getByText("已将摘要分享到聊天。").waitFor();
       assert.equal(shared[0].content[0].text, [
         "Codex Bridge 生效设置。", "模型 · Bridge 覆盖", "推理强度 · Bridge 覆盖",
         "工作流配置 · Bridge 覆盖", "监控超时 · 4h · Bridge 覆盖", "进度提醒 · 75s · Bridge 覆盖",
-        "Reviewer 上限 · 20 · Bridge 覆盖",
+        "Reviewer 上限 · 20 · Bridge 覆盖", "Reviewer · demo-model (persistent) · Bridge 覆盖",
       ].join("\n"));
     });
     console.log("PASS pressed-state bounds, native custom ID patterns, duration bounds, draft-preserving language toggle, explicit default timeout and full summary share");
 
     await openView(live, 760, "light", "en-US", async ({ page, frame, calls }) => {
       await assertLayout(frame, 760, "zh-CN", "light");
+      assert.equal(await frame.locator("#subagent-models").getAttribute("open"), "");
+      assert.equal(await frame.locator("#reviewer-thinking").inputValue(), "persistent");
       for (const [field, value] of [["model", "other-model"], ["thinking", "demo-effort"]]) {
         assert.equal(await frame.locator("#" + field).inputValue(), value);
         assert.equal(await frame.locator("#" + field + " option:checked").textContent(), value);
@@ -472,6 +533,8 @@ try {
       await waitForResult(page, calls, "app_update_defaults");
       await frame.locator("#reset:disabled").waitFor();
       assert.deepEqual(await readConfig(live), { ui_locale: "zh-CN" });
+      assert.equal(await frame.locator("#role-count").textContent(), "跟随工作流");
+      assert.equal(await frame.locator("#persistent-notice").isVisible(), false);
       assert.equal(await frame.locator("#max_reviewers_per_round-presets button").first().getAttribute("aria-pressed"), "true");
       assert.equal(await frame.locator("#effective-max_reviewers_per_round .value").textContent(), "关闭");
       assert.equal(await frame.locator("html").getAttribute("lang"), "zh-CN");

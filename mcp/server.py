@@ -14,7 +14,7 @@ import time
 import unicodedata
 
 
-VERSION = "2.7.2"
+VERSION = "2.8.0"
 APP_DIR = Path(__file__).resolve().parent
 BRIDGE_PY = APP_DIR.parent / "skills" / "codex-desktop-bridge" / "bridge.py"
 LINE_LIMIT = 1024 * 1024
@@ -24,9 +24,11 @@ RESOURCE_LIMIT = 10 * 1024 * 1024
 CODEX_FIELDS = ("model", "thinking")
 MONITOR_BOUNDS = {"watch_timeout_sec": (60, 86400), "notify_interval_sec": (60, 14400),
                   "max_reviewers_per_round": (1, 20)}
-OVERRIDE_FIELDS = (*CODEX_FIELDS, "default_profile", *MONITOR_BOUNDS)
+ROLES = ("planner", "coder", "reviewer")
+EMPTY_ROLES = {role: dict.fromkeys(CODEX_FIELDS) for role in ROLES}
+OVERRIDE_FIELDS = (*CODEX_FIELDS, "default_profile", *MONITOR_BOUNDS, "role_models")
 ALL_FIELDS = (*OVERRIDE_FIELDS, "ui_locale")
-BRIDGE_ONLY_DEFAULTS = {"default_profile": "default", "watch_timeout_sec": 14400,
+BRIDGE_ONLY_DEFAULTS = {"role_models": EMPTY_ROLES, "default_profile": "default", "watch_timeout_sec": 14400,
                         "notify_interval_sec": None, "max_reviewers_per_round": None, "ui_locale": "auto"}
 LOCALES = ("auto", "zh-CN", "en", None)
 CONFIG_FLAGS = {"watch_timeout_sec": "--watch-timeout", "notify_interval_sec": "--notify-interval",
@@ -75,6 +77,14 @@ TOOLS = [
         **{key: {"type": ["string", "null"]} for key in (*CODEX_FIELDS, "default_profile")},
         **{key: {"type": ["integer", "null"], "minimum": bounds[0], "maximum": bounds[1]}
            for key, bounds in MONITOR_BOUNDS.items()},
+        "role_models": {
+            "type": ["object", "null"], "additionalProperties": False,
+            "properties": {role: {
+                "type": ["object", "null"], "additionalProperties": False,
+                "properties": {key: {"type": ["string", "null"], "pattern": f"^(?:{pattern.pattern})?$"}
+                               for key, pattern in LAUNCH_IDS.items()},
+            } for role in ROLES},
+        },
         **UPDATE_OPTIONS,
     }, APP_ONLY),
     tool("app_set_ui_locale", "Store the panel language preference.", {
@@ -158,7 +168,29 @@ def bridge_json(*args, timeout=5):
     return receipt, code
 
 
+def valid_role_patch(value):
+    if value is None:
+        return True
+    if not isinstance(value, dict) or value.keys() - set(ROLES):
+        return False
+    return all(fields is None or (
+        isinstance(fields, dict) and not fields.keys() - set(CODEX_FIELDS)
+        and all(item == "" or valid_field(key, item, stored=True) for key, item in fields.items())
+    ) for fields in value.values())
+
+
+def role_changes(patch):
+    """Expand group/role clears into explicit leaves for receipt comparison."""
+    if patch is None:
+        return EMPTY_ROLES
+    return {role: dict.fromkeys(CODEX_FIELDS) if fields is None else {k: v or None for k, v in fields.items()}
+            for role, fields in patch.items() if fields is None or fields}
+
+
 def valid_field(key, value, *, stored=False):
+    if key == "role_models":
+        return (isinstance(value, dict) and value.keys() == set(ROLES)
+                and all(has_defaults(fields, CODEX_FIELDS, stored=True) for fields in value.values()))
     if value is None:
         return True
     if key in MONITOR_BOUNDS:
@@ -191,6 +223,8 @@ def resolve_defaults(bridge, codex):
     for key, default in BRIDGE_ONLY_DEFAULTS.items():
         effective[key] = bridge[key] if bridge[key] is not None else default
         sources[key] = "bridge_config" if bridge[key] is not None else "default"
+    if bridge["role_models"] == EMPTY_ROLES:
+        sources["role_models"] = "default"
     return effective, sources
 
 
@@ -216,7 +250,7 @@ def defaults_snapshot(include_hidden=False, timeout=5):
         effective, sources = resolve_defaults(models["bridge_defaults"], models["codex_defaults"])
         native_sources = {key: "none" if source == "unset" else source for key, source in sources.items()}
         if not has_defaults(models.get("effective_defaults"), ALL_FIELDS) or models["effective_defaults"] != effective or (
-            "sources" in models and models["sources"] not in (sources, native_sources)
+            models.get("sources") not in (sources, native_sources)
         ):
             raise BridgeCommandError("The model catalog returned contradictory defaults.")
     except BridgeCommandError as exc:
@@ -264,7 +298,9 @@ def validate_tool_args(name, args):
         raise InvalidParams("Expected a known tool and its documented arguments.")
     for key, value in args.items():
         kind = schema["properties"][key]["type"]
-        if kind == "boolean":
+        if key == "role_models":
+            valid = valid_role_patch(value)
+        elif kind == "boolean":
             valid = type(value) is bool
         elif kind == "number":
             valid = type(value) in (float, int) and 1 <= value <= 30
@@ -299,8 +335,8 @@ def valid_update_receipt(receipt, code, expected, sync):
     if (receipt.get("bridge_config_observed") is not True
             or not has_defaults(bridge, ALL_FIELDS, stored=True) or type(receipt.get("exists")) is not bool
             or not config_path(receipt.get("config_path"), "config.json")
-            or not receipt["exists"] and any(value is not None for value in bridge.values())
-            or status != "error" and receipt["exists"] and all(value is None for value in bridge.values())
+            or receipt["exists"] != any(v != (EMPTY_ROLES if k == "role_models" else None)
+                                        for k, v in bridge.items())
             or bridge_published != (status == "partial")
             or bridge_published and not expected
             or synced != (sync and status == "ok")
@@ -310,8 +346,16 @@ def valid_update_receipt(receipt, code, expected, sync):
             and (codex_path is None or not any(bridge[key] for key in CODEX_FIELDS))
             or status != "ok" and not isinstance(receipt.get("detail"), str)):
         return False
-    return (status == "error" and not codex_published
-            or all(bridge[key] == value for key, value in expected.items()))
+    if status == "error" and not codex_published:
+        return True
+    for key, value in expected.items():
+        if key == "role_models":
+            for role, fields in role_changes(value).items():
+                if any(bridge[key][role][k] != v for k, v in fields.items()):
+                    return False
+        elif bridge[key] != value:
+            return False
+    return True
 
 
 def retry_commands(receipt, command, sync):
@@ -338,6 +382,8 @@ def update_defaults(args):
     fields = {key: args[key] for key in OVERRIDE_FIELDS if key in args}
     sync = args.get("sync_codex_config", False)
     reset = args.get("reset_all", False)
+    if not reset and "role_models" in fields and not role_changes(fields["role_models"]):
+        del fields["role_models"]
     if reset and (fields or sync) or not (reset or fields or sync):
         raise InvalidParams("Supply overrides, explicit sync, or reset by itself.")
 
@@ -348,6 +394,13 @@ def update_defaults(args):
         for key, value in fields.items():
             if value is None or value == "":
                 command.append(f"--unset={key}")
+            elif key == "role_models":
+                for role, patch in value.items():
+                    if patch is None:
+                        command.append(f"--unset={role}")
+                    else:
+                        for field, item in patch.items():
+                            command.append(f"--{role}-{field}={item}" if item else f"--unset={role}.{field}")
             else:
                 command.append(f"{config_flag(key)}={value}")
         if sync:

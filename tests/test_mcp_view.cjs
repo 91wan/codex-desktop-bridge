@@ -30,13 +30,14 @@ class Element {
 
 function verified(model = "demo-model") {
   const bridge = { model, thinking: null, default_profile: null, watch_timeout_sec: null,
+    role_models: Object.fromEntries(["planner", "coder", "reviewer"].map((r) => [r, { model: null, thinking: null }])),
     notify_interval_sec: null, max_reviewers_per_round: null, ui_locale: null };
   return {
     defaults_status: "verified",
     bridge_defaults: bridge,
     codex_defaults: { model: null, thinking: null },
-    effective_defaults: { ...bridge, default_profile: "default", watch_timeout_sec: 14400, ui_locale: "auto" },
-    sources: { model: model === null ? "unset" : "bridge_config", thinking: "unset", default_profile: "default",
+    effective_defaults: { ...bridge, role_models: structuredClone(bridge.role_models), default_profile: "default", watch_timeout_sec: 14400, ui_locale: "auto" },
+    sources: { role_models: "default", model: model === null ? "unset" : "bridge_config", thinking: "unset", default_profile: "default",
       watch_timeout_sec: "default", notify_interval_sec: "default", max_reviewers_per_round: "default", ui_locale: "default" },
     catalog: { status: "unavailable" },
     models: [],
@@ -811,4 +812,154 @@ test("a different language selection supersedes the previous unconfirmed intent"
   ]);
   replacement.finish(localeReceipt("en"));
   await settle();
+});
+
+function roleSnapshot(patches = {}, hidden = false) {
+  const data = verified(null);
+  data.include_hidden = hidden;
+  for (const [role, fields] of Object.entries(patches)) {
+    Object.assign(data.bridge_defaults.role_models[role], fields);
+    Object.assign(data.effective_defaults.role_models[role], fields);
+    data.sources.role_models = "bridge_config";
+  }
+  const catalog = [["demo-model", ["high", "medium"]], ["other-model", ["high", "xhigh"]]];
+  if (hidden) catalog.push(["hidden-model", ["low"]]);
+  data.models = catalog.map(([id, efforts]) => ({
+    id, display_name: id, is_default: id === "demo-model", hidden: id === "hidden-model",
+    supported_reasoning_efforts: efforts.map((value) => ({ value, description: null })),
+  }));
+  return data;
+}
+
+function chooseRole(view, field, value) {
+  view.id(field).value = value;
+  view.id(field).listeners.change();
+}
+
+test("role disclosure, effort union, unlisted values, validation and draft refresh", async () => {
+  const first = roleSnapshot();
+  const next = roleSnapshot({ planner: { thinking: "xhigh" }, reviewer: { model: "outside-model" } }, true);
+  const saved = roleSnapshot({ planner: { model: "demo-model", thinking: "xhigh" }, coder: { thinking: "persistent" },
+    reviewer: { model: "outside-model" } }, true);
+  const view = await panel([read(first), read(next), mutation("ok", saved)]);
+  await view.fallback();
+  const { id } = view;
+  const options = (key) => Array.from(id(key).children, (option) => option.value);
+  assert.equal(id("subagent-models").open, false);
+  assert.equal(id("role-count").textContent, "Profile default");
+  assert.equal(id("reset").disabled, true);
+  assert.deepEqual(options("planner-thinking"), ["", "high", "medium", "xhigh", ":custom"]);
+  id("subagent-models").open = true;
+  chooseRole(view, "planner-model", "demo-model");
+  assert.deepEqual(options("planner-thinking"), ["", "high", "medium", ":custom"]);
+  chooseRole(view, "planner-model", ":custom");
+  type(view, "planner-model", "bad id");
+  assert.equal(id("invalid-planner-model").hidden, false);
+  assert.equal(id("save").disabled, true);
+  type(view, "planner-model", "demo-model");
+  assert.ok(options("planner-thinking").includes("xhigh"));
+  chooseRole(view, "coder-thinking", ":custom");
+  type(view, "coder-thinking", "x".repeat(65));
+  assert.equal(id("invalid-coder-thinking").hidden, false);
+  type(view, "coder-thinking", "persistent");
+  assert.equal(id("persistent-notice").hidden, false);
+  assert.equal(id("role-count").textContent, "2 overridden");
+  assert.equal(id("save").disabled, false);
+  assert.equal(id("sync").disabled, true);
+  assert.deepEqual(first.bridge_defaults, verified(null).bridge_defaults);
+  id("hidden-models").checked = true;
+  await id("hidden-models").listeners.change();
+  assert.equal(id("subagent-models").open, true);
+  assert.equal(id("role-count").textContent, "3 overridden");
+  assert.equal(id("custom-planner-model").value, "demo-model");
+  assert.equal(id("planner-thinking").value, "xhigh");
+  assert.equal(id("custom-coder-thinking").value, "persistent");
+  assert.equal(id("reviewer-model").value, "outside-model");
+  for (const role of ["planner", "coder", "reviewer"]) assert.ok(options(role + "-model").includes("hidden-model"));
+  assert.ok(options("reviewer-thinking").includes("low"));
+  await view.save(false);
+  assert.deepEqual(view.sent.at(-1), { role_models: { planner: { model: "demo-model" }, coder: { thinking: "persistent" } },
+    include_hidden: true, sync_codex_config: false });
+  assert.equal(id("save").disabled, true);
+  assert.equal(id("planner-thinking").value, "xhigh");
+  assert.ok(options("planner-thinking").includes("xhigh"));
+});
+
+test("effective persistent notice follows main, role and locale without blocking Save", async () => {
+  const data = roleSnapshot();
+  data.codex_defaults.thinking = data.effective_defaults.thinking = "persistent";
+  data.sources.thinking = "codex_config";
+  const view = await panel([read(data), localeReceipt("zh-CN")]);
+  await view.fallback();
+  const notice = view.id("persistent-notice");
+  assert.match(notice.textContent, /watch_timeout_sec/);
+  chooseRole(view, "thinking", "high");
+  assert.equal(notice.hidden, true);
+  chooseRole(view, "thinking", ":custom");
+  type(view, "thinking", "persistent");
+  assert.equal(notice.hidden, false);
+  assert.equal(view.id("save").disabled, false);
+  type(view, "thinking", "high");
+  assert.equal(notice.hidden, true);
+  chooseRole(view, "reviewer-thinking", ":custom");
+  type(view, "reviewer-thinking", "persistent");
+  view.id("lang-zh").listeners.click();
+  await settle();
+  assert.match(notice.textContent, /休眠/);
+  assert.equal(view.id("role-count").textContent, "已覆盖 1 项");
+  assert.equal(view.id("save").disabled, false);
+  chooseRole(view, "reviewer-thinking", "");
+  assert.equal(notice.hidden, true);
+  chooseRole(view, "thinking", "");
+  assert.equal(notice.hidden, false);
+});
+
+test("role-only overrides auto-open once, share saved values, reset and preserve manual disclosure", async () => {
+  const active = roleSnapshot({ planner: { model: "demo-model", thinking: "high" }, reviewer: { thinking: "persistent" } });
+  const view = await panel([read(active), read(active), mutation("ok", roleSnapshot(), { exists: false })],
+    {}, { updateModelContext: {} });
+  await view.fallback();
+  const { id } = view;
+  assert.equal(id("subagent-models").open, true);
+  assert.equal(id("role-count").textContent, "2 overridden");
+  assert.equal(id("reset").disabled, false);
+  id("subagent-models").open = false;
+  await id("refresh").listeners.click();
+  assert.equal(id("subagent-models").open, false);
+  chooseRole(view, "planner-model", "other-model");
+  await id("share").listeners.click();
+  const [item] = view.shared[0].content;
+  assert.match(item.text, /Planner · demo-model \(high\) · Bridge override/);
+  assert.match(item.text, /Reviewer · Follow profile \(persistent\) · Bridge override/);
+  assert.ok(item._meta["com.google.antigravity/ui"].label);
+  await view.reset();
+  assert.equal(id("role-count").textContent, "Profile default");
+  assert.equal(id("reset").disabled, true);
+  assert.equal(id("persistent-notice").hidden, true);
+  assert.deepEqual(view.sent.at(-1), { reset_all: true, include_hidden: false });
+});
+
+test("role snapshots and receipts reject bad shapes, conflicting provenance, stale clears and false existence", async () => {
+  for (const damage of [
+    (data) => { delete data.bridge_defaults.role_models.coder; },
+    (data) => { data.bridge_defaults.role_models.planner.model = "bad id"; },
+    (data) => { data.effective_defaults.role_models.reviewer.extra = "bad"; },
+    (data) => { data.effective_defaults.role_models.reviewer.thinking = "high"; },
+    (data) => { data.sources.role_models = "bridge_config"; },
+  ]) {
+    const data = roleSnapshot();
+    damage(data);
+    const view = await panel([read(data)]);
+    await view.fallback();
+    assert.equal(view.id("fields").disabled, true);
+  }
+  const base = roleSnapshot({ coder: { thinking: "high", model: "demo-model" } });
+  for (const flags of [{}, { exists: false }, { bridge_defaults: { ...base.bridge_defaults, role_models: {} } }]) {
+    const view = await panel([read(base), mutation("ok", base, flags), read(base)]);
+    await view.fallback();
+    chooseRole(view, "coder-thinking", "");
+    await view.save(false);
+    assert.deepEqual(view.sent[1].role_models, { coder: { thinking: null } });
+    assert.match(view.id("error").textContent, /Could not confirm/);
+  }
 });

@@ -57,7 +57,7 @@ git clone https://github.com/91wan/codex-desktop-bridge.git "$plugins_dir/codex-
 
 复制升级会保留已安装清单中的 `disabled` 设置。开发链接使用所指向源码的设置，两者不同时安装器会提示。Antigravity 中已保存的插件设置优先于清单。
 
-v2.7.2 安装器支持升级经核验的 v2.0.0–v2.7.1 复制安装。降级前先核验并卸载 v2.7.2，再安装旧版。随附的 Hook 模板需要在 Codex 中由操作者手动启用。[可选 PreToolUse 模板](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md)
+v2.8.0 安装器支持升级经核验的 v2.0.0–v2.7.2 复制安装。降级前先核验并卸载 v2.8.0，再安装旧版。随附的 Hook 模板需要在 Codex 中由操作者手动启用。[可选 PreToolUse 模板](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md)
 
 安装后检查运行条件。
 
@@ -215,6 +215,21 @@ codex-desktop-bridge config set --model MODEL --unset thinking
 ```
 
 直接创建聊天时，模型和推理强度分别按命令行参数、Bridge 默认值、Codex 默认值的顺序确定。JSON 回执提供请求值、实测值和来源。需要写回所选 Codex 主目录的 TOML 顶层默认值时，给 `config set` 加 `--sync-codex-config`。模型目录在临时工作目录中执行只读查询。Codex 启动时可能在所选账户目录中初始化自己的文件。
+
+### 子代理模型
+
+在 **模型与工作流 → 子代理模型** 中，可分别为 Planner、Coder、Reviewer 设置模型或推理强度，也可同时设置两项。徽标显示已覆盖的角色数。命令行示例中的模型 ID 请替换为实际可用值。
+
+```bash
+codex-desktop-bridge config set --planner-model demo-model --planner-thinking high --reviewer-thinking xhigh
+codex-desktop-bridge dispatch --project PROJECT --task-text "审查变更" --mode review --reviewer-model other-model --dry-run --json
+codex-desktop-bridge config set --unset planner.thinking
+codex-desktop-bridge config unset --role-models
+```
+
+新轮次中，`prepare-round` 和 `dispatch` 的角色参数逐项覆盖 Bridge 的 `role_models`，其余未设置项跟随工作流。单独使用 `--no-role-model-overrides` 可停用整组覆盖。已准备的轮次沿用锁定值。`--raw-message` 保留原文，不能和角色参数一起使用。同步只写入主模型及其推理强度。`config unset --all` 会同时清除语言偏好，不能与单项清除参数混用。
+
+Codex 0.177.1 及以上版本中，`persistent` 推理强度可能让任务进入休眠，未发出常规 `task_complete`。面板与命令行会提示 `bridge watch` 可能一直等到 `watch_timeout_sec` 超时，仍可保存和启动。
 
 ### 工作流配置与派发预览
 

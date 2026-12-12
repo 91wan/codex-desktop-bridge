@@ -211,6 +211,113 @@ class DispatchProfileTests(unittest.TestCase):
         bridge.load_state(self.runtime, "batch")
         self.json_ok(self.dry("--task-text", "Next fixture"))
 
+    def role_config(self):
+        path = self.runtime / "config.json"
+        self.receipt_write(path, {"thinking": "persistent", "role_models": {
+            "planner": {"model": "demo-model", "thinking": "high"}, "reviewer": {"thinking": "persistent"}}})
+        path.chmod(0o600)
+        return path
+
+    def test_role_pins_merge_reprepare_conflicts_and_raw_bytes(self):
+        path = self.role_config()
+        prepared = self.prepare("--planner-thinking=xhigh", "--coder-model=other-model", "--json")
+        options = ("--round-id", prepared["round_id"])
+        roles = {"planner": {"model": "demo-model", "thinking": "xhigh"},
+                 "coder": {"model": "other-model", "thinking": None},
+                 "reviewer": {"model": None, "thinking": "persistent"}}
+        self.assertEqual(prepared["role_models"], roles)
+        self.assertEqual(prepared["role_models_source"], "merged")
+        self.assertEqual(prepared["warnings"][0]["scopes"], ["main", "reviewer"])
+        preview = self.json_ok(self.dry(*options))
+        self.assertEqual(preview["warnings"], prepared["warnings"])
+        self.assertIn("watch_timeout_sec", self.dry(*options, json_output=False).stderr)
+        self.receipt_write(path, {"role_models": {"planner": {"model": "other-model"}}})
+        for result in (self.prepare(*options), self.json_ok(self.dry(*options, "--reviewer-thinking=persistent"))):
+            self.assertEqual(result["role_models"], roles)
+            self.assertEqual(result["role_models_source"], "merged")
+            self.assertEqual(result["warnings"][0]["scopes"], ["reviewer"])
+        base = bridge.MODE_PROMPTS["impl"].format(task_path=prepared["task_path"], report_path=prepared["report_path"])
+        line = ("Role model overrides (supersede profile defaults; pass exact model/effort to spawn_agent "
+                "unless task.md overrides): Planner=demo-model (xhigh), Coder=other-model, Reviewer=effort:persistent.")
+        self.assertEqual(preview["message"].split("\n", 1)[1], base + "\n\n" + line)
+        for flag in ("--no-role-model-overrides", "--planner-model=other-model", "--coder-thinking=high"):
+            for command in ("prepare-round", "dispatch"):
+                self.assert_readonly_rejection(command, *options, flag, contains="locked")
+        for body in ("", "  raw\n\n测试  \r\n"):
+            raw = self.json_ok(self.dry(*options, "--raw-message", body))
+            self.assertEqual(raw["message"].split("\n", 1)[1].encode(), body.encode())
+            self.assertEqual(raw["role_models_source"], "disabled")
+            self.assertEqual(raw["role_models"], bridge._normalized_roles({}))
+            self.assertEqual(raw["warnings"], [])
+        self.assertEqual(self.receipt_read(self.round_meta(prepared["round_id"]))["role_models"], roles)
+        self.assertEqual(self.live(*options).calls[0][-1].split("\n", 1)[1], base + "\n\n" + line)
+
+    def test_role_raw_dispatch_and_suppressed_prompt_are_byte_exact(self):
+        self.role_config()
+        body = "  Keep this body unchanged.  \r\n\n"
+        actual = self.live("--raw-message", body, "--round-id", "literal")
+        self.assertEqual(actual.rc, 0, actual.stderr)
+        self.assertEqual(actual.calls[0][-1].split("\n", 1)[1].encode(), body.encode())
+        pin = self.receipt_read(self.round_meta("literal"))
+        self.assertEqual(pin["role_models_source"], "disabled")
+        self.assertTrue(all(value is None for row in pin["role_models"].values() for value in row.values()))
+        preview = self.json_ok(self.dry("--task-text", "Demo", "--no-role-model-overrides"))
+        expected = bridge.MODE_PROMPTS["impl"].format(task_path=preview["task_path"], report_path=preview["report_path"])
+        self.assertEqual(preview["message"].split("\n", 1)[1].encode(), expected.encode())
+
+    def test_role_profile_placement_with_and_without_directive(self):
+        self.role_config()
+        for name, text in (("team-review", "<!-- INLINE_DIRECTIVE: Use evidence. -->\n# Demo\n"),
+                           ("plain", "# Demo\n"), ("pr-review-loop",
+                            (PACKAGE_DIR / "templates" / "profiles" / "pr-review-loop.md").read_text())):
+            if name != "pr-review-loop":
+                self.install_profile(name, text)
+            prepared = self.prepare("--profile", name)
+            self.assertEqual(prepared["profile"], profile_record(name, text))
+            preview = self.json_ok(self.dry("--round-id", prepared["round_id"]))
+            self.assertEqual(preview["role_models_source"], "bridge_config")
+            body = bridge.MODE_PROMPTS["impl"].format(task_path=prepared["task_path"], report_path=prepared["report_path"])
+            if prepared["inline_directive"]:
+                body += f"\n\nProfile directive ({name}): {prepared['inline_directive']}"
+            line = ("\n\nRole model overrides (supersede profile defaults; pass exact model/effort to spawn_agent "
+                    "unless task.md overrides): Planner=demo-model (high), Reviewer=effort:persistent.")
+            suffix = (f"\n\nRead the workflow profile pinned in `{self.round_meta(prepared['round_id'])}` at "
+                      "`profile.text`. Apply it within the mode and task instructions above.")
+            self.assertEqual(preview["message"].split("\n", 1)[1], body + line + suffix)
+            disabled = self.json_ok(self.dry("--profile", name, "--no-role-model-overrides", "--task-text", "Demo"))
+            self.assertEqual(disabled["role_models_source"], "disabled")
+            self.assertNotIn("Role model overrides", disabled["message"])
+            self.assertEqual(disabled["warnings"][0]["scopes"], ["main"])
+
+    def test_role_flags_legacy_and_tampered_pins_fail_before_writes(self):
+        self.role_config()
+        for flags in (("--planner-model=",), ("--reviewer-model=" + "m" * 129,), ("--coder-thinking=bad id",),
+                      ("--no-role-model-overrides", "--planner-thinking=high")):
+            for command in ("dispatch", "prepare-round"):
+                self.assert_readonly_rejection(command, "--task-text", "Demo", *flags)
+        for flag in ("--planner-model=demo-model", "--coder-thinking=high", "--reviewer-model=", "--no-role-model-overrides"):
+            failed = self.assert_readonly_rejection("dispatch", "--raw-message=", flag, contains="raw-message")
+            self.assertEqual(failed.rc, 1)
+        prepared = self.prepare("--no-role-model-overrides")
+        self.assertEqual(prepared["role_models_source"], "disabled")
+        path = self.round_meta(prepared["round_id"])
+        options = ("--round-id", prepared["round_id"])
+        legacy = self.receipt_read(path)
+        for key in ("role_models", "role_models_source", "inline_directive"):
+            del legacy[key]
+        self.receipt_write(path, legacy)
+        preview = self.json_ok(self.dry(*options))
+        self.assertEqual(preview["role_models_source"], "default")
+        self.assertNotIn("Role model overrides", preview["message"])
+        self.assert_dry_rejection(*options, "--coder-thinking=high", contains="locked")
+        for invalid in ({"role_models": {}}, {"role_models_source": "cli"},
+                        {"role_models": prepared["role_models"], "role_models_source": "bogus"},
+                        {"role_models": prepared["role_models"] | {"coder": {"thinking": "bad id", "model": None}},
+                         "role_models_source": "cli"}):
+            self.receipt_write(path, legacy | invalid)
+            self.assert_dry_rejection(*options)
+            self.assert_readonly_rejection("prepare-round", *options)
+
     def test_builtins_ignore_user_profile_files_and_default_prompt_stays_exact(self):
         self.install_profile("default", b"\xff")
         self.install_profile("pr-review-loop", "Shadow fixture")
@@ -636,6 +743,10 @@ class DispatchProfileTests(unittest.TestCase):
         })
         self.receipt_write(self.state, {**self.receipt_read(self.state), "dispatch_seq": 3, "round_seq": 77})
         self.assertFalse(meta.exists())
+        self.role_config()
+        legacy = self.json_ok(self.dry("--round-id", rid, "--mode", "custom", "--task-text", "Retry"))
+        self.assertEqual(legacy["role_models_source"], "default")
+        self.assertNotIn("Role model overrides", legacy["message"])
         self.bound("--default-profile", "pr-review-loop")
         options = ("--round-id", rid, "--mode", "custom", "--raw-message", "Retry the same literal")
         preview = self.json_ok(self.dry(*options))
@@ -674,17 +785,22 @@ class DispatchProfileTests(unittest.TestCase):
             return publish(path, data, *args, **kwargs)
 
         with mock.patch.object(bridge, "_write_json_atomic", side_effect=interrupted):
-            failed = self.invoke("dispatch", "--round-id", rid, "--task-text", "Fixture retry", "--profile", "flow")
+            failed = self.invoke("dispatch", "--round-id", rid, "--task-text", "Fixture retry", "--profile", "flow",
+                                 "--planner-model=demo-model")
         self.assertNotEqual(failed.rc, 0)
         [pin] = at_intent
         self.assertEqual(pin["profile"], profile_record("flow", text))
         self.assertEqual(pin["inline_directive"], "Pin before first intent")
+        self.assertEqual(pin["role_models_source"], "cli")
+        self.assertEqual(pin["role_models"]["planner"]["model"], "demo-model")
+        self.role_config()
         self.assertFalse((location.parent / "dispatch.json").exists())
         source.write_text("Wrong new value", encoding="utf-8")
         outcome = self.live("--round-id", rid, "--task-text", "Fixture retry")
         self.assertEqual(outcome.rc, 0, outcome.stderr)
         self.assertEqual(self.receipt_read(location), pin)
         self.assertIn("Profile directive (flow): Pin before first intent", outcome.calls[0][-1])
+        self.assertTrue(outcome.calls[0][-1].split("unless task.md overrides): ")[1].startswith("Planner=demo-model.\n"))
         self.assertEqual(self.receipt_read(location.parent / "dispatch.json")["phase"], "queued")
 
     @staticmethod

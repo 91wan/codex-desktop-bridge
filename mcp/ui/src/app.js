@@ -5,7 +5,7 @@ import { z } from "zod";
 
 import { formatDuration, resolveLocale, translate } from "./i18n.js";
 
-const app = new App({ name: "Codex Bridge Defaults", version: "2.7.2" });
+const app = new App({ name: "Codex Bridge Defaults", version: "2.8.0" });
 const toggleAuxPaneSchema = z.object({ isError: z.boolean().optional() }).passthrough();
 const byId = (id) => document.getElementById(id);
 const codexFields = ["model", "thinking"];
@@ -23,7 +23,15 @@ const presetFields = {
 const coreFields = [...codexFields, "default_profile", "watch_timeout_sec"];
 const summaryFields = [...coreFields, reviewerField];
 const overrideFields = [...coreFields, "notify_interval_sec", reviewerField];
-const allFields = [...overrideFields, "ui_locale"];
+const roles = ["planner", "coder", "reviewer"];
+const roleFields = roles.flatMap((role) => codexFields.map((key) => role + "-" + key));
+const scalarFields = [...overrideFields, "ui_locale"];
+const allFields = [...scalarFields, "role_models"];
+const roleCount = (values) => roles.filter((role) => codexFields.some((key) => values[role][key])).length;
+const fieldValue = (field) => {
+  const [role, key] = field.split("-");
+  return key ? draft.role_models?.[role][key] : draft[field];
+};
 const bridgeOnlyDefaults = { default_profile: "default", watch_timeout_sec: 14400,
   notify_interval_sec: null, [reviewerField]: null, ui_locale: "auto" };
 const customValue = ":custom";
@@ -63,24 +71,33 @@ function option(value, label, disabled = false) {
   return node;
 }
 
-function renderChoice(field, options, customLabel) {
-  const choices = [option("", t("inherit"))];
+function renderChoice(field, options, customLabel, inherit = "inherit") {
+  const current = fieldValue(field);
+  const choices = [option("", t(inherit))];
   const ids = new Set();
   for (const [value, label] of options) {
     if (ids.has(value)) continue;
     choices.push(option(value, label));
     ids.add(value);
   }
-  if (!custom[field] && draft[field] !== null && !ids.has(draft[field])) {
-    choices.push(option(draft[field], draft[field]));
+  if (!custom[field] && current !== null && !ids.has(current)) {
+    choices.push(option(current, current));
   }
   choices.push(option(customValue, t(customLabel) + "…"));
   const select = byId(field);
   select.replaceChildren(...choices);
-  select.value = custom[field] ? customValue : draft[field] ?? "";
+  select.value = custom[field] ? customValue : current ?? "";
 }
 
-function renderEfforts() {
+function renderEfforts(role) {
+  if (role) {
+    const id = draft.role_models[role].model;
+    const selected = !custom[role + "-model"] && snapshot.models.find((entry) => entry.id === id);
+    const efforts = (selected ? [selected] : snapshot.models).flatMap((entry) =>
+      entry.supported_reasoning_efforts.map(({ value }) => [value, value]));
+    renderChoice(role + "-thinking", efforts, "customThinking", "followDefault");
+    return;
+  }
   const model = draft.model ?? snapshot.codex_defaults.model;
   const selected = snapshot.models.find((entry) => model === null ? entry.is_default : entry.id === model);
   const efforts = (selected?.supported_reasoning_efforts ?? []).map(({ value }) => [value, value]);
@@ -110,8 +127,19 @@ function renderDirective() {
 }
 
 function patch() {
-  return Object.fromEntries(overrideFields.filter((field) => draft[field] !== snapshot.bridge_defaults[field])
+  const stored = snapshot.bridge_defaults;
+  const edits = Object.fromEntries(overrideFields.filter((field) => draft[field] !== stored[field])
     .map((field) => [field, draft[field]]));
+  for (const role of roles) {
+    for (const key of codexFields) {
+      const value = draft.role_models[role][key];
+      if (value === stored.role_models[role][key]) continue;
+      edits.role_models ??= {};
+      edits.role_models[role] ??= {};
+      edits.role_models[role][key] = value;
+    }
+  }
+  return edits;
 }
 
 const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -120,6 +148,9 @@ const nullableText = (value) => value === null || isText(value);
 const matchesKeys = (value, fields) => isRecord(value) && Object.keys(value).length === fields.length
   && fields.every((field) => Object.hasOwn(value, field));
 function validField(field, value, stored = false) {
+  if (field === "role_models") {
+    return matchesKeys(value, roles) && roles.every((role) => hasDefaults(value[role], codexFields, true));
+  }
   if (value === null) return true;
   if (Object.hasOwn(presetFields, field)) {
     const [min, max] = presetFields[field].bounds;
@@ -144,7 +175,10 @@ function matchingDefaults(data) {
   const { bridge_defaults: bridge, codex_defaults: codex, effective_defaults: effective, sources } = data;
   return hasDefaults(bridge, allFields, true) && hasDefaults(codex, codexFields)
     && hasDefaults(effective, allFields) && matchesKeys(sources, allFields)
-    && allFields.every((field) => {
+    && roles.every((role) => codexFields.every((key) =>
+      bridge.role_models[role][key] === effective.role_models[role][key]))
+    && sources.role_models === (roleCount(bridge.role_models) ? "bridge_config" : "default")
+    && scalarFields.every((field) => {
       const bridgeOnly = Object.hasOwn(bridgeOnlyDefaults, field);
       const fallback = bridgeOnly ? bridgeOnlyDefaults[field] : codex[field];
       const source = bridgeOnly ? "default" : fallback === null ? "unset" : "codex_config";
@@ -180,8 +214,8 @@ function presetValueLabel(field, value) {
 
 function checkCustomFields() {
   let valid = true;
-  for (const field of [...codexFields, ...Object.keys(presetFields)]) {
-    const invalid = custom[field] && !validField(field, draft[field], true);
+  for (const field of [...codexFields, ...roleFields, ...Object.keys(presetFields)]) {
+    const invalid = custom[field] && !validField(field.split("-").at(-1), fieldValue(field), true);
     const showError = Boolean(invalid) && (field !== reviewerField || reviewerInputState === "committed");
     const input = inputFor(field);
     const errorId = "invalid-" + field;
@@ -198,13 +232,26 @@ function checkCustomFields() {
   return valid;
 }
 
+function renderRoleStatus() {
+  if (!snapshot) return;
+  const count = roleCount(draft.role_models);
+  byId("role-count").textContent = count ? t("roleCount", { count }) : t("profileDefault");
+  const notice = byId("persistent-notice");
+  const main = draft.thinking ?? snapshot.codex_defaults.thinking;
+  notice.hidden = main !== "persistent" && !roles.some((role) => draft.role_models[role].thinking === "persistent");
+  const text = notice.hidden ? "" : t("persistent");
+  if (notice.textContent !== text) notice.textContent = text;
+}
+
 function renderControls() {
+  renderRoleStatus();
   byId("panel").setAttribute("aria-busy", String(busy));
   byId("progress").hidden = !busy;
   const locked = busy || !connected || !defaultsAvailable;
   byId("fields").disabled = locked;
   byId("refresh").disabled = busy || !connected;
-  byId("reset").disabled = locked || !overrideFields.some((field) => snapshot.bridge_defaults[field] !== null);
+  byId("reset").disabled = locked || !(overrideFields.some((field) => snapshot.bridge_defaults[field] !== null)
+    || roleCount(snapshot.bridge_defaults.role_models));
   byId("share").disabled = locked;
   byId("open-profile").hidden = !selectedProfileFile();
   sync.disabled = !defaultsAvailable || (!draft.model && !draft.thinking);
@@ -274,11 +321,17 @@ function renderEffective() {
 const profileValue = (name) => name === null ? "" : "profile:" + name;
 
 function renderChoices() {
-  renderChoice("model", snapshot.models.map((entry) => [
+  const models = snapshot.models.map((entry) => [
     entry.id, entry.display_name + (entry.display_name.toLowerCase() === entry.id.toLowerCase() ? "" : " · " + entry.id)
       + (entry.is_default ? " · " + t("defaultTag") : "") + (entry.hidden ? " · " + t("hiddenTag") : ""),
-  ]), "customModel");
+  ]);
+  renderChoice("model", models, "customModel");
   renderEfforts();
+  for (const role of roles) {
+    renderChoice(role + "-model", models, "customModel", "followProfile");
+    renderEfforts(role);
+  }
+  renderRoleStatus();
   const options = [option("", t("inheritProfile"))];
   for (const [index, row] of snapshot.profiles.entries()) {
     const label = row.name + (row.source === "builtin" ? " · " + t("default") : "");
@@ -317,12 +370,20 @@ function renderSnapshot(next, preserveDraft, observedLocaleSequence) {
       if (custom[field]) edits[field] = draft[field];
     }
   }
-  draft = { ...next.bridge_defaults, ...edits };
-  for (const field of [...codexFields, ...Object.keys(presetFields)]) {
+  const values = {};
+  for (const role of roles) {
+    values[role] = { ...next.bridge_defaults.role_models[role], ...edits.role_models?.[role] };
+    for (const key of codexFields) {
+      if (preserveDraft && custom[role + "-" + key]) values[role][key] = draft.role_models[role][key];
+    }
+  }
+  if (!snapshot) byId("subagent-models").open = roleCount(values) !== 0;
+  draft = { ...next.bridge_defaults, ...edits, role_models: values };
+  for (const field of [...codexFields, ...roleFields, ...Object.keys(presetFields)]) {
     if (preserveDraft && custom[field]) continue;
     if (field === reviewerField) reviewerInputState = "pristine";
     custom[field] = Object.hasOwn(presetFields, field) && !presetFields[field].presets.includes(draft[field]);
-    renderCustomInput(field, draft[field]);
+    renderCustomInput(field, fieldValue(field));
   }
   if (!preserveDraft) sync.checked = false;
   hiddenModels.checked = next.include_hidden;
@@ -356,26 +417,25 @@ function renderCustomInput(field, value) {
   byId("custom-" + field + "-field").hidden = !custom[field];
 }
 
-for (const field of codexFields) {
-  byId(field).addEventListener("change", () => {
+for (const field of [...codexFields, ...roleFields]) {
+  const [name, leaf] = field.split("-");
+  const key = leaf ?? name;
+  function setValue(value) {
     revision++;
+    const target = leaf ? draft.role_models[name] : draft;
+    target[key] = value;
+    if (key === "model") renderEfforts(leaf ? name : undefined);
+    renderControls();
+  }
+  byId(field).addEventListener("change", () => {
     const value = byId(field).value;
     custom[field] = value === customValue;
-    const previous = draft[field];
-    draft[field] = custom[field] ? previous ?? "" : value || null;
-    renderCustomInput(field, draft[field]);
+    setValue(custom[field] ? fieldValue(field) ?? "" : value || null);
+    renderCustomInput(field, fieldValue(field));
     if (custom[field]) inputFor(field).focus();
-    if (field === "model") renderEfforts();
-    renderControls();
   });
-  inputFor(field).addEventListener("input", (event) => {
-    revision++;
-    draft[field] = event.target.value;
-    if (field === "model") renderEfforts();
-    renderControls();
-  });
-  // Check custom text with the same grammar as the Bridge CLI.
-  inputFor(field).pattern = launchIds[field].source;
+  inputFor(field).addEventListener("input", (event) => setValue(event.target.value));
+  inputFor(field).pattern = launchIds[key].source;
 }
 
 for (const [field, settings] of Object.entries(presetFields)) {
@@ -543,8 +603,7 @@ function matchesMutation(data, args) {
   if (receipt.bridge_config_observed !== true || !hasDefaults(bridge, allFields, true)
       || typeof receipt.exists !== "boolean"
       || !configPath(receipt.config_path, "config.json")
-      || (!receipt.exists && Object.values(bridge).some((value) => value !== null))
-      || (status !== "error" && receipt.exists && Object.values(bridge).every((value) => value === null))
+      || receipt.exists !== (scalarFields.some((field) => bridge[field] !== null) || roleCount(bridge.role_models) > 0)
       || bridgePublished !== (status === "partial")
       || (bridgePublished && !args.reset_all && !allFields.some((field) => Object.hasOwn(args, field)))
       || synced !== (syncRequested && status === "ok")
@@ -555,10 +614,18 @@ function matchesMutation(data, args) {
       || (status !== "ok" && !isText(receipt.detail))) {
     return false;
   }
-  if ((status !== "error" || codexPublished) && !allFields.every((field) =>
-    !(args.reset_all && field !== "ui_locale") && !Object.hasOwn(args, field)
-      || bridge[field] === (args[field] || null))) {
-    return false;
+  if (status !== "error" || codexPublished) {
+    if (!scalarFields.every((field) =>
+      !(args.reset_all && field !== "ui_locale") && !Object.hasOwn(args, field)
+        || bridge[field] === (args[field] || null))) return false;
+    for (const role of roles) {
+      const changes = args.role_models?.[role];
+      for (const key of codexFields) {
+        const clear = args.reset_all || args.role_models === null || changes === null;
+        if (!clear && changes?.[key] === undefined) continue;
+        if (bridge.role_models[role][key] !== (clear ? null : changes[key] || null)) return false;
+      }
+    }
   }
   const scopes = [];
   if (bridgePublished && !codexPublished) scopes.push("bridge");
@@ -723,6 +790,12 @@ byId("share").addEventListener("click", async () => {
       return t(field) + " · " + (Object.hasOwn(presetFields, field)
         ? presetValueLabel(field, snapshot.effective_defaults[field]) + " · " : "") + source;
     });
+    for (const role of roles) {
+      const { model, thinking } = snapshot.bridge_defaults.role_models[role];
+      if (!model && !thinking) continue;
+      const value = (model ?? t("followProfile")) + (thinking ? " (" + thinking + ")" : "");
+      summary.push(role[0].toUpperCase() + role.slice(1) + " · " + value + " · " + t("bridge_config"));
+    }
     try {
       await app.updateModelContext({
         content: [{ type: "text", text: [t("shareTitle"), ...summary].join("\n"),

@@ -8,6 +8,12 @@ Save the file at `$CODEX_DESKTOP_BRIDGE_HOME/profiles/<name>.md` in the selected
 
 For a new round, Bridge selects the explicit `--profile NAME` from `prepare-round` or `dispatch`, then the project default set with `bind --default-profile NAME`, the Bridge-wide default set with `config set --default-profile NAME`, and finally the built-in `default`. Preparing a round or dispatching an unprepared round pins the name, exact UTF-8 text, and SHA-256 in `round_meta.json`. Later dispatches use that snapshot and reject a conflicting `--profile`. Edits to the source file apply to future rounds. Prepare receipts and JSON dispatch previews retain the `profile` snapshot and report `profile_source` separately. For prepared rounds, expect `pinned` or `legacy`.
 
+## Choose role models for a round
+
+In **Subagent models** or `config set`, choose model and effort independently for Planner, Coder and Reviewer. For example, `--coder-model demo-model --reviewer-thinking high` leaves the other fields unchanged. For a new round, `prepare-round` and `dispatch` apply explicit fields over Bridge defaults, then leave unset fields to the workflow. Use `--no-role-model-overrides` without other role flags to suppress Bridge overrides.
+
+The dispatch line appears after the mode prompt and any inline directive, before the pinned profile reference. It instructs the controller to pass exact values to `spawn_agent` unless `task.md` overrides them. Profile text and SHA-256 stay unchanged. With no active values the prompt stays byte-identical. Raw dispatch skips the line and rejects explicit role flags. An effort of `persistent` may allow sleep without `task_complete`, so the watcher can reach `watch_timeout_sec`.
+
 ## Write the directive
 
 Use one leading `<!-- INLINE_DIRECTIVE: ... -->` comment on its own physical line, before the first heading or body line. A UTF-8 BOM, blank lines, and ordinary leading comments may precede it. Examples in the body and in code fences have no effect.

@@ -135,7 +135,7 @@ class McpAppTests(unittest.TestCase):
         self.assertEqual(len(replies), 9)
         initialize = replies[0]["result"]
         self.assertEqual(initialize["protocolVersion"], "2026-01-01")
-        self.assertEqual(initialize["serverInfo"], {"name": "codex-desktop-bridge-defaults", "version": "2.7.2"})
+        self.assertEqual(initialize["serverInfo"], {"name": "codex-desktop-bridge-defaults", "version": "2.8.0"})
         self.assertEqual(initialize["capabilities"], {
             "tools": {}, "resources": {}, "extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": [MIME]}},
         })
@@ -286,6 +286,79 @@ class McpAppTests(unittest.TestCase):
                        if record.get("method") == "model/list" and "cursor" not in record["params"]]
         self.assertEqual([params.get("includeHidden", False) for params in first_pages], list(options))
 
+    def test_role_schema_and_sparse_patch_validation(self):
+        panel = self.panel_module()
+        schema = panel.TOOL_SCHEMAS["app_update_defaults"]["properties"]["role_models"]
+        self.assertEqual(schema["type"], ["object", "null"])
+        self.assertFalse(schema["additionalProperties"])
+        self.assertEqual(set(schema["properties"]), {"planner", "coder", "reviewer"})
+        for role in schema["properties"].values():
+            self.assertFalse(role["additionalProperties"])
+            self.assertEqual(set(role["properties"]), {"model", "thinking"})
+        for patch in (False, [], {"bad": None}, {"planner": 1}, {"reviewer": []}, {"coder": {"extra": None}},
+                      *({"coder": {key: item}} for key in ("model", "thinking")
+                        for item in (1, True, [], "bad id", "bad\n", "中文", "x" * 129)),
+                      {"planner": {"thinking": "a" * 65}}):
+            with self.subTest(patch=patch), self.assertRaises(panel.InvalidParams):
+                panel.validate_tool_args("app_update_defaults", {"role_models": patch})
+        for patch in ({}, {"planner": {}}):
+            with self.assertRaises(panel.InvalidParams):
+                panel.call_tool({"name": "app_update_defaults", "arguments": {"role_models": patch}})
+
+    def test_role_atomic_updates_sync_clears_and_receipts(self):
+        self.catalog_fixture()
+        roles = {"planner": {"model": "demo-model", "thinking": "high"}, "reviewer": {"thinking": "persistent"}}
+        failed = self.update({"role_models": roles, "sync_codex_config": True})
+        self.assertTrue(failed["isError"])
+        self.assertFalse(self.config.exists())
+        self.assertFalse(self.toml.exists())
+        data = self.update({"role_models": roles})["structuredContent"]
+        self.assertTrue(data["receipt_verified"])
+        self.assertTrue(data["receipt"]["exists"])
+        self.assertEqual(data["snapshot"]["sources"]["role_models"], "bridge_config")
+        data = self.tool("app_get_defaults", {})["result"]["structuredContent"]
+        self.assertEqual(data["effective_defaults"]["role_models"]["planner"], roles["planner"])
+        self.assertEqual(data["effective_defaults"]["role_models"]["coder"], {"model": None, "thinking": None})
+        result = self.update({"role_models": {"planner": {"thinking": ""}, "coder": {}, "reviewer": {}},
+                              "model": "other-model", "sync_codex_config": True})["structuredContent"]
+        self.assertTrue(result["receipt_verified"])
+        self.assertEqual(self.toml.read_text(), 'model = "other-model"\n')
+        del roles["planner"]["thinking"]
+        self.assertEqual(json.loads(self.config.read_bytes()), {"model": "other-model", "role_models": roles})
+        result = self.update({"model": None, "role_models": {"planner": None, "reviewer": {"model": None}}})
+        self.assertFalse(result["isError"])
+        self.assertEqual(json.loads(self.config.read_bytes()), {"role_models": {"reviewer": roles["reviewer"]}})
+        final = self.update({"role_models": None})["structuredContent"]
+        self.assertTrue(final["receipt_verified"])
+        self.assertFalse(final["receipt"]["exists"])
+        self.assertEqual(final["snapshot"]["sources"]["role_models"], "default")
+        self.assertEqual(self.toml.read_text(), 'model = "other-model"\n')
+
+    def test_role_receipts_reject_stale_clears_wrong_sources_and_false_existence(self):
+        panel = self.panel_module()
+        roles = panel.EMPTY_ROLES | {"planner": {"model": "demo-model", "thinking": "high"}}
+        fields = dict.fromkeys(panel.ALL_FIELDS) | {"role_models": roles}
+        receipt = {"status": "ok", "bridge_defaults": fields, "bridge_config_observed": True,
+                   "config_path": str(self.config), "exists": True}
+        expected = {"role_models": {"planner": {"model": "demo-model"}}}
+        self.assertTrue(panel.valid_update_receipt(receipt, 0, expected, False))
+        self.assertFalse(panel.valid_update_receipt(receipt | {"exists": False}, 0, expected, False))
+        for patch in (None, {"planner": None}, {"planner": {"thinking": None}}, {"planner": {"model": "other-model"}}):
+            self.assertFalse(panel.valid_update_receipt(receipt, 0, {"role_models": patch}, False))
+        for malformed in (None, {}, {"planner": roles["planner"]}, roles | {"extra": None},
+                          roles | {"coder": {"model": None}}, roles | {"coder": {"model": "bad id", "thinking": None}},
+                          panel.EMPTY_ROLES):
+            invalid = receipt | {"bridge_defaults": fields | {"role_models": malformed}}
+            self.assertFalse(panel.valid_update_receipt(invalid, 0, {}, False))
+        codex = dict.fromkeys(panel.CODEX_FIELDS)
+        effective, sources = panel.resolve_defaults(fields, codex)
+        base = {"status": "ok", "models": [], "warnings": [], "bridge_defaults": fields, "codex_defaults": codex,
+                "effective_defaults": effective, "sources": sources}
+        for invalid in ({"sources": sources | {"role_models": "default"}}, {"sources": None},
+                        {"effective_defaults": effective | {"role_models": panel.EMPTY_ROLES}}):
+            with mock.patch.object(panel, "bridge_json", side_effect=[(base | invalid, 0), ({"profiles": []}, 0)]):
+                self.assertEqual(panel.defaults_snapshot()["defaults_status"], "unavailable")
+
     def test_save_sync_mixed_updates_and_reset(self):
         original = b'# note\r\nmodel = "native-model" # keep\r\nmodel_reasoning_effort = "native-effort"\r\n[demo]\r\nvalue = 7\r\n'
         self.toml.write_bytes(original)
@@ -329,11 +402,13 @@ class McpAppTests(unittest.TestCase):
                                  (locale, locale, "bridge_config"))
                 self.assertNotIn("snapshot", data)
         self.assertFalse(self.log.exists())
-        changes = {"model": "demo-model", "thinking": "demo-effort", "default_profile": "team-review",
+        panel_roles = NEW_UNSET["role_models"] | {"coder": {"model": "demo-model", "thinking": None}}
+        changes = {"role_models": {"coder": {"model": "demo-model"}},
+                   "model": "demo-model", "thinking": "demo-effort", "default_profile": "team-review",
                    "watch_timeout_sec": 86400, "notify_interval_sec": 14400, "max_reviewers_per_round": 20}
         update = self.update(changes)["structuredContent"]
         self.assertTrue(update["receipt_verified"])
-        self.assertEqual(update["snapshot"]["bridge_defaults"], changes | {"ui_locale": "zh-CN"})
+        self.assertEqual(update["snapshot"]["bridge_defaults"], changes | {"ui_locale": "zh-CN", "role_models": panel_roles})
         self.assertEqual(update["snapshot"]["sources"]["max_reviewers_per_round"], "bridge_config")
         cleared = self.update({"max_reviewers_per_round": None})["structuredContent"]
         self.assertIsNone(cleared["snapshot"]["effective_defaults"]["max_reviewers_per_round"])
@@ -381,7 +456,7 @@ class McpAppTests(unittest.TestCase):
         panel = self.panel_module()
         receipt = {"status": "error", "detail": "Fixture write denied", "config_path": str(self.config),
                    "bridge_config_observed": True, "exists": True,
-                   "bridge_defaults": dict.fromkeys(panel.ALL_FIELDS) | {"ui_locale": "zh-CN"}}
+                   "bridge_defaults": dict.fromkeys(panel.ALL_FIELDS) | NEW_UNSET | {"ui_locale": "zh-CN"}}
         with mock.patch.object(panel, "bridge_json", return_value=(receipt, 1)):
             result = panel.set_ui_locale("en")
         self.assertIs(result["isError"], True)
@@ -395,7 +470,7 @@ class McpAppTests(unittest.TestCase):
     def test_locale_receipt_rejects_wrong_exit_preference_and_types(self):
         panel = self.panel_module()
         base = {"status": "ok", "config_path": str(self.config), "exists": True, "bridge_config_observed": True,
-                "bridge_defaults": dict.fromkeys(panel.ALL_FIELDS) | {"ui_locale": "en"}}
+                "bridge_defaults": dict.fromkeys(panel.ALL_FIELDS) | NEW_UNSET | {"ui_locale": "en"}}
         for patch, exit_code in (
             ({}, 1), ({"exists": False}, 0), ({"codex_config_synced": True}, 0),
             ({"bridge_defaults": base["bridge_defaults"] | {"ui_locale": "zh-CN"}}, 0),
@@ -403,7 +478,7 @@ class McpAppTests(unittest.TestCase):
             ({"bridge_config_published": "true"}, 0),
             ({"bridge_config_observed": 1}, 0),
             ({"status": "error", "detail": "Fixture read failed", "bridge_config_observed": False,
-              "exists": False, "bridge_defaults": dict.fromkeys(panel.ALL_FIELDS)}, 1),
+              "exists": False, "bridge_defaults": dict.fromkeys(panel.ALL_FIELDS) | NEW_UNSET}, 1),
         ):
             with self.subTest(patch=patch, exit_code=exit_code), mock.patch.object(
                 panel, "bridge_json", return_value=(base | patch, exit_code)
@@ -419,7 +494,7 @@ class McpAppTests(unittest.TestCase):
         receipt = {"status": "partial", "bridge_config_published": True, "exists": False,
                    "bridge_config_observed": True,
                    "config_path": str(self.config), "detail": "Directory sync incomplete",
-                   "bridge_defaults": dict.fromkeys(panel.ALL_FIELDS)}
+                   "bridge_defaults": dict.fromkeys(panel.ALL_FIELDS) | NEW_UNSET}
         with mock.patch.object(panel, "bridge_json", return_value=(receipt, 1)):
             data = panel.set_ui_locale(None)["structuredContent"]
         self.assertTrue(data["receipt_verified"])
@@ -537,6 +612,7 @@ class McpAppTests(unittest.TestCase):
             panel.BridgeCommandError("The Bridge command timed out."),
             ({"status": "unavailable", "reason": "cli_unavailable", "bridge_defaults": fields,
               "codex_defaults": {"model": None, "thinking": None}, "models": [],
+              "sources": {"model": "bridge_config", "thinking": "none", "default_profile": "default", **NEW_SOURCES},
               "warnings": ["demo catalog warning"], "effective_defaults": {**fields, "default_profile": "default", **NEW_DEFAULTS}}, 1),
             ({"profiles": [], "config_exists": True, "warnings": ["demo profile warning"]}, 0),
         ]
@@ -632,7 +708,7 @@ class McpAppTests(unittest.TestCase):
 
     def test_stored_override_grammar_applies_to_arguments_and_receipts(self):
         panel = self.panel_module()
-        fields = dict.fromkeys(panel.ALL_FIELDS) | {"model": "demo-model", "ui_locale": "en"}
+        fields = dict.fromkeys(panel.ALL_FIELDS) | NEW_UNSET | {"model": "demo-model", "ui_locale": "en"}
         codex = {"model": "Vendor/model name", "thinking": "Vendor effort"}
         receipt = {"status": "ok", "exists": True, "bridge_config_observed": True,
                    "bridge_defaults": fields, "config_path": str(self.config)}
@@ -660,7 +736,7 @@ class McpAppTests(unittest.TestCase):
                                                                        | {"default_profile": profile}},
                                                             0, {"ui_locale": "en"}, False))
 
-        fields = dict.fromkeys(panel.ALL_FIELDS)
+        fields = dict.fromkeys(panel.ALL_FIELDS) | NEW_UNSET
         effective, sources = panel.resolve_defaults(fields, codex)
         models = {"status": "ok", "bridge_defaults": fields, "codex_defaults": codex, "effective_defaults": effective,
                   "sources": sources, "models": [], "warnings": []}
@@ -1102,7 +1178,7 @@ class McpAppTests(unittest.TestCase):
         for tag in ("main", "form", "dialog", "script", "style", "progress"):
             self.assertIn(tag, tags)
         roles = [attrs["role"] for _, attrs in parser.tags if "role" in attrs]
-        self.assertCountEqual(roles, ["status"] * 4 + ["group", "alert"])
+        self.assertCountEqual(roles, ["status"] * 5 + ["group", "alert"])
         reviewer_status = [(tag, attrs) for tag, attrs in parser.tags if attrs.get("id") == "reviewer-validation-status"]
         self.assertEqual(reviewer_status, [
             ("p", {"id": "reviewer-validation-status", "class": "visually-hidden", "role": "status"}),

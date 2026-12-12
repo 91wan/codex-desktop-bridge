@@ -87,7 +87,7 @@ try:
 except ImportError:  # Python 3.10
     tomllib = None
 
-BRIDGE_VERSION = "2.7.2"
+BRIDGE_VERSION = "2.8.0"
 SIDEBAR_BADGE_RUNNING = "🟢 "
 SIDEBAR_BADGE_ERROR = "🔴 "
 SIDEBAR_BADGE_QUESTION = "🟡 "
@@ -963,8 +963,10 @@ def _read_runtime_json(path: Path) -> Optional[dict[str, Any]]:
         raise ValueError(f"Invalid runtime JSON: {path}: {exc}") from exc
     if not isinstance(value, dict):
         raise ValueError(f"Expected a JSON object: {path}")
-    if is_round_metadata and "inline_directive" in value:
-        _pinned_round_profile(value)
+    if is_round_metadata:
+        _pinned_roles(value)
+        if "inline_directive" in value:
+            _pinned_round_profile(value)
     return value
 
 
@@ -7806,8 +7808,20 @@ _MONITOR_BOUNDS = {"watch_timeout_sec": (60, 86400), "notify_interval_sec": (60,
 _MONITOR_FLAGS = {"watch_timeout_sec": "--watch-timeout", "notify_interval_sec": "--notify-interval"}
 _WATCH_TIMEOUT_DEFAULT = 14400
 _UI_LOCALES = ("auto", "zh-CN", "en")
-_BRIDGE_CONFIG_FIELDS = ("model", "thinking", "default_profile", *_MONITOR_BOUNDS, "max_reviewers_per_round", "ui_locale")
+ROLE_MODEL_ROLES = ("planner", "coder", "reviewer")
+ROLE_MODEL_FIELDS = ("model", "thinking")
+_ROLE_LEAVES = tuple((role, key) for role in ROLE_MODEL_ROLES for key in ROLE_MODEL_FIELDS)
+_PERSISTENT_EFFORT = "persistent"
+
+
+def _normalized_roles(roles: dict[str, Any]) -> dict[str, Any]:
+    return {role: {key: roles.get(role, {}).get(key) for key in ROLE_MODEL_FIELDS} for role in ROLE_MODEL_ROLES}
+
+
+_SCALAR_CONFIG_FIELDS = ("model", "thinking", "default_profile", *_MONITOR_BOUNDS, "max_reviewers_per_round", "ui_locale")
+_BRIDGE_CONFIG_FIELDS = (*_SCALAR_CONFIG_FIELDS, "role_models")
 _BRIDGE_ONLY_DEFAULTS = {
+    "role_models": _normalized_roles({}),
     "default_profile": DEFAULT_PROFILE,
     "watch_timeout_sec": _WATCH_TIMEOUT_DEFAULT,
     "notify_interval_sec": None,
@@ -7831,10 +7845,98 @@ def _validate_launch_overrides(settings: dict[str, Any]) -> None:
             raise ValueError("thinking must be an ASCII effort ID of at most 64 characters.")
 
 
+def _validate_roles(roles: Any, *, pinned: bool = False) -> None:
+    if (not isinstance(roles, dict) or not roles or roles.keys() - set(ROLE_MODEL_ROLES)
+            or pinned and roles.keys() != set(ROLE_MODEL_ROLES)):
+        raise ValueError("Invalid role_models: expected planner, coder or reviewer settings.")
+    for role, fields in roles.items():
+        if (not isinstance(fields, dict) or not fields or fields.keys() - set(ROLE_MODEL_FIELDS)
+                or pinned and fields.keys() != set(ROLE_MODEL_FIELDS)):
+            raise ValueError(f"Invalid role_models.{role}: expected model or thinking settings.")
+        _validate_launch_overrides({k: v for k, v in fields.items() if not pinned or v is not None})
+
+
+def _role_summary(roles: dict[str, Any]) -> str:
+    descriptions = []
+    for role in ROLE_MODEL_ROLES:
+        model, effort = roles[role]["model"], roles[role]["thinking"]
+        if model or effort:
+            value = f"{model} ({effort})" if model and effort else model or f"effort:{effort}"
+            descriptions.append(f"{role.title()}={value}")
+    return ", ".join(descriptions)
+
+
+def _persistent_warnings(main: Optional[str], roles: dict[str, Any]) -> list[dict[str, Any]]:
+    scopes = ["main"] if main == _PERSISTENT_EFFORT else []
+    scopes.extend(role for role in ROLE_MODEL_ROLES if roles.get(role, {}).get("thinking") == _PERSISTENT_EFFORT)
+    if not scopes:
+        return []
+    detail = (f"Reasoning effort 'persistent' ({', '.join(scopes)}) enables persistent/sleeping mode; "
+              "turns may not emit a normal task_complete and bridge watch may wait until watch_timeout_sec.")
+    return [{"code": "persistent_reasoning_effort", "scopes": scopes, "detail": detail}]
+
+
+def _print_effort_warnings(warnings: list[dict[str, Any]]) -> None:
+    for warning in warnings:
+        print(f"Warning: {warning['detail']}", file=sys.stderr)
+
+
+def _role_options(args: argparse.Namespace) -> dict[str, Any]:
+    roles: dict[str, Any] = {}
+    for role, key in _ROLE_LEAVES:
+        value = getattr(args, f"{role}_{key}", None)
+        if value is not None:
+            roles.setdefault(role, {})[key] = value
+    return roles
+
+
+def _pinned_roles(metadata: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    if "role_models" not in metadata and "role_models_source" not in metadata:
+        return _normalized_roles({}), "default"
+    roles, source = metadata.get("role_models"), metadata.get("role_models_source")
+    _validate_roles(roles, pinned=True)
+    allowed = ("bridge_config", "cli", "merged") if _role_summary(roles) else ("default", "disabled")
+    if source not in allowed:
+        raise ValueError("Invalid pinned role_models_source.")
+    return roles, source
+
+
+def _round_roles(
+    args: argparse.Namespace, config: dict[str, Any], metadata: Optional[dict[str, Any]],
+) -> tuple[dict[str, Any], str]:
+    explicit = _role_options(args)
+    disabled = args.no_role_model_overrides
+    if getattr(args, "raw_message", None) is not None:
+        if explicit or disabled:
+            raise RuntimeError("--raw-message is incompatible with explicit role override flags.")
+        return _normalized_roles({}), "disabled"
+    if disabled and explicit:
+        raise RuntimeError("--no-role-model-overrides conflicts with explicit role overrides.")
+    if explicit:
+        _validate_roles(explicit)
+    if metadata is not None:
+        roles, source = _pinned_roles(metadata)
+        if (disabled and _role_summary(roles)
+                or any(roles[r][k] != value for r, fields in explicit.items() for k, value in fields.items())):
+            raise RuntimeError("This round has locked role_models; refusing conflicting role overrides.")
+        return roles, source
+    if disabled:
+        return _normalized_roles({}), "disabled"
+    roles = _normalized_roles(config.get("role_models", {}))
+    inherited = any(roles[r][k] and k not in explicit.get(r, {}) for r, k in _ROLE_LEAVES)
+    for role, fields in explicit.items():
+        roles[role].update(fields)
+    if explicit:
+        return roles, "merged" if inherited else "cli"
+    return roles, "bridge_config" if inherited else "default"
+
+
 def _validate_bridge_config(root: Path, config: Any, *, resolve_profile: bool = True) -> None:
     if not isinstance(config, dict) or config.keys() - set(_BRIDGE_CONFIG_FIELDS):
         raise ValueError("Bridge config.json must be an object containing only " + ", ".join(_BRIDGE_CONFIG_FIELDS) + ".")
     _validate_launch_overrides(config)
+    if "role_models" in config:
+        _validate_roles(config["role_models"])
     for key, (minimum, maximum) in _MONITOR_BOUNDS.items():
         if key in config and (type(config[key]) is not int or not minimum <= config[key] <= maximum):
             raise ValueError(f"{key} must be an integer between {minimum} and {maximum}.")
@@ -8045,6 +8147,8 @@ def cmd_profiles(args: argparse.Namespace) -> int:
 
 @contextlib.contextmanager
 def _stage_config_file(directory: int, name: str, raw: bytes, mode: int) -> Iterator[str]:
+    if name == "config.json" and len(raw) > _BRIDGE_CONFIG_LIMIT:
+        raise ValueError("Bridge config.json exceeds the size limit.")
     staged = f".{name}.{secrets.token_hex(12)}.tmp"
     fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
     try:
@@ -8121,7 +8225,8 @@ def _edit_codex_config(raw: bytes, settings: dict[str, str]) -> bytes:
 
 
 def _bridge_defaults(config: dict[str, Any]) -> dict[str, Any]:
-    return {key: config.get(key) for key in _BRIDGE_CONFIG_FIELDS}
+    return {**{key: config.get(key) for key in _SCALAR_CONFIG_FIELDS},
+            "role_models": _normalized_roles(config.get("role_models", {}))}
 
 
 def _effective_config_defaults(
@@ -8133,6 +8238,8 @@ def _effective_config_defaults(
     for key, default in _BRIDGE_ONLY_DEFAULTS.items():
         effective[key] = bridge[key] if bridge[key] is not None else default
         sources[key] = "bridge_config" if bridge[key] is not None else "default"
+    if bridge["role_models"] == _BRIDGE_ONLY_DEFAULTS["role_models"]:
+        sources["role_models"] = "default"
     return effective, sources
 
 
@@ -8147,9 +8254,22 @@ def _update_bridge_config(args: argparse.Namespace, receipt: dict[str, Any]) -> 
     root = args.bridges_dir
     path = root / "config.json"
     setting = args.config_action == "set"
-    options = {key: getattr(args, key) for key in _BRIDGE_CONFIG_FIELDS}
+    options = {key: getattr(args, key) for key in _SCALAR_CONFIG_FIELDS}
     changes = {key: value for key, value in options.items() if value is not None} if setting else {}
     removals = set(args.unset or ()) if setting else {key for key, value in options.items() if value}
+    roles = _role_options(args) if setting else {}
+    if not setting:
+        removals.update(f"{r}.{k}" for r, k in _ROLE_LEAVES if getattr(args, f"{r}_{k}"))
+        if args.role_models:
+            removals.add("role_models")
+        if args.all:
+            if removals:
+                raise ValueError("--all cannot be combined with individual unset flags.")
+            removals.update(_BRIDGE_CONFIG_FIELDS)
+    if roles:
+        if any({role, f"{role}.{key}"} & removals for role, fields in roles.items() for key in fields):
+            raise ValueError("Cannot set and unset the same role override.")
+        changes["role_models"] = roles
     sync = setting and args.sync_codex_config
     if not changes and not removals and not sync:
         raise ValueError("Specify a Bridge setting, an unset field, or --sync-codex-config.")
@@ -8170,9 +8290,18 @@ def _update_bridge_config(args: argparse.Namespace, receipt: dict[str, Any]) -> 
         _check_config_directory(path, directory, directory_chain=directory_chain)
         current, info = _read_bridge_config_at(root, directory)
         receipt.update(bridge_config_observed=True, exists=info is not None, bridge_defaults=_bridge_defaults(current))
-        updated = {key: value for key, value in current.items() if key not in removals}
+        updated = {key: value for key, value in current.items()
+                   if key != "role_models" and key not in removals and value is not None}
+        updated.update({key: value for key, value in changes.items() if key != "role_models"})
+        if "role_models" not in removals:
+            for role in ROLE_MODEL_ROLES:
+                if role in removals:
+                    continue
+                fields = current.get("role_models", {}).get(role, {}) | roles.get(role, {})
+                fields = {k: v for k, v in fields.items() if f"{role}.{k}" not in removals}
+                if fields:
+                    updated.setdefault("role_models", {})[role] = fields
         if setting:
-            updated.update(changes)
             _validate_bridge_config(root, updated)
         codex_path = None
         if sync:
@@ -8247,12 +8376,16 @@ def cmd_config(args: argparse.Namespace) -> int:
             "codex_probe": {"status": probe["status"], "reason": probe["reason"]},
             "effective_defaults": effective, "sources": sources,
             "recommended_notification_timeout_sec": effective["notify_interval_sec"],
+            "warnings": _persistent_warnings(effective["thinking"], effective["role_models"]),
         }
         if args.json:
             print(json.dumps(receipt, indent=2))
         else:
             print(f"Bridge config: {receipt['config_path']}" + ("" if receipt["exists"] else " (absent)"))
+            _print_effort_warnings(receipt["warnings"])
             for key, value in effective.items():
+                if key == "role_models":
+                    value = _role_summary(value) or "(profile default)"
                 print(f"{key}: {value if value is not None else '(unset)'} [{sources[key]}]")
             if probe["status"] != "ok":
                 print(f"Codex defaults unavailable ({probe['reason']}).")
@@ -8273,6 +8406,11 @@ def cmd_config(args: argparse.Namespace) -> int:
                        detail=str(exc) or "The config update was interrupted.")
     else:
         receipt.pop("bridge_config_published", None)
+    if args.config_action == "set" and receipt["status"] in ("ok", "partial"):
+        defaults = receipt["bridge_defaults"]
+        receipt["warnings"] = _persistent_warnings(defaults["thinking"], defaults["role_models"])
+        if not args.json:
+            _print_effort_warnings(receipt["warnings"])
     if args.json:
         print(json.dumps(receipt, indent=2))
     elif code:
@@ -12179,6 +12317,11 @@ def _cmd_desktop_direct(args: argparse.Namespace, action: str) -> int:
         receipt["recovery"] = _direct_recovery(root, home, receipt, action)
     if "settings" in receipt and "model" in receipt:
         _record_direct_effective(receipt, receipt["model"], receipt.get("reasoning_effort"))
+    # Recovery can retain effective settings before the top-level binding fields are published.
+    if action == "create" and "settings" in receipt and receipt["settings"]["effective"]["thinking"] == _PERSISTENT_EFFORT:
+        _warn_direct(receipt, "persistent_reasoning_effort")
+        if not args.json:
+            _print_effort_warnings(_persistent_warnings(_PERSISTENT_EFFORT, {}))
     if args.json:
         print(json.dumps(receipt, ensure_ascii=False, indent=2))
     else:
@@ -13321,7 +13464,12 @@ def cmd_prepare_round(args: argparse.Namespace) -> int:
         existing_meta = _read_runtime_json(rdir / "round_meta.json") if rdir is not None else None
         if existing_meta is not None and "desktop_relay" in existing_meta:
             raise DesktopTaskError("reserved_round", "A dedicated Desktop relay round cannot be re-prepared.")
-        profile, directive, profile_source = _round_profile(bridges_dir, state, args.profile, existing_meta, preparing=True)
+        config = _read_bridge_config(bridges_dir, resolve_profile=False) or {}
+        roles, role_source = _round_roles(args, config, existing_meta)
+        warnings = _persistent_warnings(config.get("thinking"), roles)
+        profile, directive, profile_source = _round_profile(
+            bridges_dir, state, args.profile, existing_meta, preparing=True, bridge_config=config,
+        )
         reconcile_project_state_unlocked(bridges_dir, args.project, state)
         locked_batch_id = args.batch_id
         if rdir is not None:
@@ -13396,6 +13544,7 @@ def cmd_prepare_round(args: argparse.Namespace) -> int:
             "report_path": str(report_path),
             "profile": profile,
             "inline_directive": directive,
+            "role_models": roles, "role_models_source": role_source,
         }
         if existing_meta is None:
             round_meta["profile_source"] = profile_source
@@ -13404,11 +13553,14 @@ def cmd_prepare_round(args: argparse.Namespace) -> int:
         _write_json_atomic(rdir / "round_meta.json", round_meta)
         _write_state_unlocked(bridges_dir, args.project, state)
 
+    if not args.json:
+        _print_effort_warnings(warnings)
     print(
         json.dumps(
             {
                 "project": args.project,
                 "round_id": round_id,
+                "role_models": roles, "role_models_source": role_source, "warnings": warnings,
                 "mode": args.mode,
                 "batch_id": locked_batch_id,
                 "repo_path": round_meta["repo_path"],
@@ -14042,11 +14194,16 @@ class DispatchPlan:
     run_token: str
     message: str
     profile_source: str
+    role_models: dict[str, Any]
+    role_models_source: str
+    warnings: list[dict[str, Any]]
 
 
 def _plan_dispatch(
     args: argparse.Namespace, pdir: Path, state: dict[str, Any], rdir: Optional[Path],
-    metadata: Optional[dict[str, Any]], profile: dict[str, str], directive: Optional[str], *, profile_source: str = "pinned",
+    metadata: Optional[dict[str, Any]], profile: dict[str, str], directive: Optional[str], *,
+    profile_source: str = "pinned", role_pin: Optional[tuple[dict[str, Any], str]] = None,
+    main_effort: Optional[str] = None,
 ) -> DispatchPlan:
     """Validate and render one attempt without changing persistent state or starting live observers."""
     codex_home = _resolve_effective_codex_home(args.codex_home if args.codex_home is not None else state.get("codex_home"))
@@ -14107,7 +14264,7 @@ def _plan_dispatch(
         mode = locked["mode"]
         if args.mode is not None and args.mode != mode:
             raise RuntimeError(f"Round {round_id!r} was prepared with locked mode {mode!r}, refusing conflicting `--mode {args.mode}`.")
-        if args.raw_message and mode in ("design", "review") and not dispatch_pinned:
+        if args.raw_message is not None and mode in ("design", "review") and not dispatch_pinned:
             raise RuntimeError(
                 f"Refusing `--raw-message` on prepared read-only `{mode}` round {round_id!r} "
                 "because it would bypass read-only & report-path prompt guardrails."
@@ -14120,7 +14277,7 @@ def _plan_dispatch(
             "pass an explicit `--mode design|impl|review|custom` so read-only tasks are never silently misrouted."
         )
     else:
-        mode = "custom" if args.raw_message else "impl"
+        mode = "custom" if args.raw_message is not None else "impl"
     if not isinstance(mode, str) or mode not in MODE_PROMPTS:
         raise ValueError(f"Invalid locked dispatch mode: {mode!r}.")
 
@@ -14140,7 +14297,7 @@ def _plan_dispatch(
         except UnicodeEncodeError as exc:
             raise ValueError("--task-text must be valid UTF-8.") from exc
     has_task = task_exists or args.task_text is not None
-    if not has_task and not args.raw_message:
+    if not has_task and args.raw_message is None:
         raise FileNotFoundError(
             f"Task file does not exist: {task_path}. Provide --task-file, --task-text, --raw-message, or run prepare-round first."
         )
@@ -14164,10 +14321,16 @@ def _plan_dispatch(
     rollout_path = _resolve_rollout_path(codex_home, thread_id, state["rollout_path"])
     nonce = uuid.uuid4().hex[:8]
     run_token = f"{quote(args.project, safe='')}:{quote(round_id, safe='')}:{nonce}"
-    body = args.raw_message or MODE_PROMPTS[mode].format(task_path=task_path, report_path=report_path)
-    if profile["name"] != DEFAULT_PROFILE:
-        if directive is not None:
+    roles, role_source = role_pin if role_pin is not None else _pinned_roles(metadata or {})
+    body = args.raw_message
+    if body is None:
+        body = MODE_PROMPTS[mode].format(task_path=task_path, report_path=report_path)
+        if profile["name"] != DEFAULT_PROFILE and directive is not None:
             body += f"\n\nProfile directive ({profile['name']}): {directive}"
+        if summary := _role_summary(roles):
+            body += ("\n\nRole model overrides (supersede profile defaults; pass exact model/effort to spawn_agent "
+                     f"unless task.md overrides): {summary}.")
+    if profile["name"] != DEFAULT_PROFILE:
         body += (f"\n\nRead the workflow profile pinned in `{rdir / 'round_meta.json'}` at `profile.text`. "
                  "Apply it within the mode and task instructions above.")
     message = f"{format_run_marker(run_token)}\n{body}"
@@ -14176,6 +14339,7 @@ def _plan_dispatch(
                         rollout_path=rollout_path, require_rollout_header=str(rollout_path) != state.get("rollout_path"),
                         task_path=task_path, report_path=report_path, has_task=has_task,
                         profile=profile, inline_directive=directive, rework_batch_key=rework_batch_key,
+                        role_models=roles, role_models_source=role_source, warnings=_persistent_warnings(main_effort, roles),
                         run_token=run_token, message=message, profile_source=profile_source)
 
 
@@ -14206,6 +14370,15 @@ def _reviewer_limit_arg(value: str) -> int:
         raise argparse.ArgumentTypeError("Reviewer limit is too large.") from exc
 
 
+def _add_role_args(command: argparse.ArgumentParser, *, unset: bool = False) -> None:
+    for role, field in _ROLE_LEAVES:
+        flag = f"--{role}-{field}"
+        if unset:
+            command.add_argument(flag, action="store_true")
+        else:
+            command.add_argument(flag, metavar="MODEL" if field == "model" else "EFFORT")
+
+
 def _add_reviewer_limit_args(command: argparse.ArgumentParser) -> None:
     options = command.add_mutually_exclusive_group()
     options.add_argument("--max-reviewers", type=_reviewer_limit_arg, metavar="N",
@@ -14226,6 +14399,7 @@ def _print_dispatch_preview(args: argparse.Namespace, plan: DispatchPlan, notify
             "mode": plan.mode, "batch_id": plan.batch_id, "thread_id": plan.thread_id, "repo_path": plan.repo_path,
             "task_path": str(plan.task_path) if plan.has_task else None, "report_path": str(plan.report_path),
             "profile": plan.profile, "profile_source": plan.profile_source, "inline_directive": plan.inline_directive,
+            "role_models": plan.role_models, "role_models_source": plan.role_models_source, "warnings": plan.warnings,
             "rework": args.rework, "message": plan.message,
             "watch_timeout_sec": args.timeout, "notify_interval_sec": notify,
             "max_reviewers_per_round": args.reviewer_limit,
@@ -14236,6 +14410,7 @@ def _print_dispatch_preview(args: argparse.Namespace, plan: DispatchPlan, notify
         print(f"Dry run for {args.project}/{plan.round_id}{round_note}, mode {plan.mode}, profile {plan.profile['name']}.")
         print(f"Monitor timeout: {args.timeout:g}s. Reminder cadence: {str(notify) + 's' if notify is not None else 'Auto'}.")
         print(f"Reviewer limit: {args.reviewer_limit if args.reviewer_limit is not None else 'Off'}.")
+        _print_effort_warnings(plan.warnings)
         print("Run token is provisional.")
         print(plan.message)
 
@@ -14294,6 +14469,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                 # Earlier bridge versions dispatched some rounds without round metadata.
                 profile_metadata = {}
         config = _read_bridge_config(bridges_dir, resolve_profile=False) or {}
+        role_pin = _round_roles(args, config, profile_metadata)
         args.timeout = _resolve_watch_timeout(args.timeout, config)
         args.reviewer_limit = _resolve_reviewer_limit(args, config)
         profile, directive, profile_source = _round_profile(
@@ -14303,7 +14479,8 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         needs_reconciliation = reconcile_project_state_unlocked(
             bridges_dir, args.project, planned_state, write=False, keep_preview=True,
         )
-        plan = _plan_dispatch(args, pdir, planned_state, selected, metadata, profile, directive, profile_source=profile_source)
+        plan = _plan_dispatch(args, pdir, planned_state, selected, metadata, profile, directive,
+                              profile_source=profile_source, role_pin=role_pin, main_effort=config.get("thinking"))
         if args.dry_run:
             boundary = _capture_rollout_boundary(
                 plan.rollout_path, inspect_open_turns=True, home=plan.codex_home, thread=plan.thread_id,
@@ -14362,6 +14539,7 @@ def _reserve_dispatch(
             "task_path": str(task_path) if plan.has_task else None, "report_path": str(report_path),
             "dispatch_pinned": True, "profile": plan.profile, "profile_source": plan.profile_source,
             "inline_directive": plan.inline_directive,
+            "role_models": plan.role_models, "role_models_source": plan.role_models_source,
         })
     if args.task_text is not None:
         _write_task_atomic(task_path, args.task_text)
@@ -15811,10 +15989,14 @@ def build_parser() -> argparse.ArgumentParser:
                 command.add_argument(flag, dest=key, type=int, metavar="SEC")
             command.add_argument("--max-reviewers", dest="max_reviewers_per_round", type=_reviewer_limit_arg, metavar="N")
             command.add_argument("--ui-locale", choices=_UI_LOCALES)
-            command.add_argument("--unset", action="append", choices=_BRIDGE_CONFIG_FIELDS, metavar="FIELD",
+            _add_role_args(command)
+            targets = (*_BRIDGE_CONFIG_FIELDS, *ROLE_MODEL_ROLES, *(f"{r}.{k}" for r, k in _ROLE_LEAVES))
+            command.add_argument("--unset", action="append", choices=targets, metavar="FIELD",
                                  help="Remove this override in the same update (repeatable)")
             command.add_argument("--sync-codex-config", action="store_true")
         elif action == "unset":
+            _add_role_args(command, unset=True)
+            command.add_argument("--all", action="store_true", help="Clear all overrides including UI language")
             for key in _BRIDGE_CONFIG_FIELDS:
                 flag = ("--max-reviewers" if key == "max_reviewers_per_round"
                         else _MONITOR_FLAGS.get(key, "--" + key.replace("_", "-")))
@@ -15975,6 +16157,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_disp.add_argument("--correlation-grace", type=float, default=30.0, help="Grace seconds after queue drain before reporting uncorrelated")
     p_disp.add_argument("--json", action="store_true")
     _add_reviewer_limit_args(p_disp)
+    for command in (p_prep, p_disp):
+        _add_role_args(command)
+        command.add_argument("--no-role-model-overrides", action="store_true", help="Use profile role defaults")
     p_disp.set_defaults(func=cmd_dispatch)
 
     p_watch = sub.add_parser("watch", help="Passively watch for next Codex completion or resume an in-flight round")

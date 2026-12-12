@@ -631,6 +631,80 @@ class DesktopDirectTests(unittest.TestCase):
         self.assertEqual(sum("server_exit" in event for event in self.events()), 1)
         self.assertEqual([event["executable"] for event in self.events() if "pid" in event], [str(self.selected_cli)])
 
+    def check_persistent(self, source, *flags):
+        result = self.receipt(self.new(*flags), 0, "bound")
+        self.assertEqual(result["settings"]["source"]["thinking"], source)
+        self.assertEqual(result["settings"]["effective"]["thinking"], "persistent")
+        self.assertEqual(result["warnings"].count("persistent_reasoning_effort"), 1)
+        self.assertTrue(all(isinstance(item, str) for item in result["warnings"]))
+
+    def test_persistent_cli(self):
+        self.check_persistent("cli", "--thinking=persistent")
+
+    def test_persistent_bridge(self):
+        self.runtime.mkdir()
+        path = self.runtime / "config.json"
+        path.write_text('{"thinking":"persistent"}')
+        path.chmod(0o600)
+        self.check_persistent("bridge_config")
+
+    def test_persistent_codex(self):
+        self.options["effort"] = "persistent"
+        self.check_persistent("codex_config")
+
+    def test_persistent_effective_effort_warns_during_direct_recovery(self):
+        for reason in ("durability_unconfirmed", "app_server_eof"):
+            for as_json in (True, False):
+                with self.subTest(reason=reason, as_json=as_json):
+                    self.make_fixture()
+                    if reason == "durability_unconfirmed":
+                        failure = mock.patch.object(bridge, "_sync_directory_chain",
+                                                    side_effect=OSError("fixture sync failed"))
+                    else:
+                        self.options["settings_rpc_failure"] = {"thread/resume": "eof"}
+                        failure = contextlib.nullcontext()
+                    with failure:
+                        result = self.invoke("new-task", "--project", "target", "--codex-project-id", "selected",
+                                             "--direct", "--thinking=persistent", *(("--json",) if as_json else ()))
+                    self.assertEqual(result.rc, 6)
+                    self.assertFalse(self.calls)
+                    self.assertEqual(self.slot.exists(), reason == "durability_unconfirmed")
+                    if as_json:
+                        receipt = self.receipt(result, 6, "recovery_required", reason)
+                        self.assertEqual(receipt["settings"]["effective"]["thinking"], "persistent")
+                        self.assertNotIn("reasoning_effort", receipt)
+                        self.assertIn("Do not rerun new-task --direct", receipt["recovery"]["instruction"])
+                        self.assertEqual(receipt["warnings"], ["persistent_reasoning_effort"])
+                    else:
+                        self.assertIn("Do not rerun new-task --direct", result.output)
+                        self.assertEqual(result.output.count("Warning: persistent_reasoning_effort"), 1)
+                        self.assertIn("watch_timeout_sec", result.output + result.error)
+
+    def test_persistent_request_without_effective_effort_does_not_warn(self):
+        self.options["transport"] = "eof"
+        receipt = self.receipt(self.new("--thinking=persistent"), 6, "recovery_required", "app_server_eof")
+        self.assertEqual(receipt["settings"]["requested"]["thinking"], "persistent")
+        self.assertIsNone(receipt["settings"]["effective"]["thinking"])
+        self.assertEqual(receipt["warnings"], [])
+
+    def test_persistent_preflight_rejection_does_not_warn(self):
+        self.options["initialize_rpc_error"] = True
+        receipt = self.receipt(self.new("--thinking=persistent"), 1, "rejected", "app_server_rejected")
+        self.assertNotIn("thread/start", self.methods())
+        self.assertIsNone(receipt["settings"]["effective"]["thinking"])
+        self.assertEqual(receipt["warnings"], [])
+
+    def test_persistent_observed_at_activation(self):
+        self.open_hook = lambda: self.change("UPDATE threads SET reasoning_effort=? WHERE id=?",
+                                             ("persistent", self.options["id"]))
+        self.check_persistent("cli", "--thinking=high")
+
+    def test_persistent_replaced_at_activation(self):
+        self.open_hook = lambda: self.change("UPDATE threads SET reasoning_effort=? WHERE id=?",
+                                             ("high", self.options["id"]))
+        result = self.receipt(self.new("--thinking=persistent"), 0, "bound")
+        self.assertEqual(result["warnings"], ["desktop_reasoning_effort_mismatch"])
+
     def test_direct_persists_inherited_effort_without_thinking_flag(self):
         self.options["effort"] = "max"
         result = self.receipt(self.new(), 0, "bound")

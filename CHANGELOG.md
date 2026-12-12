@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.8.0
+
+- Set Planner, Coder and Reviewer models and reasoning efforts independently from the CLI or bilingual Defaults panel. Rounds pin these Bridge-only settings alongside the unchanged workflow profile.
+- Warn when `persistent` effort can leave a watcher waiting for a completion event. Saving defaults and launching chats remain available.
+- 支持通过命令行和中英文默认设置面板分别设置三个子代理的模型与推理强度。轮次锁定覆盖值，工作流原文保持不变。选择 `persistent` 时会提示监控可能等到超时，仍可保存和启动。
+
 ## v2.7.2
 
 - Accept newer Codex PreToolUse metadata and encrypted collaboration spawns with readable role names. Check Reviewer quotas without recording review-only calls.
