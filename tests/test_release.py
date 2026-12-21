@@ -172,7 +172,7 @@ class ReleaseLayoutTests(unittest.TestCase):
             manifest["description"],
             "Orchestrate and review tasks in live Codex Desktop chats from Antigravity via codex queue and macOS kqueue.",
         )
-        self.assertEqual(manifest["version"], "2.8.2")
+        self.assertEqual(manifest["version"], "2.8.3")
         self.assertEqual(manifest["author"], {"name": "91wan", "url": "https://github.com/91wan"})
         self.assertEqual(manifest["homepage"], PROJECT_URL)
         self.assertEqual(manifest["repository"], PROJECT_URL)
@@ -382,7 +382,7 @@ class ReleaseLayoutTests(unittest.TestCase):
                     )
                     self.assertEqual(run.returncode, 0, run.stderr)
                 wheel, = wheels.glob("*.whl")
-                self.assertTrue(wheel.name.startswith("codex_desktop_bridge-2.8.2-"))
+                self.assertTrue(wheel.name.startswith("codex_desktop_bridge-2.8.3-"))
                 with zipfile.ZipFile(wheel) as archive:
                     metadata, = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
                     self.assertIn(f"Version: {manifest['version']}", archive.read(metadata).decode("utf-8").splitlines())
@@ -702,7 +702,7 @@ class InstallerTests(unittest.TestCase):
                         result = self.install()
                         self.assertEqual(result.returncode, 0, result.stderr)
                         data = json.loads((self.target / "plugin.json").read_bytes())
-                        self.assertEqual(data["version"], "2.8.2")
+                        self.assertEqual(data["version"], "2.8.3")
                         self.assertIs(data["disabled"], True)
                         self.assertEqual({p.relative_to(self.target) for p in self.target.rglob("*") if p.is_file()},
                                          PLUGIN_FILES)
@@ -758,7 +758,7 @@ class InstallerTests(unittest.TestCase):
                 shutil.rmtree(self.target)
 
     def test_copy_upgrade_from_v27_and_v28_preserves_disabled_and_replaces_payload(self):
-        for version in ("2.7.0", "2.7.1", "2.7.2", "2.8.0", "2.8.1"):
+        for version in ("2.7.0", "2.7.1", "2.7.2", "2.8.0", "2.8.1", "2.8.2"):
             with self.subTest(version=version):
                 self.assert_copy_upgrade_with_full_hooks(version, PLUGIN_FILES)
                 shutil.rmtree(self.target)
@@ -768,7 +768,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual((self.target / PROFILES_GUIDE).exists(), PROFILES_GUIDE in fixture_files)
         installed_bridge = self.target / SKILL_PATH / "bridge.py"
         prior = f'BRIDGE_VERSION = "{version}"'.encode()
-        installed_bridge.write_bytes(installed_bridge.read_bytes().replace(b'BRIDGE_VERSION = "2.8.2"', prior))
+        installed_bridge.write_bytes(installed_bridge.read_bytes().replace(b'BRIDGE_VERSION = "2.8.3"', prior))
         self.assertIn(prior, installed_bridge.read_bytes())
         policy = self.target / HOOK_DIR / "guard-policy.example.json"
         original_policy = json.loads(policy.read_bytes())
@@ -783,7 +783,7 @@ class InstallerTests(unittest.TestCase):
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
         manifest = json.loads((self.target / "plugin.json").read_bytes())
-        self.assertEqual(manifest["version"], "2.8.2")
+        self.assertEqual(manifest["version"], "2.8.3")
         self.assertIs(manifest["disabled"], True)
         self.assertEqual({p.relative_to(self.target) for p in self.target.rglob("*") if p.is_file()}, PLUGIN_FILES)
         for path in PLUGIN_FILES - {Path("plugin.json")}:
@@ -980,7 +980,7 @@ class InstallerTests(unittest.TestCase):
         self.fixture_layout(old_source, "2.2.6", HISTORICAL_PLUGIN_FILES)
         denied = self.install("--source", str(old_source))
         self.assertNotEqual(denied.returncode, 0)
-        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.8.2")
+        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.8.3")
 
     def test_historical_installer_refuses_direct_copy_downgrade(self):
         previous = None
@@ -1009,7 +1009,7 @@ class InstallerTests(unittest.TestCase):
         blocked = downgrade()
         self.assertNotEqual(blocked.returncode, 0)
         self.assertIn("Unexpected or missing files", blocked.stderr)
-        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.8.2")
+        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.8.3")
         self.assertEqual(self.install("--uninstall").returncode, 0)
         installed = downgrade()
         self.assertEqual(installed.returncode, 0, installed.stderr)
@@ -1547,30 +1547,114 @@ class DoctorTests(unittest.TestCase):
         today = dt.date(2040, 1, 3)
         recent = self.codex / "sessions" / "2040" / "01" / "01"
         recent.mkdir(parents=True)
-        archived = self.codex / "archived_sessions"
-        archived.mkdir()
-        name = "rollout-fixture.jsonl.zst"
+        archive = self.codex / "archived_sessions"
+        archive.mkdir()
+        compressed = recent / "rollout-fixture.jsonl.zst"
+        twin = compressed.with_suffix("")
+        outside = self.base / "outside"
+        outside.touch()
+
+        def check(status, detail):
+            item = self.doctor()[1]["compressed_rollout_artifacts"]
+            self.assertEqual(item["status"], status)
+            self.assertIn(detail, item["detail"])
+
         with mock.patch.object(bridge, "_watch_dates", return_value=(today + dt.timedelta(days=1), today)):
-            self.assertEqual(bridge._compressed_rollout_sample(self.codex), (None, False))
-            (recent / name).touch()
-            self.assertEqual(bridge._compressed_rollout_sample(self.codex)[0], recent / name)
-            (recent / name).unlink()
-            outside = self.base / "outside"
-            outside.touch()
-            (recent / name).symlink_to(outside)
-            self.assertEqual(bridge._compressed_rollout_sample(self.codex), (None, True))
-            (recent / name).unlink()
-            os.mkfifo(recent / name)
-            self.assertEqual(bridge._compressed_rollout_sample(self.codex), (None, True))
-            (recent / name).unlink()
+            check("ok", "No compressed rollouts")
             for index in range(128):
-                (archived / str(index)).touch()
-            self.assertEqual(bridge._compressed_rollout_sample(self.codex), (None, True))
-            (recent / name).touch()
-            self.assertEqual(bridge._compressed_rollout_sample(self.codex)[0], recent / name)
-            (recent / name).unlink()
+                (archive / f"rollout-{index}.jsonl.zst").touch()
+            with mock.patch.object(bridge, "_readable_rollout_file", wraps=bridge._readable_rollout_file) as opened:
+                check("ok", "archived_sessions/")
+                self.assertEqual(opened.call_count, 1)
+            compressed.touch()
+            check("warning", "compressed_only")
+            for magic in ("28b52ffd2000010000", "502a4d1800000000"):
+                twin.write_bytes(bytes.fromhex(magic))
+                check("warning", "compressed_only")
+            twin.write_text("{}\n")
+            check("ok", "plain_with_compressed_twin")
+            for path in (twin, compressed):
+                detail = "compressed_only" if path == twin else "incomplete"
+                path.unlink()
+                path.symlink_to(outside)
+                check("warning", detail)
+                path.unlink()
+                os.mkfifo(path)
+                check("warning", detail)
+                path.unlink()
+                path.touch()
+            for index in range(126):
+                (recent / str(index)).touch()
+            check("warning", "incomplete")
             with mock.patch.object(bridge.time, "monotonic", side_effect=(0.0, 0.26)):
-                self.assertEqual(bridge._compressed_rollout_sample(self.codex), (None, True))
+                self.assertTrue(bridge._compressed_rollout_sample(self.codex).incomplete)
+
+    def test_paginated_plaintext_sample_reuses_state_snapshot_and_fails_closed(self):
+        home = self.codex
+        (home / HISTORY_DB).write_bytes(b"SQLite format 3\x00")
+        flags = dict.fromkeys(bridge.ROLLOUT_STORAGE_FLAGS, False)
+        plain = home / "rollout-test.jsonl"
+        plain.touch()
+
+        def check(expected="warning", defaults=flags, **env):
+            with (mock.patch.object(bridge, "_probe_rollout_features", return_value=defaults),
+                  mock.patch.object(bridge, "open_ro_sqlite_snapshot", wraps=bridge.open_ro_sqlite_snapshot) as opened):
+                item = self.doctor(**env)[1]["paginated_thread_history"]
+                self.assertEqual(sum(call.args[0] == home / STATE_DB for call in opened.call_args_list), 1)
+                self.assertEqual(item["status"], expected)
+                if expected == "ok":
+                    self.assertIn("paginated_with_plaintext", item["detail"])
+                    self.assertIn("32", item["detail"])
+                else:
+                    self.assertTrue(item["hint"])
+
+        check()  # no state database
+        self.seed_state()
+        check()  # no active rows
+        with contextlib.closing(sqlite3.connect(home / STATE_DB)) as db:
+            db.executemany("INSERT INTO threads(id, rollout_path, archived, updated_at) VALUES (?, ?, ?, ?)",
+                           [(str(n), str(plain), 0, n) for n in range(1, 33)] +
+                           [("old", None, 0, 0), ("archived", None, 1, 40)])
+            db.commit()
+            for magic in ("28b52ffd2000010000", "5f2a4d1800000000"):
+                plain.write_bytes(bytes.fromhex(magic))
+                check()
+            plain.write_text("{}\n")
+            check("ok")
+            check(CODEX_SQLITE_HOME=str(self.base))
+            check(defaults={**flags, "background_paginated_rollout_migration": True})
+            config = home / "config.toml"
+            config.write_text("[features]\n" + "\n".join(flag + "=false" for flag in flags))
+            check(defaults={})
+            config.write_text("[features]\nbackground_paginated_rollout_migration=true")
+            check()
+            config.write_text("[features broken")
+            check()
+            config.unlink()
+            with mock.patch.object(bridge, "_paginated_artifact_sample", return_value=(True, True)):
+                check()
+            outside = self.base / "elsewhere.jsonl"
+            outside.touch()
+            link = home / "linked.jsonl"
+            link.symlink_to(plain)
+            folder = home / "linked"
+            folder.symlink_to(home)
+            fifo = home / "fifo.jsonl"
+            os.mkfifo(fifo)
+            compressed = home / "rollout-test.jsonl.zst"
+            compressed.touch()
+            for invalid in (None, outside, home / "missing.jsonl", compressed, link, folder / plain.name,
+                            home / ".." / outside.name, fifo):
+                with self.subTest(invalid=invalid):
+                    db.execute("UPDATE threads SET rollout_path = ? WHERE id = '1'",
+                               (str(invalid) if invalid else None,))
+                    db.commit()
+                    check()
+            db.execute("DROP TABLE threads")
+            db.execute("CREATE TABLE threads (rollout_path TEXT, archived INTEGER, updated_at INTEGER)")
+            db.execute("INSERT INTO threads VALUES (?, 0, 1)", (str(plain),))
+            db.commit()
+            check()
 
     def test_paginated_artifact_headers_and_alternate_sqlite_home(self):
         history = self.codex / HISTORY_DB
@@ -1615,7 +1699,9 @@ class DoctorTests(unittest.TestCase):
         diagnosed, checks = self.doctor()
         self.assertEqual((baseline["exit_code"], diagnosed["exit_code"]), (0, 0))
         self.assertEqual(diagnosed["ready_for"], baseline["ready_for"])
-        for name in ("rollout_storage_features", "compressed_rollout_artifacts", "paginated_thread_history"):
+        self.assertEqual(checks["compressed_rollout_artifacts"]["status"], "ok")
+        self.assertIn("archived_sessions/", checks["compressed_rollout_artifacts"]["detail"])
+        for name in ("rollout_storage_features", "paginated_thread_history"):
             self.assertEqual((checks[name]["status"], checks[name]["component"]), ("warning", "rollout"))
 
     def test_doctor_keeps_json_on_corrupt_database_and_unsafe_runtime_root(self):

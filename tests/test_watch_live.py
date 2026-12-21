@@ -745,6 +745,47 @@ class TerminalObservationTests(LiveWatchFixture):
                                    self.usage("two"), sample, stop)["token_usage"]
         self.assertEqual((observation["source"], observation["totals"]["total_tokens"]), ("token_usage_record", 240))
 
+    def test_gateway_and_auth_errors_on_correlated_abort(self):
+        for tag, kind, guidance in (
+            ("gatewaySpendLimitExceeded", "spend_limit", "gateway budget owner"),
+            ("daybreakRedStrongSessionRequired", "auth", "passkey/SSO"),
+            ("strongSessionRequired", "auth", "passkey/SSO"),
+            ("accessProgramNotEnabled", "auth", "access program eligibility"),
+        ):
+            snake = bridge._error_code_key(tag)
+            for info in (snake, tag, {tag: {}}):
+                with self.subTest(info=info):
+                    side = event("error", "ours", thread_id="fixture-thread", willRetry=False,
+                                 error={"codexErrorInfo": info})
+                    proof = self.observe(event("turn_started", "ours"), side, event("turn_aborted", "ours"),
+                                         expected="turn_aborted")
+                    error = proof["abort_error"]
+                    self.assertEqual(error["error_limit_kind"], kind)
+                    note = bridge._turn_error_guidance("turn_aborted", kind, error["error_code"], None)
+                    self.assertIn(guidance, note)
+                    self.assertIn("Pause automatic retries", note)
+
+    def test_failed_steer_clears_stale_window_error_without_ending_turn(self):
+        stale = event("error", "ours", thread_id="fixture-thread", will_retry=False, code="rate_limit")
+        for info in ("active_turn_not_steerable", "activeTurnNotSteerable", {"activeTurnNotSteerable": {"turnKind": "review"}}):
+            for terminal in ("turn_aborted", "task_complete"):
+                with self.subTest(info=info, terminal=terminal):
+                    state = bridge.TurnWatchState(observation_prefix_idle=True)
+                    side = event("error", "ours", thread_id="fixture-thread", willRetry=False,
+                                 error={"codexErrorInfo": info, "message": "Cannot steer"})
+                    proof = self.observe(event("turn_started", "ours"), stale, side, event(terminal, "ours"),
+                                         expected=terminal, state=state)
+                    self.assertIsNone(proof["abort_error"])
+                    self.assertIsNone(bridge._reconcile_terminal_fields(state)["error_code"])
+                    result = bridge.build_result_summary(
+                        project="fixture", thread_id="fixture-thread", rollout_path=self.rollout,
+                        mode="watch", round_id=None, dispatch_seq=None, status=terminal, watch_state=state,
+                        task_path=None, report_path=None, report_before_meta=None, git_snapshot={}, watch_elapsed_sec=0,
+                    )
+                    self.assertEqual((result["status"], result["error_code"]), (terminal, None))
+                    if terminal == "turn_aborted":
+                        self.assertIn("manual stop", result["note"])
+
     def test_correlated_abort_uses_exact_ids_retry_state_and_terminal_boundary(self):
         start = event("turn_started", "ours")
         side = {"type": "event_msg", "payload": {"type": "error", "threadId": "fixture-thread", "turnId": "ours",

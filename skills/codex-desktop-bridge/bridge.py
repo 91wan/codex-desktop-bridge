@@ -87,7 +87,7 @@ try:
 except ImportError:  # Python 3.10
     tomllib = None
 
-BRIDGE_VERSION = "2.8.2"
+BRIDGE_VERSION = "2.8.3"
 SIDEBAR_BADGE_RUNNING = "🟢 "
 SIDEBAR_BADGE_ERROR = "🔴 "
 SIDEBAR_BADGE_QUESTION = "🟡 "
@@ -2283,7 +2283,8 @@ def _rollout_event_type(value: Any) -> Optional[str]:
 
 
 _ERROR_KINDS = {
-    "spend_limit": ("api_key_spend_limit_exceeded", "project_spend_limit_exceeded",
+    "auth": ("daybreak_red_strong_session_required", "strong_session_required", "access_program_not_enabled"),
+    "spend_limit": ("gateway_spend_limit_exceeded", "api_key_spend_limit_exceeded", "project_spend_limit_exceeded",
                     "organization_spend_limit_exceeded", "spend_limit"),
     "rate_limit": ("rate_limit_exceeded", "rate_limit", "slow_down"),
     "usage_limit": ("usage_limit_exceeded", "usage_limit", "insufficient_quota"),
@@ -2294,6 +2295,7 @@ _ERROR_KINDS = {
     "transport": ("http_connection_failed", "response_stream_connection_failed",
                   "response_stream_disconnected", "response_too_many_failed_attempts"),
 }
+_NON_TERMINAL_ERROR_CODES = frozenset({"active_turn_not_steerable"})
 _ERROR_KIND_BY_CODE = {code: kind for kind, codes in _ERROR_KINDS.items() for code in codes}
 _HTTP_STATUS_KEYS = ("httpStatusCode", "http_status_code")
 _ERROR_DETAIL_KEYS = ("additional_details", "additionalDetails")
@@ -2795,9 +2797,15 @@ def _compressed_twin(path: Path) -> Optional[os.stat_result]:
     return twin
 
 
-def _reject_compressed_bytes(path: Path, fd: int) -> None:
+def _has_zstd_magic(fd: int) -> bool:
     magic = os.pread(fd, 4, 0)
-    if magic == b"\x28\xb5\x2f\xfd" or len(magic) == 4 and magic[0] & 0xf0 == 0x50 and magic[1:] == b"\x2a\x4d\x18":
+    return magic == b"\x28\xb5\x2f\xfd" or (
+        len(magic) == 4 and magic[0] & 0xf0 == 0x50 and magic[1:] == b"\x2a\x4d\x18"
+    )
+
+
+def _reject_compressed_bytes(path: Path, fd: int) -> None:
+    if _has_zstd_magic(fd):
         raise _RolloutFormatError("mixed_history" if _compressed_twin(path) is not None else "compressed_only")
 
 
@@ -4487,6 +4495,8 @@ class _WindowAccounting:
                 flat = {key: value for key, value in payload.items()
                         if key not in {"type", *_THREAD_KEYS, *_TURN_KEYS, "will_retry", "willRetry"}}
                 fields = _decode_turn_error(payload.get("error", flat))
+                if _error_code_key(fields["error_code"]) in _NON_TERMINAL_ERROR_CODES:
+                    return
                 if fields["error_code"] is not None or fields["error_message"] is not None:
                     self.abort_error = _bounded_side_error(fields)
 
@@ -4710,6 +4720,9 @@ def _validated_terminal_observation(
     try:
         if (len(_canonical_observation_json(obs)) <= _OBSERVATION_RECEIPT_LIMIT
                 and hashlib.sha256(_canonical_observation_json(event)).hexdigest() == obs["terminal_sha256"]):
+            # Older checkpoints could attribute a failed steer to a later manual stop.
+            if _error_code_key((obs["abort_error"] or {}).get("error_code")) in _NON_TERMINAL_ERROR_CODES:
+                return {**obs, "abort_error": None}
             return obs
     except (ValueError, RecursionError):
         pass
@@ -7511,11 +7524,28 @@ def cmd_projects(args: argparse.Namespace) -> int:
     return 0
 
 
-def _doctor_sqlite_checks(raw_home: Optional[str], add: Callable[..., None]) -> bool:
+def _doctor_plaintext_threads(snapshot: sqlite3.Connection, home: Path) -> int:
+    """Return a positive sample size only if every active path can be opened safely."""
     try:
-        codex_home = _resolve_effective_codex_home(raw_home)
-    except (OSError, ValueError, RuntimeError):
-        codex_home = None
+        rows = snapshot.execute(
+            "SELECT rollout_path FROM threads WHERE archived = 0 ORDER BY updated_at DESC LIMIT 32"
+        ).fetchall()
+        for (value,) in rows:
+            if not _absolute_text_path(value) or not value.endswith(".jsonl") or Path(value).suffix != ".jsonl":
+                return 0
+            path = Path(value)
+            with _desktop_parent_fd(home, path) as parent:
+                if not _readable_rollout_file(parent, path.name):
+                    return 0
+        return len(rows)
+    except (sqlite3.Error, OSError, ValueError):
+        return 0
+
+
+def _doctor_sqlite_checks(
+    codex_home: Optional[Path], add: Callable[..., None], paginated: bool,
+) -> tuple[bool, int]:
+    plaintext_threads = 0
     required_threads = {"id", "name", "title", "rollout_path", "updated_at", "originator", "source", "cwd",
                         "first_user_message", "archived"}
     with_state = {}
@@ -7524,6 +7554,8 @@ def _doctor_sqlite_checks(raw_home: Optional[str], add: Callable[..., None]) -> 
             raise SQLiteSnapshotError("unreadable")
         with open_ro_sqlite_snapshot(codex_home / "state_5.sqlite") as snapshot:
             with_state = {name: _table_columns(snapshot, name) for name in ("threads", "projects", "project_roots", "thread_spawn_edges")}
+            if paginated and {"id", "rollout_path", "archived", "updated_at"} <= with_state["threads"]:
+                plaintext_threads = _doctor_plaintext_threads(snapshot, codex_home)
     except SQLiteSnapshotError as exc:
         add("state_db", "error", "sqlite", f"State snapshot: {exc.code}.", "Check the selected CODEX_HOME and retry.")
     except sqlite3.Error:
@@ -7558,14 +7590,14 @@ def _doctor_sqlite_checks(raw_home: Optional[str], add: Callable[..., None]) -> 
         absent = exc.code == "missing" and codex_home is not None and codex_home.is_dir()
         add("queue_db", "warning" if absent else "error", "sqlite", f"Queue snapshot: {exc.code}.",
             "The live queue is empty until its database is created." if absent else "Check the selected CODEX_HOME and retry.")
-        return absent
+        return absent, plaintext_threads
     except sqlite3.Error:
         add("queue_db", "error", "sqlite", "Queue snapshot: corrupt.")
-        return False
+        return False, plaintext_threads
     queue_ok = {"id", "thread_id", "queue_order", "created_at_ms", "payload_json"} <= queue_columns
     add("queue_db", "ok" if queue_ok else "error", "sqlite",
         "The queue is observable through a private snapshot." if queue_ok else "Missing queued_items schema or columns.")
-    return queue_ok
+    return queue_ok, plaintext_threads
 
 
 def _doctor_runtime_checks(args: argparse.Namespace, add: Callable[..., None]) -> bool:
@@ -8535,45 +8567,68 @@ def _probe_rollout_features(binary: Optional[Path]) -> dict[str, bool]:
     return _parse_rollout_features(data) if data is not None else {}
 
 
-def _compressed_rollout_sample(home: Path) -> tuple[Optional[Path], bool]:
-    """Sample only the fixed active and archived directories, returning a hit and an incomplete flag."""
+def _readable_rollout_file(parent: int, name: str) -> bool:
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            return stat.S_ISREG(os.fstat(fd).st_mode) and (not name.endswith(".jsonl") or not _has_zstd_magic(fd))
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+
+@dataclass
+class _CompressedSample:
+    incomplete: bool = False
+    compressed_only: bool = False
+    twins: bool = False
+    archived: bool = False
+
+
+def _compressed_rollout_sample(home: Path) -> _CompressedSample:
     deadline = time.monotonic() + 0.25
     today = _watch_dates()
     dates = dict.fromkeys(day - dt.timedelta(days=age) for age in range(3) for day in today)
-    directories = [home / "sessions" / day.strftime("%Y/%m/%d") for day in dates]
-    directories.append(home / "archived_sessions")
-    incomplete = False
+    sample = _CompressedSample()
     total = 0
-    for directory in directories:
+    for day in dates:
         if time.monotonic() >= deadline:
-            return None, True
+            return _CompressedSample(incomplete=True)
+        directory = home / "sessions" / day.strftime("%Y/%m/%d")
         try:
             with _desktop_parent_fd(home, directory / "rollout") as parent, os.scandir(parent) as entries:
                 for count, entry in enumerate(entries, 1):
-                    if time.monotonic() >= deadline:
-                        return None, True
                     total += 1
+                    if time.monotonic() >= deadline or total >= 512 or count >= 128:
+                        return _CompressedSample(incomplete=True)
                     if entry.name.startswith("rollout-") and entry.name.endswith(".jsonl.zst"):
-                        try:
-                            fd = os.open(entry.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
-                            try:
-                                if stat.S_ISREG(os.fstat(fd).st_mode):
-                                    return directory / entry.name, incomplete
-                            finally:
-                                os.close(fd)
-                        except OSError:
-                            pass
-                        incomplete = True
-                    if total >= 512:
-                        return None, True
-                    if count >= 128:
-                        incomplete = True
-                        break
+                        if not _readable_rollout_file(parent, entry.name):
+                            return _CompressedSample(incomplete=True)
+                        if _readable_rollout_file(parent, entry.name[:-4]):
+                            sample.twins = True
+                        else:
+                            sample.compressed_only = True
         except FileNotFoundError:
             continue
         except (OSError, ValueError):
-            incomplete = True
-    return None, incomplete or time.monotonic() >= deadline
+            return _CompressedSample(incomplete=True)
+    if time.monotonic() >= deadline:
+        return _CompressedSample(incomplete=True)
+
+    # Archive evidence is informational. Its size or availability cannot turn a
+    # complete active scan into an incomplete one.
+    if not (sample.twins or sample.compressed_only):
+        with contextlib.suppress(OSError, ValueError):
+            with _desktop_parent_fd(home, home / "archived_sessions" / "rollout") as parent, os.scandir(parent) as entries:
+                for entry in itertools.islice(entries, 128):
+                    if time.monotonic() >= deadline:
+                        break
+                    if (entry.name.startswith("rollout-") and entry.name.endswith(".jsonl.zst")
+                            and _readable_rollout_file(parent, entry.name)):
+                        sample.archived = True
+                        break
+    return sample
 
 
 def _sqlite_home_is_local(home: Path, config: Optional[dict[str, Any]]) -> bool:
@@ -8611,6 +8666,7 @@ def _paginated_artifact_sample(home: Path) -> tuple[bool, bool]:
 
 def _doctor_rollout_checks(
     home: Optional[Path], config: Optional[dict[str, Any]], binary: Optional[Path], add: Callable[..., None],
+    history: tuple[bool, bool], plaintext_threads: int,
 ) -> dict[str, bool]:
     try:
         defaults = _probe_rollout_features(binary)
@@ -8620,33 +8676,43 @@ def _doctor_rollout_checks(
     features = config.get("features", {}) if config is not None else None
     enabled = [flag for flag in ROLLOUT_STORAGE_FLAGS if defaults.get(flag) is True
                or isinstance(features, dict) and features.get(flag) is True]
+    storage_ok = (not enabled and not cleanup_unverified and isinstance(features, dict)
+                  and all(features.get(flag, defaults.get(flag)) is False for flag in ROLLOUT_STORAGE_FLAGS))
     if enabled:
         add("rollout_storage_features", "warning", "rollout",
             "Rollout storage feature enabled in checked evidence: " + ", ".join(enabled) + ".",
             "Check the effective Desktop settings and the bound thread's observed history format.")
-    elif (not cleanup_unverified and isinstance(features, dict)
-          and all(features.get(flag, defaults.get(flag)) is False for flag in ROLLOUT_STORAGE_FLAGS)):
+    elif storage_ok:
         add("rollout_storage_features", "ok", "rollout",
             "No rollout storage feature enabled in the checked CLI defaults or root config.")
     else:
         add("rollout_storage_features", "warning", "rollout", "Rollout storage feature settings could not be fully checked.",
             "Review the selected Codex home's root config and the bound thread in status --json.")
 
-    compressed, incomplete = _compressed_rollout_sample(home) if home is not None else (None, True)
-    if compressed:
-        add("compressed_rollout_artifacts", "warning", "rollout", "Compressed rollouts were found in the bounded sample.",
-            "Use status --project PROJECT --json to check the bound thread.")
-    elif incomplete:
+    sample = _compressed_rollout_sample(home) if home is not None else _CompressedSample(incomplete=True)
+    if sample.incomplete:
         add("compressed_rollout_artifacts", "warning", "rollout", "Compressed rollout sampling was incomplete.",
             "Check the bound thread directly with status --project PROJECT --json.")
+    elif sample.compressed_only:
+        add("compressed_rollout_artifacts", "warning", "rollout", "Active compressed_only rollout found.",
+            "Use status --project PROJECT --json to check the bound thread.")
     else:
-        add("compressed_rollout_artifacts", "ok", "rollout", "No compressed rollouts found in the bounded sample.")
+        detail = "No compressed rollouts found in the bounded sample."
+        if sample.twins:
+            detail = "All sampled active compressed rollouts have readable plaintext twins (plain_with_compressed_twin)."
+        elif sample.archived:
+            detail = "Compressed rollouts found only in archived_sessions/ in the bounded sample."
+        add("compressed_rollout_artifacts", "ok", "rollout", detail)
 
-    paginated, incomplete = _paginated_artifact_sample(home) if home is not None else (False, True)
-    if paginated:
+    paginated, incomplete = history
+    if (paginated and not incomplete and storage_ok and all(defaults.get(flag) is False for flag in ROLLOUT_STORAGE_FLAGS)
+            and home is not None and _sqlite_home_is_local(home, config) and 1 <= plaintext_threads <= 32):
+        add("paginated_thread_history", "ok", "rollout",
+            f"paginated_with_plaintext: all {plaintext_threads} sampled active threads have readable plaintext rollouts.")
+    elif paginated:
         add("paginated_thread_history", "warning", "rollout",
             "Paginated history database artifacts were found at the checked Codex home paths.",
-            "Use status --project PROJECT --json to check the bound thread's history format.")
+            "Check storage features, SQLite home and active plaintext rollouts with status --project PROJECT --json.")
     elif incomplete or not _sqlite_home_is_local(home, config):
         add("paginated_thread_history", "warning", "rollout", "Paginated history database artifact checks were incomplete.",
             "Check the effective SQLite home and the bound thread in Desktop.")
@@ -8741,8 +8807,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     except (OSError, ValueError, RuntimeError):
         home = None
     config = _root_codex_config(home) if home is not None else None
-    cli_defaults = _doctor_rollout_checks(home, config, selected, add)
-    queue_ok = _doctor_sqlite_checks(args.codex_home, add)
+    history = _paginated_artifact_sample(home) if home is not None else (False, True)
+    queue_ok, plaintext_threads = _doctor_sqlite_checks(home, add, history[0])
+    cli_defaults = _doctor_rollout_checks(home, config, selected, add, history, plaintext_threads)
     try:
         _local_desktop_home(args.codex_home)
         local_home = True
@@ -12812,6 +12879,7 @@ def _check_last_round(
 
 def _validate_round_snapshot(
     pdir: Path, state: dict[str, Any], *, settled: bool, destination: Optional[Path] = None,
+    check_all_targets: bool = False,
 ) -> None:
     inflight = state["in_flight_rounds"]
     if settled and inflight:
@@ -12833,6 +12901,8 @@ def _validate_round_snapshot(
             _assert_round_scope(target, state, meta, dispatch, result, locked_repo)
             if tree == "rounds" and rdir.name == last.get("round_id"):
                 _check_last_round(last, rdir, dispatch, result)
+            elif check_all_targets and dispatch and result and _conflicting_result_target(dispatch, result):
+                raise ValueError(f"Dispatch target does not match its result at {rdir}")
             indexed = inflight.get(rdir.name) if tree == "rounds" else None
             if indexed is not None:
                 owner = _receipt_owner(indexed, rdir.name)
@@ -13003,6 +13073,297 @@ def _gc_project(pdir: Path, state: dict[str, Any], cutoff: dt.datetime, apply: b
         except (OSError, ValueError, RuntimeError) as exc:
             rows.append({**row, "status": "blocked", "reason": str(exc)})
     return rows
+
+
+@contextlib.contextmanager
+def _prune_fd(parent: int, name: str, expected: os.stat_result) -> Iterator[int]:
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+    if stat.S_ISDIR(expected.st_mode):
+        flags |= os.O_DIRECTORY
+    elif not stat.S_ISREG(expected.st_mode) or expected.st_nlink != 1:
+        raise ValueError(f"Unsafe prune member: {name!r}")
+    fd = os.open(name, flags, dir_fd=parent)
+    try:
+        if _file_identity(os.fstat(fd)) != _file_identity(expected):
+            raise ValueError(f"Prune member changed: {name!r}")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+_PRUNE_IMMUTABLE_FLAGS = sum(
+    getattr(stat, flag, 0) for flag in ("UF_IMMUTABLE", "SF_IMMUTABLE", "UF_APPEND", "SF_APPEND")
+)
+
+
+def _check_prune_flags(info: os.stat_result, label: str) -> None:
+    if getattr(info, "st_flags", 0) & _PRUNE_IMMUTABLE_FLAGS:
+        raise PermissionError(f"Immutable or append-only entry cannot be pruned: {label}")
+
+
+def _check_prune_dir_writable(dir_fd: int, label: str) -> os.stat_result:
+    info = os.fstat(dir_fd)
+    _check_prune_flags(info, label)
+    if os.access not in os.supports_dir_fd or not os.access(
+        ".", os.W_OK | os.X_OK, dir_fd=dir_fd, effective_ids=(os.access in os.supports_effective_ids),
+    ):
+        raise PermissionError(f"Directory is not writable for pruning: {label}")
+    return info
+
+
+# Darwin sys/unistd.h: write/search on a directory does not imply ACL delete rights.
+_DARWIN_DELETE_OK = 1 << 12
+
+
+def _check_prune_delete(parent: int, name: str) -> None:
+    if sys.platform != "darwin":
+        return
+    try:
+        allowed = os.access(name, _DARWIN_DELETE_OK, dir_fd=parent, effective_ids=True, follow_symlinks=False)
+    except NotImplementedError as exc:
+        raise PermissionError(f"Cannot verify deletion permission: {name!r}") from exc
+    if not allowed:
+        raise PermissionError(f"Deletion is not permitted for pruning: {name!r}")
+
+
+def _check_prune_sticky(parent: os.stat_result, child: os.stat_result, name: str) -> None:
+    if parent.st_mode & stat.S_ISVTX and os.geteuid() not in (parent.st_uid, child.st_uid):
+        raise PermissionError(f"Sticky directory prevents removing entry: {name!r}")
+
+
+@dataclass
+class _PruneTree:
+    # Preflight the entire tree before the first unlink. Keep the identity of
+    # each member so the deletion pass cannot silently accept a replacement.
+    entries: dict[str, tuple[os.stat_result, Optional[_PruneTree]]] = field(default_factory=dict)
+    size: int = 0
+    latest: Optional[dt.datetime] = None
+    unknown: bool = False
+    writable_error: Optional[str] = None
+
+    def activity(self, stamp: Optional[dt.datetime]) -> None:
+        if stamp is None:
+            self.unknown = True
+        elif self.latest is None or stamp > self.latest:
+            self.latest = stamp
+
+    def inspect(self, parent: int, parts: tuple[str, ...] = ()) -> None:
+        parent_info = os.fstat(parent)
+        for name in sorted(os.listdir(parent)):
+            key = _identifier_key(name)
+            if key in (".git", "plugin.json"):
+                raise ValueError(f"Unsafe tree marker: {name!r}")
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            self.activity(dt.datetime.fromtimestamp(info.st_mtime, dt.timezone.utc))
+            child = None
+            with _prune_fd(parent, name, info) as fd:
+                # Defer deletion-only errors until activity and settlement are known.
+                # Opening or reading an unsafe/unreadable member still fails immediately.
+                directory = stat.S_ISDIR(info.st_mode)
+                try:
+                    if directory:
+                        _check_prune_dir_writable(fd, name)
+                    else:
+                        _check_prune_flags(info, name)
+                    _check_prune_sticky(parent_info, info, name)
+                    _check_prune_delete(parent, name)
+                except PermissionError as exc:
+                    self.writable_error = self.writable_error or str(exc)
+                if directory:
+                    child = _PruneTree()
+                    child.inspect(fd, (*parts, key))
+                    self.writable_error = self.writable_error or child.writable_error
+                    self.size += child.size
+                    self.unknown |= child.unknown
+                    if child.latest is not None:
+                        self.activity(child.latest)
+                else:
+                    self.size += info.st_size
+                    state = not parts and key == "state.json"
+                    result = len(parts) == 2 and parts[0] in ("rounds", "archive") and key == "result.json"
+                    if state or result:
+                        with os.fdopen(fd, "r", encoding="utf-8", closefd=False) as stream:
+                            data = _strict_json(stream.read())
+                        if not isinstance(data, dict):
+                            raise ValueError(f"Invalid project metadata: {name!r}")
+                        if state:
+                            if data.get("bound") is not False:
+                                raise ValueError("Missing explicit unbound state.")
+                            for attr in ("archived_at", "unbound_at", "bound_at", "updated_at"):
+                                if attr in data:
+                                    self.activity(_parse_timing_timestamp(data[attr]))
+                            data = data.get("last_round") or {}
+                        if "completed_at" in data:
+                            self.activity(_parse_timing_timestamp(data["completed_at"]))
+            self.entries[name] = info, child
+
+    def remove(self, parent: int, *, is_project_root: bool = False) -> None:
+        # Keep the state and its lock until all history and auxiliary files are gone.
+        def removal_order(entry):
+            name, (_, child) = entry
+            if is_project_root:
+                return (name == ".state.lock", name == "state.json", child is None, name)
+            return (child is None, name)
+
+        for name, (info, child) in sorted(self.entries.items(), key=removal_order):
+            current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if _file_identity(current) != _file_identity(info):
+                raise ValueError(f"Prune member changed: {name!r}")
+            if child is None:
+                os.unlink(name, dir_fd=parent)
+            else:
+                with _prune_fd(parent, name, info) as fd:
+                    child.remove(fd)
+                    _prune_rmdir(parent, name, fd)
+
+
+def _prune_rmdir(parent: int, name: str, fd: int) -> None:
+    if not os.path.samestat(os.fstat(fd), os.stat(name, dir_fd=parent, follow_symlinks=False)):
+        raise ValueError(f"Prune directory changed: {name!r}")
+    os.rmdir(name, dir_fd=parent)
+
+
+def _prune_project(root: Path, name: str, cutoff: dt.datetime, apply: bool) -> dict[str, Any]:
+    with state_lock(root, name, shared=not apply, nonblocking=True), (
+        _namespace_lock(root, nonblocking=True) if apply else contextlib.nullcontext()
+    ):
+        _check_migration_staging(root)
+        pdir = project_dir(root, name)  # recheck identifiers, sibling aliases and directory types under both locks
+        with _desktop_parent_fd(root, pdir) as projects, _prune_fd(projects, name, pdir.lstat()) as fd:
+            state = _read_state_unlocked(root, name)
+            if state.get("bound") is not False or state.get("thread_id") is not None:
+                return {"status": "skipped", "reason": "project is bound"}
+            if state["in_flight_rounds"] or "desktop_relay" in state:
+                return {"status": "skipped", "reason": "project has in-flight rounds or a relay"}
+            _assert_no_relay_activity(root, name)
+            # The normal relay guard short-circuits for unbound launchers.
+            for other in _namespace_states(root):
+                claim = other.get("desktop_relay")
+                if claim and _identifier_key(claim["launcher_project"]) == _identifier_key(name):
+                    return {"status": "skipped", "reason": "project is a relay launcher"}
+            tree = _PruneTree()
+            tree.inspect(fd)
+            if tree.unknown or tree.latest is None:
+                return {"status": "skipped", "reason": "activity timestamp cannot be verified"}
+            last = tree.latest.astimezone(dt.timezone.utc).isoformat()
+            if tree.latest >= cutoff:
+                return {"status": "skipped", "reason": "activity is newer than cutoff", "last_activity_at": last}
+            # Check unindexed dispatches and target ownership across the entire history before deletion.
+            _validate_round_snapshot(pdir, state, settled=True, check_all_targets=True)
+            projects_info = _check_prune_dir_writable(projects, pdir.parent.name)
+            pdir_info = os.fstat(fd)
+            _check_prune_flags(pdir_info, name)
+            _check_prune_sticky(projects_info, pdir_info, name)
+            _check_prune_dir_writable(fd, name)
+            _check_prune_delete(projects, name)
+            if tree.writable_error is not None:
+                raise PermissionError(tree.writable_error)
+            if apply:
+                if (not {"state.json", ".state.lock"} <= tree.entries.keys()
+                        or not os.path.samestat(os.fstat(projects), pdir.parent.lstat())
+                        or not os.path.samestat(os.fstat(fd), pdir.lstat())):
+                    raise ValueError("Project directory or required state changed.")
+                tree.remove(fd, is_project_root=True)
+                _prune_rmdir(projects, name, fd)
+                os.fsync(projects)
+            return {"status": "pruned" if apply else "candidate", "last_activity_at": last, "reclaimed_bytes": tree.size}
+
+
+def _hook_file_info(parent: int, name: str) -> os.stat_result:
+    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600):
+        raise ValueError(f"Unsafe hook file: {name!r}")
+    return info
+
+
+def _prune_hook(parent: int, name: str, cutoff: dt.datetime, apply: bool) -> dict[str, Any]:
+    # guard.py can already be waiting on this inode without rechecking its
+    # identity after flock. Never unlink or recreate a lock, even an orphan.
+    lock = name[:-5] + ".lock"
+    with _prune_fd(parent, lock, _hook_file_info(parent, lock)) as sentinel:
+        fcntl.flock(sentinel, (fcntl.LOCK_EX if apply else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        lock_info = _hook_file_info(parent, lock)
+        if not os.path.samestat(lock_info, os.fstat(sentinel)):
+            raise ValueError("Hook lock changed.")
+        info = _hook_file_info(parent, name)
+        with _prune_fd(parent, name, info) as fd:
+            latest = dt.datetime.fromtimestamp(max(os.fstat(fd).st_mtime, lock_info.st_mtime), dt.timezone.utc)
+            if latest >= cutoff:
+                return {"status": "skipped", "reason": "activity is newer than cutoff", "last_activity_at": latest.isoformat()}
+            _check_prune_flags(info, name)
+            _check_prune_delete(parent, name)
+            if apply:
+                if not os.path.samestat(os.fstat(fd), _hook_file_info(parent, name)):
+                    raise ValueError("Hook state changed.")
+                os.unlink(name, dir_fd=parent)
+                os.fsync(parent)
+            return {"status": "pruned" if apply else "candidate", "last_activity_at": latest.isoformat(),
+                    "reclaimed_bytes": info.st_size}
+
+
+def _prune_row(action: Callable[..., dict[str, Any]], *args: Any) -> dict[str, Any]:
+    try:
+        return action(*args)
+    except BlockingIOError:
+        return {"status": "busy", "reason": "lock is held"}
+    except (OSError, ValueError, RuntimeError, OverflowError) as exc:
+        return {"status": "blocked", "reason": str(exc)}
+
+
+def _prune_hooks(root: Path, cutoff: dt.datetime, apply: bool) -> tuple[list[dict[str, Any]], int]:
+    directory = root / "hooks" / ".reviewer_loop_state"
+    rows = []
+    preserved = 0
+    try:
+        with _desktop_parent_fd(root, directory / "counter") as parent:
+            info = _check_prune_dir_writable(parent, directory.name)
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o700):
+                raise ValueError("Unsafe hook state directory.")
+            for name in sorted(os.listdir(parent)):
+                if re.fullmatch(r"[0-9a-f]{32}\.json", name):
+                    row = _prune_row(_prune_hook, parent, name, cutoff, apply)
+                else:
+                    try:
+                        _hook_file_info(parent, name)
+                    except (OSError, ValueError) as exc:
+                        row = {"status": "blocked", "reason": str(exc)}
+                    else:
+                        if re.fullmatch(r"[0-9a-f]{32}\.lock", name):
+                            preserved += 1
+                            continue
+                        row = {"status": "skipped", "reason": "unrecognized hook file"}
+                rows.append({"file": name, **row})
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
+        rows.append({"file": directory.name, "status": "blocked", "reason": str(exc)})
+    return rows, preserved
+
+
+def cmd_prune(args: argparse.Namespace) -> int:
+    if args.older_than_days < 0:
+        raise ValueError("--older-than-days must be nonnegative.")
+    if args.project is not None and args.include_hook_state:
+        raise ValueError("--include-hook-state is global and incompatible with --project. Use --all or unscoped dry-run.")
+    if args.apply and not (args.project or args.all):
+        raise ValueError("prune --apply requires --project NAME or --all.")
+    root = args.bridges_dir
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=args.older_than_days)
+    names = [args.project] if args.project is not None else [path.name for path in _project_paths(root, None)]
+    projects = [{"project": name, **_prune_row(_prune_project, root, name, cutoff, args.apply)} for name in names]
+    hooks, preserved = _prune_hooks(root, cutoff, args.apply) if args.include_hook_state else ([], 0)
+    rows = projects + hooks
+    size = sum(row.get("reclaimed_bytes", 0) for row in rows)
+    if args.json:
+        print(json.dumps({"dry_run": not args.apply, "projects": projects, "hook_state": hooks,
+                          "preserved_locks": preserved, "reclaimed_bytes": size}, ensure_ascii=False, indent=2))
+    else:
+        for row in rows:
+            print(f"{row.get('project') or row.get('file')}: {row['status']} {row.get('reason', '')}".rstrip())
+        print(f"{'Reclaimed' if args.apply else 'Would reclaim'} {size} bytes. Preserved hook locks: {preserved}.")
+    return int(any(row["status"] in ("busy", "blocked") for row in rows))
 
 
 def cmd_gc(args: argparse.Namespace) -> int:
@@ -15109,8 +15470,13 @@ def _turn_error_guidance(
     status: str, kind: Optional[str], code: Optional[str], http_status: Optional[int],
 ) -> str:
     key = _error_code_key(code)
+    if kind == "auth":
+        if key == "access_program_not_enabled":
+            return " Pause automatic retries. Ask the user to verify access program eligibility and enablement before resuming."
+        return " Pause automatic retries. Ask the user to re-authenticate with passkey/SSO for a strong session before resuming."
     if kind == "spend_limit":
-        scope = {"api_key_spend_limit_exceeded": "API key", "project_spend_limit_exceeded": "project",
+        scope = {"gateway_spend_limit_exceeded": "gateway",
+                 "api_key_spend_limit_exceeded": "API key", "project_spend_limit_exceeded": "project",
                  "organization_spend_limit_exceeded": "organization"}.get(key, "API key, project or organization")
         return f" Pause automatic retries and ask the {scope} budget owner to check the spend cap."
     if kind == "rate_limit":
@@ -16143,6 +16509,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_gc.add_argument("--apply", action="store_true")
     p_gc.add_argument("--json", action="store_true")
     p_gc.set_defaults(func=cmd_gc)
+
+    p_prune = sub.add_parser("prune", allow_abbrev=False, help="Preview or remove old settled unbound projects")
+    prune_scope = p_prune.add_mutually_exclusive_group()
+    prune_scope.add_argument("--project")
+    prune_scope.add_argument("--all", action="store_true")
+    p_prune.add_argument("--older-than-days", type=int, default=14)
+    p_prune.add_argument("--include-hook-state", action="store_true", help="Include global expired reviewer counters")
+    p_prune.add_argument("--apply", action="store_true", help="Delete verified candidates (requires --project or --all)")
+    p_prune.add_argument("--json", action="store_true")
+    p_prune.set_defaults(func=cmd_prune)
 
     p_reconcile = sub.add_parser("reconcile", help="Audit rollout receipts and optionally settle terminated rounds")
     reconcile_scope = p_reconcile.add_mutually_exclusive_group()

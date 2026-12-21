@@ -1,4 +1,6 @@
 import contextlib
+import errno
+import fcntl
 import io
 import json
 import os
@@ -708,6 +710,407 @@ class RuntimeStateTests(unittest.TestCase):
             self.assertEqual(sync.call_args_list, [mock.call(path) for path in self.directory_chain(destination)])
         self.assertEqual(self.read(first), {"name": first.name})
         self.assertEqual(self.read(later), {"confirmed": True})
+
+    def prune_fixture(self, name="alpha", **fields):
+        project = self.root / "projects" / name
+        project.mkdir(parents=True)
+        (project / ".state.lock").touch()
+        (project / "state.json").write_text(json.dumps({
+            "project": name, "bound": False, "thread_id": None, "in_flight_rounds": {}, **fields,
+        }))
+        return project
+
+    def test_prune_rejects_abbreviated_deletion_options(self):
+        project = self.prune_fixture()
+        for options in (("--app", "--all"), ("--apply", "--al")):
+            with self.assertRaises(SystemExit) as raised:
+                self.cli("prune", "--older-than-days", "0", *options)
+            self.assertEqual(raised.exception.code, 2)
+            self.assertTrue(project.exists())
+
+    def test_prune_preview_scope_and_zero_mutation(self):
+        for options, message in (
+            (("--apply",), "--project NAME or --all"),
+            (("--older-than-days", "-1"), "nonnegative"),
+            (("--project", "alpha", "--include-hook-state"), "global"),
+        ):
+            code, _, error = self.cli("prune", *options)
+            self.assertEqual(code, 1)
+            self.assertIn(message, error)
+        self.assertEqual(self.json_cli("prune", "--include-hook-state")["hook_state"], [])
+        self.assertFalse(self.root.exists())
+        project = self.prune_fixture()
+        self.round(project, "round-001")
+        before = self.footprint(self.root)
+        self.assertEqual(self.json_cli("prune")["projects"][0]["status"], "skipped")
+        args = ("prune", "--older-than-days", "0", "--project", "alpha")
+        preview = self.json_cli(*args)
+        self.assertTrue(preview["dry_run"])
+        self.assertEqual(self.footprint(self.root), before)
+        self.assertEqual(preview["projects"][0]["status"], "candidate")
+        size = sum(len(data) for data in before.values() if data)
+        self.assertEqual(preview["reclaimed_bytes"], size)
+        applied = self.json_cli(*args, "--apply")
+        self.assertEqual(applied["projects"][0]["status"], "pruned")
+        self.assertEqual(applied["reclaimed_bytes"], size)
+        self.assertFalse(project.exists())
+        self.assertEqual(bridge._project_paths(self.root, None), [])
+
+    def test_prune_read_only_directories_block_before_deletion_and_allow_retry(self):
+        recent = self.prune_fixture("recent")
+        (recent / "read-only").mkdir(mode=0o500)
+        for location in ("rounds", "archive", "project", "projects"):
+            with self.subTest(location=location):
+                project = self.prune_fixture("check-" + location)
+                project.chmod(0o700)
+                rdir = self.round(project, "round-001", date="1970-01-01T00:01:40Z")
+                if location == "archive":
+                    rdir = rdir.parent.rename(project / "archive") / rdir.name
+                for entry in project.rglob("*"):
+                    os.utime(entry, (100, 100))
+                target = {"project": project, "projects": project.parent}.get(location, rdir)
+                args = ("prune", "--project", project.name)
+                before = self.footprint(project.parent)
+                target.chmod(0o500)
+                try:
+                    self.assertTrue(all(row["status"] == "ok" for row in self.json_cli("status", "--all")["projects"]))
+                    for options in ((), ("--apply",)):
+                        data = self.json_cli(*args, *options, expected=1)
+                        self.assertEqual(data["projects"][0]["status"], "blocked")
+                        self.assertIn("not writable", data["projects"][0]["reason"])
+                        self.assertEqual(data["reclaimed_bytes"], 0)
+                        if location == "projects":
+                            row = self.json_cli("prune", "--project", recent.name, *options)["projects"][0]
+                            self.assertEqual((row["status"], row["reason"]), ("skipped", "activity is newer than cutoff"))
+                        self.assertEqual(self.footprint(project.parent), before)
+                        rows = self.json_cli("status", "--all")["projects"]
+                        self.assertEqual({row["project"]: row["status"] for row in rows},
+                                         {recent.name: "ok", project.name: "ok"})
+                finally:
+                    target.chmod(0o700)
+                self.assertEqual(self.json_cli(*args)["projects"][0]["status"], "candidate")
+                self.assertEqual(self.json_cli(*args, "--apply")["projects"][0]["status"], "pruned")
+                self.assertFalse(project.exists())
+
+    def test_prune_delete_acl_preflight(self):
+        @contextlib.contextmanager
+        def deny(target, right):
+            subprocess.run(["/bin/chmod", "+a", f"everyone deny {right}", target], check=True)
+            try:
+                yield
+            finally:
+                subprocess.run(["/bin/chmod", "-N", target], check=True)
+
+        def check_denials(args, group, directory, targets):
+            before = self.footprint(directory)
+            for target, right in targets:
+                with self.subTest(target=target.name, right=right), deny(target, right):
+                    self.assertTrue(os.access(target if right == "delete_child" else target.parent, os.W_OK | os.X_OK))
+                    for options in ((), ("--apply",)):
+                        recent = self.json_cli(*args, *options)[group][0]
+                        self.assertEqual(recent["status"], "skipped")
+                        data = self.json_cli(*args, "--older-than-days", "0", *options, expected=1)
+                        self.assertEqual(data[group][0]["status"], "blocked")
+                        self.assertEqual(data["reclaimed_bytes"], 0)
+                        self.assertEqual(self.footprint(directory), before)
+                        if group == "projects":
+                            self.assertEqual(self.json_cli("status", "--all")["projects"][0]["status"], "ok")
+
+        project = self.prune_fixture()
+        rdir = self.round(project, "round-001")
+        args = ("prune", "--project", project.name)
+        if sys.platform == "darwin":
+            check_denials(args, "projects", project, (
+                (project.parent, "delete_child"), (project, "delete"), (project / ".state.lock", "delete"),
+                (project / "state.json", "delete"), (rdir, "delete"), (rdir / "result.json", "delete"),
+            ))
+        args += ("--older-than-days", "0")
+        self.assertEqual(self.json_cli(*args)["projects"][0]["status"], "candidate")
+        self.assertEqual(self.json_cli(*args, "--apply")["projects"][0]["status"], "pruned")
+
+        directory = self.root / "hooks" / ".reviewer_loop_state"
+        directory.mkdir(parents=True, mode=0o700)
+        state = directory / ("a" * 32 + ".json")
+        lock = state.with_suffix(".lock")
+        state.touch(mode=0o600)
+        lock.touch(mode=0o600)
+        inode = lock.stat().st_ino
+        args = ("prune", "--all", "--include-hook-state")
+        if sys.platform == "darwin":
+            check_denials(args, "hook_state", directory, ((directory, "delete_child"), (state, "delete")))
+        args += ("--older-than-days", "0")
+        with deny(lock, "delete") if sys.platform == "darwin" else contextlib.nullcontext():
+            self.assertEqual(self.json_cli(*args)["hook_state"][0]["status"], "candidate")
+            self.assertEqual(self.json_cli(*args, "--apply")["hook_state"][0]["status"], "pruned")
+            self.assertEqual(lock.stat().st_ino, inode)
+
+    def test_prune_mid_delete_fault_preserves_state_and_lock(self):
+        project = self.prune_fixture()
+        self.round(project, "round-001")
+        (project / "rounds").rename(project / "archive")
+        rdir = self.round(project, "round-002")
+        (project / "aux").touch()
+        protected = [project / name for name in ("aux", "state.json", ".state.lock")]
+        before = [(path.stat().st_ino, path.read_bytes()) for path in protected]
+        listdir, unlink = os.listdir, os.unlink
+
+        def fail_in_round(name, *, dir_fd):
+            if os.path.samestat(os.fstat(dir_fd), rdir.stat()):
+                raise OSError(errno.EIO, "injected round failure")
+            unlink(name, dir_fd=dir_fd)
+
+        args = ("prune", "--project", project.name, "--older-than-days", "0", "--apply")
+        # Force a hostile enumeration order even on hosts that list directories alphabetically.
+        with (mock.patch.object(os, "listdir", side_effect=lambda fd: sorted(listdir(fd), reverse=True)),
+              mock.patch.object(os, "unlink", side_effect=fail_in_round)):
+            row = self.json_cli(*args, expected=1)["projects"][0]
+        self.assertEqual(row["status"], "blocked")
+        self.assertIn("injected round failure", row["reason"])
+        self.assertEqual([(path.stat().st_ino, path.read_bytes()) for path in protected], before)
+        self.assertFalse((project / "archive").exists())
+        with mock.patch.object(os, "unlink", wraps=unlink) as removed:
+            self.assertEqual(self.json_cli(*args)["projects"][0]["status"], "pruned")
+        self.assertEqual([call.args[0] for call in removed.call_args_list[-3:]], [path.name for path in protected])
+
+    def test_prune_read_only_file_in_writable_directory(self):
+        project = self.prune_fixture()
+        rdir = self.round(project, "round-001")
+        rdir.chmod(0o700)
+        (rdir / "result.json").chmod(0o400)
+        args = ("prune", "--project", project.name, "--older-than-days", "0")
+        self.assertEqual(self.json_cli(*args)["projects"][0]["status"], "candidate")
+        self.assertEqual(self.json_cli(*args, "--apply")["projects"][0]["status"], "pruned")
+        self.assertFalse(project.exists())
+
+    def test_prune_sticky_directory_requires_parent_or_child_ownership(self):
+        project = self.prune_fixture()
+        rdir = self.round(project, "round-001")
+        before = self.footprint(project)
+        args = ("prune", "--project", project.name, "--older-than-days", "0")
+        for directory in (rdir, project.parent):
+            with self.subTest(directory=directory.name):
+                directory.chmod(0o1700)
+                with mock.patch.object(os, "geteuid", return_value=os.geteuid() + 1):
+                    for options in ((), ("--apply",)):
+                        row = self.json_cli(*args, *options, expected=1)["projects"][0]
+                        self.assertEqual(row["status"], "blocked")
+                        self.assertIn("Sticky directory", row["reason"])
+                        self.assertEqual(self.footprint(project), before)
+                self.assertEqual(self.json_cli(*args)["projects"][0]["status"], "candidate")
+                directory.chmod(0o700)
+
+    def test_prune_immutable_and_append_flags(self):
+        for name, fallback in (("UF_IMMUTABLE", 2), ("UF_APPEND", 4)):
+            flag = getattr(stat, name, fallback)
+            with self.subTest(name=name), mock.patch.object(
+                bridge, "_PRUNE_IMMUTABLE_FLAGS", bridge._PRUNE_IMMUTABLE_FLAGS or flag,
+            ):
+                with self.assertRaisesRegex(PermissionError, "Immutable or append-only entry cannot be pruned: item"):
+                    bridge._check_prune_flags(mock.Mock(st_flags=flag), "item")
+
+    def test_prune_requires_settled_receipts_even_with_empty_inflight_index(self):
+        for case in ("queued", "intent", "orphan", "mismatch", "settled"):
+            with self.subTest(case=case):
+                project = self.prune_fixture(case)
+                phase = case if case in ("queued", "intent") else "finalized"
+                rdir = self.round(project, "round-001", phase=phase, date="1970-01-01T00:01:40Z")
+                if case == "orphan":
+                    (rdir / "dispatch.json").unlink()
+                elif case == "mismatch":
+                    result = rdir / "result.json"
+                    result.write_text(json.dumps({**self.read(result), "run_token": "different"}))
+                    (project / "rounds").rename(project / "archive")
+                for entry in project.rglob("*"):
+                    os.utime(entry, (100, 100))
+                before = self.footprint(project)
+                for options in ((), ("--apply",)):
+                    expected = 0 if case == "settled" else 1
+                    result = self.json_cli("prune", "--project", case, *options, expected=expected)
+                    if case == "settled":
+                        self.assertEqual(result["projects"][0]["status"], "pruned" if options else "candidate")
+                        if options:
+                            self.assertFalse(project.exists())
+                            continue
+                    else:
+                        self.assertEqual(result["projects"][0]["status"], "blocked")
+                        self.assertEqual(result["reclaimed_bytes"], 0)
+                    self.assertEqual(self.footprint(project), before)
+
+    def test_prune_checks_every_receipt_target_before_deleting_history(self):
+        for location in ("unindexed", "older", "archive"):
+            for field in ("thread_id", "turn_id"):
+                with self.subTest(location=location, field=field):
+                    name = f"{location}-{field}"
+                    latest = {"round_id": "round-002", "status": "task_complete"}
+                    project = self.prune_fixture(name, **({} if location == "unindexed" else {"last_round": latest}))
+                    old = self.round(project, "round-001")
+                    if location == "archive":
+                        (project / "rounds").rename(project / "archive")
+                        old = project / "archive" / old.name
+                    if location != "unindexed":
+                        self.round(project, "round-002")
+                    dispatch = old / "dispatch.json"
+                    result = old / "result.json"
+                    dispatch.write_text(json.dumps({**self.read(dispatch), "thread_id": "ours", "target_turn_id": "turn"}))
+                    matching = {**self.read(result), "thread_id": "ours", "turn_id": "turn"}
+                    result.write_text(json.dumps({**matching, field: "foreign"}))
+                    before = self.footprint(project)
+                    args = ("prune", "--project", name, "--older-than-days", "0")
+                    for options in ((), ("--apply",)):
+                        data = self.json_cli(*args, *options, expected=1)
+                        self.assertEqual(data["projects"][0]["status"], "blocked")
+                        self.assertEqual(data["reclaimed_bytes"], 0)
+                        self.assertEqual(self.footprint(project), before)
+                    result.write_text(json.dumps(matching))
+                    self.assertEqual(self.json_cli(*args)["projects"][0]["status"], "candidate")
+                    self.assertEqual(self.json_cli(*args, "--apply")["projects"][0]["status"], "pruned")
+                    self.assertFalse(project.exists())
+
+    def test_prune_state_relay_locks_and_migration(self):
+        self.prune_fixture("bound", bound=True, thread_id="thread-a")
+        self.prune_fixture("running", in_flight_rounds={"round-001": {"round_id": "round-001"}})
+        self.prune_fixture("launcher")
+        self.prune_fixture("target", desktop_relay={
+            "action": "create", "request_id": "a" * 32, "requested_at_ms": 0, "launcher_project": "launcher",
+            "launcher_thread_id": str(uuid.uuid4()), "codex_home": str(self.codex_home),
+            "launcher_round_id": "round-001", "project": "target",
+            "target": {"root": str(self.repo), "project_id": "fixture"},
+        })
+        args = ("prune", "--older-than-days", "0", "--apply")
+        rows = self.json_cli(*args, "--all")["projects"]
+        self.assertEqual([row["status"] for row in rows], ["skipped"] * 4)
+        self.assertIn("launcher", next(row["reason"] for row in rows if row["project"] == "launcher"))
+        project = self.prune_fixture()
+        for lock in (bridge.state_lock(self.root, "alpha"), bridge._namespace_lock(self.root)):
+            with lock:
+                self.assertEqual(self.json_cli(*args, "--project", "alpha", expected=1)["projects"][0]["status"], "busy")
+        (self.root / ".migrate-staging-fixture").mkdir()
+        self.assertEqual(self.json_cli(*args, "--project", "alpha", expected=1)["projects"][0]["status"], "blocked")
+        self.assertTrue(project.exists())
+
+    def test_prune_alias_and_linked_project_blocked(self):
+        project = self.prune_fixture()
+        link = project.parent / "linked"
+        link.symlink_to(project)
+        for name in ("ALPHA", link.name):
+            result = self.json_cli("prune", "--project", name, "--apply", "--older-than-days", "0", expected=1)
+            self.assertEqual(result["projects"][0]["status"], "blocked")
+            self.assertTrue(project.exists())
+
+    def test_prune_conservative_activity(self):
+        future = "2099-02-01T12:00:00.123456789Z"
+        for field in ("archived_at", "unbound_at", "bound_at", "updated_at", "last_round", "rounds", "archive",
+                      "unknown", "mtime", "old"):
+            with self.subTest(field=field):
+                data = {}
+                if field == "last_round":
+                    data["last_round"] = {"round_id": "round-001", "completed_at": future}
+                elif field == "unknown":
+                    data["updated_at"] = "invalid"
+                elif field.endswith("_at"):
+                    data[field] = future
+                project = self.prune_fixture(field, **data)
+                if field in ("rounds", "archive"):
+                    result = project / field / "round-001" / "result.json"
+                    result.parent.mkdir(parents=True)
+                    result.write_text(json.dumps({"completed_at": future}))
+                (project / "attachment").touch()
+                for entry in project.rglob("*"):
+                    if entry.name != "attachment" or field != "mtime":
+                        os.utime(entry, (1, 1))
+                row = self.json_cli("prune", "--project", field, "--apply")["projects"][0]
+                self.assertEqual(row["status"], "pruned" if field == "old" else "skipped")
+                self.assertEqual(project.exists(), field != "old")
+
+    def test_prune_rejects_unsafe_project_before_any_deletion(self):
+        outside = self.base / "other.md"
+        outside.write_text("outside")
+        for kind in ("symlink", "hardlink", "fifo", ".git", "plugin.json", "missing-lock", "implicit-bound"):
+            project = self.prune_fixture("test-" + kind)
+            bad = project / "nested" / "file.md"
+            bad.parent.mkdir()
+            if kind == "symlink":
+                bad.symlink_to(outside)
+            elif kind == "hardlink":
+                os.link(outside, bad)
+            elif kind == "fifo":
+                os.mkfifo(bad)
+            elif kind == "missing-lock":
+                (project / ".state.lock").unlink()
+            elif kind == "implicit-bound":
+                (project / "state.json").write_text(json.dumps({"project": project.name}))
+            else:
+                (bad.parent / kind).touch()
+            before = list(project.rglob("*"))
+            for options in ((), ("--apply",)):
+                row = self.json_cli("prune", "--project", project.name, "--older-than-days", "0", *options,
+                                    expected=1)["projects"][0]
+                self.assertEqual(row["status"], "blocked")
+                self.assertCountEqual(list(project.rglob("*")), before)
+        self.assertEqual(outside.read_text(), "outside")
+
+    def test_prune_hook_lock_sentinels_and_guard_boundaries(self):
+        directory = self.root / "hooks" / ".reviewer_loop_state"
+        directory.mkdir(parents=True, mode=0o700)
+        args = ("prune", "--include-hook-state", "--all")
+        state = directory / ("a" * 32 + ".json")
+        lock = state.with_suffix(".lock")
+        orphan = directory / ("b" * 32 + ".lock")
+        for file in (state, lock, orphan):
+            file.touch(mode=0o600)
+        state.write_text("{}")
+        os.utime(state, (1, 1))
+        self.assertEqual(self.json_cli(*args, "--apply")["hook_state"][0]["status"], "skipped")
+        os.utime(lock, (1, 1))
+        with lock.open() as sentinel:
+            fcntl.flock(sentinel, fcntl.LOCK_EX)
+            for options in ((), ("--apply",)):
+                self.assertEqual(self.json_cli(*args, *options, expected=1)["hook_state"][0]["status"], "busy")
+        before = self.footprint(self.root)
+        preview = self.json_cli(*args)
+        self.assertEqual(self.footprint(self.root), before)
+        self.assertEqual(preview["hook_state"][0]["status"], "candidate")
+        identity = lock.stat().st_ino
+        applied = self.json_cli(*args, "--apply")
+        self.assertEqual((applied["reclaimed_bytes"], applied["preserved_locks"]), (2, 2))
+        self.assertFalse(state.exists())
+        self.assertEqual(lock.stat().st_ino, identity)
+        self.assertTrue(orphan.is_file())
+
+    def test_prune_unsafe_hook_state(self):
+        directory = self.root / "hooks" / ".reviewer_loop_state"
+        directory.mkdir(parents=True, mode=0o700)
+        state = directory / ("a" * 32 + ".json")
+        lock = state.with_suffix(".lock")
+        state.touch(mode=0o600)
+        extra = self.base / "external"
+        extra.touch(mode=0o600)
+        for kind in ("missing", "wrong-mode", "symlink", "hardlink", "fifo", "state-mode", "dir-mode", "dir-link"):
+            with self.subTest(kind=kind):
+                lock.unlink(missing_ok=True)
+                if kind == "symlink":
+                    lock.symlink_to(extra)
+                elif kind == "hardlink":
+                    os.link(extra, lock)
+                elif kind == "fifo":
+                    os.mkfifo(lock)
+                elif kind != "missing":
+                    lock.touch(mode=0o600)
+                if kind == "wrong-mode":
+                    lock.chmod(0o644)
+                if kind == "state-mode":
+                    state.chmod(0o644)
+                if kind == "dir-mode":
+                    directory.chmod(0o755)
+                if kind == "dir-link":
+                    directory.symlink_to(directory.rename(self.base / "counters"))
+                result = self.json_cli("prune", "--all", "--include-hook-state", "--older-than-days", "0",
+                                       "--apply", expected=1)
+                self.assertTrue(any(row["status"] == "blocked" for row in result["hook_state"]))
+                self.assertTrue(state.exists())
+                self.assertEqual(os.path.lexists(lock), kind != "missing")
+                state.chmod(0o600)
+                directory.chmod(0o700)
 
     def test_gc_syncs_both_rename_parents_and_first_archive_link(self):
         project = self.bind()

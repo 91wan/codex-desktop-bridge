@@ -94,11 +94,19 @@ Automatic binding checks the new chat's UUID, Desktop provenance, exact working 
 
 After a timeout (exit 3), find the chat's UUID and repeat the original target and root options with `--attach-thread UUID --request-id REQUEST_ID --created-after REQUESTED_AT_MS`. If proof is insufficient, confirm the chat and directory in Desktop and use `bind --project PROJECT --thread UUID --repo PATH`.
 
+## Prune local runtime data
+
+`prune [--project NAME | --all] [--older-than-days DAYS] [--include-hook-state] [--apply] [--json]` previews by default. Applying requires an explicit scope. Only settled, unbound projects with no relay claims qualify. The retention period defaults to 14 days and accepts 0. Activity includes state and result timestamps and tree modification times. Hook state is global, so omit `--project` to include it. The bridge preserves all hook lock files.
+
+JSON lists `projects` and `hook_state` with `candidate`, `pruned`, `skipped`, `busy` or `blocked` status. `reclaimed_bytes` totals verified file sizes, projected during dry-run. Busy or blocked entries give exit 1. Applying permanently removes eligible local files, including archived rounds.
+
 ## Verify rollout storage
 
 `doctor --json` reports `plugin_version`, the root config's `default_model`, and the CLI selected for this invocation. `selected_cli_source` is `desktop_bundle`, `env`, `path`, or `null`. `selected_cli_version` is the parsed version including its prerelease suffix, or `null`. `ready_for.direct_self_archive` reports host, runtime, queue and catalog schema readiness.
 
 The `rollout` checks report scoped evidence from the selected CLI's isolated feature list and root configuration, a bounded sample of rollout paths, and the headers of local paginated history artifacts. Their IDs are `rollout_storage_features`, `compressed_rollout_artifacts`, and `paginated_thread_history`. These diagnostics leave `ready_for` and the doctor exit code unchanged.
+
+Archived compression and verified active plaintext twins are informational. Incomplete active scans and active compressed files without readable twins warn. With paginated artifacts, `paginated_with_plaintext` requires verified local storage, disabled storage features and readable plaintext rollouts for the latest 32 unarchived threads or all available if fewer. An empty sample warns.
 
 Single-project `status --json` reports `rollout_observation` for the bound thread. The object includes `backend`, `state`, `reason`, `detail`, and `hint`. It is `null` for an unbound project and for `status --all`. `rollout_exists` and `rollout_size_bytes` describe the recorded path. Active turn fields require readable plaintext.
 
@@ -203,7 +211,9 @@ Exit `0` covers completed scans, including reported receipt mismatches, verified
 
 A matched `task_complete` or `turn_complete` rollout event carrying a non-empty error settles the round as `task_error` with exit `8`. A matched `turn_aborted` settles with exit `4` and retains its abort reason. The bridge uses the abort's embedded error when present. A standalone error supplies attribution only before the matched abort in a verified same-generation window, with exact thread and turn IDs and an explicit `will_retry: false` or `willRetry: false`. Later retry, output, sampling, or an ambiguous turn invalidates that attribution. A standalone error leaves the turn unsettled.
 
-New receipts and standalone watch JSON always include `error_code`, `error_message`, `error_http_status`, `error_limit_kind`, and `error_additional_details`. Missing values are `null`. Code preserves the provider spelling. HTTP status requires an unambiguous JSON integer from 100 through 599. Classification is one of `spend_limit`, `rate_limit`, `usage_limit`, `session_budget`, `context_window`, `policy`, or `transport`. A bare HTTP 429 leaves classification unset. Additional details accept text in either wire casing. The bridge removes controls, redacts recognizable credentials, home paths, and email addresses, then caps the detail at 1,024 UTF-8 bytes. Human output summarizes the classification and a bounded single-line message.
+New receipts and standalone watch JSON always include `error_code`, `error_message`, `error_http_status`, `error_limit_kind`, and `error_additional_details`. Missing values are `null`. Code preserves the provider spelling. HTTP status requires an unambiguous JSON integer from 100 through 599. Classification is one of `auth`, `spend_limit`, `rate_limit`, `usage_limit`, `session_budget`, `context_window`, `policy`, or `transport`. A bare HTTP 429 leaves classification unset. Additional details accept text in either wire casing. The bridge removes controls, redacts recognizable credentials, home paths, and email addresses, then caps the detail at 1,024 UTF-8 bytes. Human output summarizes the classification and a bounded single-line message.
+
+Pause retries for `gateway_spend_limit_exceeded` until the gateway owner checks the budget. The `auth` category covers `daybreak_red_strong_session_required` and `strong_session_required` (re-authenticate with passkey/SSO) and `access_program_not_enabled` (verify eligibility and enablement). A generic `unauthorized` remains unclassified. An `active_turn_not_steerable` notification leaves the turn running and cannot explain a subsequent manual stop.
 
 `status --json` projects code, HTTP status, and classification from the matching last-round receipt. Both status modes withhold provider error contents in internal terminal and pending-abort checkpoints while preserving cursor and identity data. The local receipts retain the native message. For `task_error`, both delivery fields are `not_applicable`. The result still records whether the report exists and changed, along with its digest. See [turn-level recovery](recovery.md#recover-a-turn-level-error).
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.8.3] - 2026-12-21
+
+- Preview or delete old, settled unbound project directories with `prune`. Optional reviewer counter cleanup keeps every lock file.
+- Doctor distinguishes archived compression and active plaintext twins from compressed-only history. Paginated artifacts can pass when storage checks and recent plaintext rollouts are verified.
+- Recognize gateway spending limits, strong-session requirements and access-program errors. Failed steering no longer explains a later manual stop.
+- 新增 `prune`，可预览或删除已解绑、已收尾且超过保留期的项目目录。可选清理过期的 Reviewer 计数器，保留所有锁文件。
+- Doctor 区分归档压缩文件、仍有明文副本的活动记录和仅有压缩文件的记录。存储检查和近期明文记录均通过核验时，分页数据库可正常通过检查。
+- 识别网关消费限额、强会话认证和访问计划错误，避免将后续手动停止误归因于先前的转向失败。
+
 ## [2.8.2] - 2026-12-12
 
 - In Antigravity 2.40.0, hide the floating composer in the Defaults side pane and show the `swap_horiz` skill icon.

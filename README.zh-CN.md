@@ -59,7 +59,7 @@ git clone https://github.com/91wan/codex-desktop-bridge.git "$plugins_dir/codex-
 
 在 Antigravity 2.40.0+ 中，如果安装或升级到默认目录的插件已启用，`install.sh` 会自动请求热重载 `codex-desktop-bridge_defaults`。可用 `--no-refresh-mcp` 或 `CODEX_BRIDGE_NO_REFRESH_MCP=1` 跳过。自定义目录可用 `--refresh-mcp` 开启。热重载失败不影响安装。
 
-v2.8.2 安装器支持升级从 v2.0.0 到上一版本经核验的复制安装。降级前先核验并卸载 v2.8.2，再安装旧版。随附的 Hook 模板需要在 Codex 中由操作者手动启用。[可选 PreToolUse 模板](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md)
+v2.8.3 安装器支持升级从 v2.0.0 到上一版本经核验的复制安装。降级前先核验并卸载 v2.8.3，再安装旧版。随附的 Hook 模板需要在 Codex 中由操作者手动启用。[可选 PreToolUse 模板](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md)
 
 安装后检查运行条件。
 
@@ -161,6 +161,18 @@ Antigravity 会检查就绪状态，创建并绑定 Desktop 聊天、派发 Mark
     bridge unbind --project example-project
     bridge gc --project example-project --older-than-days 30
     ```
+
+### 清理本地项目
+
+`bridge.py prune` 默认只预览已解绑、已收尾且超过保留期的本地项目目录。保留期从最近一次活动算起，`--older-than-days` 默认 14 天，可设为 0。先检查预览结果，再用 `--apply` 配合 `--project NAME` 或 `--all` 永久删除目录及其中的任务、报告和归档轮次。此操作不删除 Desktop 聊天。
+
+```bash
+bridge prune --older-than-days 14 --json
+bridge prune --project example-project --older-than-days 14 --apply
+bridge prune --all --include-hook-state --json
+```
+
+`--include-hook-state` 同时检查全局 Reviewer 计数器，不能与 `--project` 合用。应用时只删除过期的计数文件，保留锁文件。
 
 ### 问题卡片
 

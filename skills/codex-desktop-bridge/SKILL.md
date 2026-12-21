@@ -12,7 +12,9 @@ metadata:
 
 Invoke the `bridge.py` in the same directory as this `SKILL.md`. Replace `<skill-dir>` with the path to that directory and use `python3 -B "<skill-dir>/bridge.py" ...` for each command. Start with `doctor` when checking readiness.
 
-With v2.3.0, use `doctor --json` for `selected_cli_source`, `selected_cli_version`, and rollout storage warnings. Use single-project `status --json` for `rollout_observation` before dispatch or recovery. When the verified result supplies them, report terminal error attribution and `token_usage` as observed evidence. The [Codex hook templates](templates/hooks/README.md) are optional operator-managed assets.
+Use `doctor --json` for `selected_cli_source`, `selected_cli_version`, and rollout storage warnings. Archived compression and active compressed files with readable plaintext twins are informational. Paginated history can pass with verified storage settings and a complete sample of recent active plaintext paths. Use single-project `status --json` for `rollout_observation` before dispatch or recovery. When the verified result supplies them, report terminal error attribution and `token_usage` as observed evidence. The [Codex hook templates](templates/hooks/README.md) are optional operator-managed assets.
+
+Preview settled unbound projects with `prune --older-than-days 14 --json`. Only with explicit deletion authority, add `--apply` and either `--project NAME` or `--all`. The global `--include-hook-state` option excludes project selection and preserves all locks.
 
 Use `open_codex_defaults` in Antigravity App to open the visual defaults panel. Use `profiles --json` to list and validate workflow profiles. Use `config show --json` to inspect launch, workflow, monitoring, and UI language settings. Use `models --json` to check the available models and reasoning efforts. Apply requested Bridge defaults with `config set` and remove overrides with `config unset`. Obtain explicit authorization to sync the selected Codex home with `--sync-codex-config`. The catalog queries are read-only RPCs. Codex startup can initialize its own files under that home.
 

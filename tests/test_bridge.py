@@ -1855,6 +1855,23 @@ class TestResultTiming(unittest.TestCase):
         self.assertNotIn("\n", result["note"])
         self.assertLess(len(result["note"]), 320)
 
+    def test_failed_steer_waits_for_the_real_terminal(self) -> None:
+        for tag in ("active_turn_not_steerable", "activeTurnNotSteerable", {"activeTurnNotSteerable": {"turnKind": "review"}}):
+            for terminal in ("turn_aborted", "task_complete"):
+                with self.subTest(tag=tag, terminal=terminal):
+                    state = bridge.TurnWatchState(target_turn_id="ours")
+                    bridge.process_rollout_object({"type": "event_msg", "payload": {
+                        "type": "error", "turnId": "ours", "willRetry": False, "error": {"codexErrorInfo": tag},
+                    }}, state)
+                    self.assertIsNone(state.terminal_status)
+                    bridge.process_rollout_object({"type": "event_msg", "payload": {
+                        "type": terminal, "turn_id": "ours",
+                    }}, state)
+                    result = self.summary(state)
+                    self.assertEqual((result["status"], result["error_code"]), (terminal, None))
+                    if terminal == "turn_aborted":
+                        self.assertIn("manual stop", result["note"])
+
     def test_manual_abort_note_requires_live_status_and_user_confirmation(self) -> None:
         state = bridge.TurnWatchState(target_turn_id="ours")
         bridge.process_rollout_object({
@@ -1897,7 +1914,9 @@ class TestResultTiming(unittest.TestCase):
 
     def test_granular_error_variants_strict_http_and_redaction(self) -> None:
         cases = {
-            "spend_limit": ("apiKeySpendLimitExceeded", "projectSpendLimitExceeded", "organizationSpendLimitExceeded", "spend_limit"),
+            "spend_limit": ("apiKeySpendLimitExceeded", "projectSpendLimitExceeded", "organizationSpendLimitExceeded",
+                            "gatewaySpendLimitExceeded", "spend_limit"),
+            "auth": ("daybreakRedStrongSessionRequired", "strongSessionRequired", "accessProgramNotEnabled"),
             "rate_limit": ("rateLimitExceeded", "rate_limit", "slow_down"),
             "usage_limit": ("usageLimitExceeded", "usage_limit", "insufficient_quota"),
             "session_budget": ("sessionBudgetExceeded",),
