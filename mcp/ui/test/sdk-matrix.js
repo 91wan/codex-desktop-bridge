@@ -108,7 +108,7 @@ async function fixture(label, offline = false) {
   });
   try {
     await client.connect(transport);
-    assert.equal(client.getServerVersion().version, "2.8.4");
+    assert.equal(client.getServerVersion().version, "2.8.5");
     const { tools } = await client.listTools();
     assert.equal(tools.length, 4);
     for (const tool of tools) {
@@ -420,7 +420,7 @@ try {
     let upgraded = false;
     const stale = { ...live, call: (params) => upgraded && params.name === "app_get_defaults"
       ? { isError: true, content: [{ type: "text", text: "Restart required" }],
-        structuredContent: { defaults_status: "server_restart_required", running_version: "2.8.4", disk_version: "9.0.0" } }
+        structuredContent: { defaults_status: "server_restart_required", running_version: "2.8.5", disk_version: "9.0.0" } }
       : live.call(params) };
     await openView(stale, 320, "light", "en-US", async ({ frame, calls }) => {
       upgraded = true;

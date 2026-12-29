@@ -87,7 +87,7 @@ try:
 except ImportError:  # Python 3.10
     tomllib = None
 
-BRIDGE_VERSION = "2.8.4"
+BRIDGE_VERSION = "2.8.5"
 SIDEBAR_BADGE_RUNNING = "🟢 "
 SIDEBAR_BADGE_ERROR = "🔴 "
 SIDEBAR_BADGE_QUESTION = "🟡 "
@@ -12800,10 +12800,10 @@ def _status_direct_archive(root: Path, state: dict[str, Any], codex_home_arg: Op
 
     project, thread = state["project"], state["thread_id"]
     target = DesktopTarget(_canonical_desktop_path(state.get("repo_path")) or "")
-    deadline = time.monotonic() + 0.5
     with _binding_command_lock(root, project, shared=True):
         if _binding_slot(root, project, home, target, thread) != state:
             raise DesktopTaskError("binding_mismatch", "The binding changed during status.")
+        deadline = time.monotonic() + _RECONCILE_SECONDS
         expected_state, row = _direct_archive_preflight(root, home, state, deadline)
         if row.archived == 1:
             _direct_idle(home, thread)

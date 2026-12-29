@@ -14,7 +14,7 @@ import time
 import unicodedata
 
 
-VERSION = "2.8.4"
+VERSION = "2.8.5"
 SERVER_PY = Path(__file__).resolve()
 APP_DIR = SERVER_PY.parent
 PLUGIN_JSON = APP_DIR.parent / "plugin.json"

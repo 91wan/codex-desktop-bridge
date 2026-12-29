@@ -59,7 +59,7 @@ git clone https://github.com/91wan/codex-desktop-bridge.git "$plugins_dir/codex-
 
 在 Antigravity 2.40.0+ 中，如果安装或升级到默认目录的插件已启用，`install.sh` 会自动请求热重载 `codex-desktop-bridge_defaults`。可用 `--no-refresh-mcp` 或 `CODEX_BRIDGE_NO_REFRESH_MCP=1` 跳过。自定义目录可用 `--refresh-mcp` 开启。热重载失败不影响安装。
 
-v2.8.4 安装器支持升级从 v2.0.0 到上一版本经核验的复制安装。降级前先核验并卸载 v2.8.4，再安装旧版。随附的 Hook 模板需要在 Codex 中由操作者手动启用。[可选 PreToolUse 模板](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md)
+v2.8.5 安装器支持升级从 v2.0.0 到上一版本经核验的复制安装。降级前先核验并卸载 v2.8.5，再安装旧版。随附的 Hook 模板需要在 Codex 中由操作者手动启用。[可选 PreToolUse 模板](https://github.com/91wan/codex-desktop-bridge/blob/main/skills/codex-desktop-bridge/templates/hooks/README.md)
 
 安装后检查运行条件。
 
@@ -71,7 +71,7 @@ bridge doctor
 
 脚本可使用 `bridge doctor --json` 获取本地只读诊断结果。根据提示处理缺少的前置条件。也可在源码目录运行 `python3 -m pip install .`，在当前 Python 环境安装 `codex-desktop-bridge` 命令。
 
-Codex 可能会压缩连续七天没有活动的会话。v2.8.4 的 `status --project NAME --json` 和 `archive --project NAME --direct` 可只读核验 `.jsonl.zst` 历史，无需先恢复明文文件。直接归档要求会话空闲。派单或实时监控前，请在 Codex Desktop 打开或继续该会话，让客户端恢复明文记录。
+Codex 可能会压缩连续七天没有活动的会话。v2.8.5 的 `status --project NAME --json` 和 `archive --project NAME --direct` 可只读核验 `.jsonl.zst` 历史，无需先恢复明文文件。直接归档要求会话空闲。派单或实时监控前，请在 Codex Desktop 打开或继续该会话，让客户端恢复明文记录。
 
 从 v2.3.0 起，`doctor --json` 会给出选用的 CLI 来源和版本，并提示压缩或分页历史。`status --json` 会显示已绑定的 rollout 是否可观测。新轮次结果可包含终态错误归因及从日志观测到的 token 用量。参见 [v2.3.0 发行说明](https://github.com/91wan/codex-desktop-bridge/blob/main/CHANGELOG.md#v230)。
 

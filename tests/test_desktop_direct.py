@@ -39,7 +39,7 @@ def virtual_clock(on_advance=None):
     with mock.patch.object(bridge, "time", wraps=time) as clock:
         clock.monotonic.side_effect = lambda: elapsed
         clock.sleep.side_effect = advance
-        yield
+        yield advance
 
 
 FAKE_CLI = r'''
@@ -2103,6 +2103,38 @@ class DesktopDirectTests(unittest.TestCase):
             archived = Path(self.get_field("rollout_path"))
             self.assertEqual(archived.with_suffix(".jsonl.zst").read_bytes(), _zstd_frame(idle))
             self.assertFalse(archived.exists() or original.exists() or self.state()["bound"])
+
+    def test_zstd_status_direct_archive_preflight_budget(self):
+        self.use_paginated_history()
+        self.seed_bound_chat()
+        original = Path(self.get_field("rollout_path"))
+        original.with_suffix(".jsonl.zst").write_bytes(_zstd_frame(original.read_bytes()))
+        original.unlink()
+
+        def delay(name, seconds):
+            real = getattr(bridge, name)
+
+            def delayed(*args, **kwargs):
+                advance(seconds)
+                return real(*args, **kwargs)
+
+            return mock.patch.object(bridge, name, delayed)
+
+        # Lock and slot time precede the budget. The catalog lookup and turn scan share it.
+        budget = bridge._RECONCILE_SECONDS
+        for lookup, scan, eligible in ((0.25, 0.5, True), (budget - 1.5, 1.25, True), (budget - 1.5, 1.75, False)):
+            with (self.subTest(lookup=lookup, scan=scan), virtual_clock() as advance,
+                  mock.patch.object(bridge, "_zstd_command", return_value=_RAW_DECODER),
+                  delay("_binding_command_lock", 0.25), delay("_binding_slot", 0.375),
+                  delay("_direct_archive_binding_row", lookup), delay("_compressed_turns", scan)):
+                result = self.invoke("status", "--project", "target", "--json")
+                self.assertEqual(result.rc, 0, result.error)
+                status = result.json
+                self.assertEqual(status["rollout_observation"]["state"], "compressed_readonly")
+                self.assertEqual(status["active_turn_count"], 0)
+                self.assertIs(status["direct_archive_eligible"], eligible, status["direct_archive_block_reason"])
+                self.assertEqual(status["direct_archive_path"], "app_server" if eligible else None)
+                self.assertEqual(status["direct_archive_block_reason"], None if eligible else "rollout_compressed_only")
 
     def test_zstd_direct_archive_rejects_bad_or_unsafe_sources(self):
         thread = self.seed_bound_chat()

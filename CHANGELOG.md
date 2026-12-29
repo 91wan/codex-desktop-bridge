@@ -1,5 +1,10 @@
 # Changelog
 
+## [2.8.5] - 2026-12-29
+
+- Start the five-second direct archive preflight budget in `status --json` after verifying the binding. Slow binding checks no longer cause false rejections of idle `.jsonl.zst` chats.
+- `status --json` 在核验绑定后才开始计算直接归档预检的 5 秒时限，避免因绑定检查耗时较长而将空闲的 `.jsonl.zst` 会话误判为不可归档。
+
 ## [2.8.4] - 2026-12-29
 
 - Read verified `.jsonl.zst` snapshots for single-project status, idle direct archive and settled receipt audits. Dispatch, live watch and launcher relays still require plaintext.
