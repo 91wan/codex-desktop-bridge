@@ -18,6 +18,7 @@ import unittest
 from unittest import mock
 
 from _loader import BRIDGE, PACKAGE_DIR, ROOT, bridge
+from test_bridge import _RAW_DECODER, _zstd_frame
 import test_watch_live as live
 
 
@@ -522,6 +523,60 @@ print("Queued message aaaa for thread " + thread + ".")
         result = self.result(self.watch("--resume-inflight", "--round-id", "round-001"))
         self.assertEqual((result["status"], result["turn_id"]), ("task_complete", TURN))
         self.assertNotIn("round-001", json.loads(self.state_file.read_bytes())["in_flight_rounds"])
+
+    def test_zstd_settled_question_explicit_abort_audit(self):
+        self.check_compressed_abort_audit(TURN)
+
+    def test_zstd_settled_question_anonymous_abort_audit(self):
+        self.check_compressed_abort_audit(None)
+
+    def check_compressed_abort_audit(self, turn):
+        records = [function_call(), completion()]
+        self.queue_script(f"""
+begin({TURN!r})
+item({TURN!r}, payload)
+with rollout.open("a") as stream:
+    for row in {records!r}:
+        stream.write(json.dumps(row) + "\\n")
+print("Queued message aaaa for thread " + thread + ".")
+""")
+        self.assertEqual(self.result(self.dispatch("--timeout", "3"), 9)["turn_id"], TURN)
+        self.append(event("turn_aborted", turn))
+        audit = ("reconcile", "--project", "fixture")
+        self.assertEqual(self.run_inprocess(*audit, "--apply")["rounds"][0]["status"], "settled")
+        self.assertEqual(self.run_inprocess(*audit)["rounds"], [])
+        dispatch = self.round_dir / "dispatch.json"
+        original = dispatch.read_bytes()
+        result = self.round_dir / "result.json"
+        receipt = result.read_bytes()
+        raw = self.rollout.read_bytes()
+        source = self.rollout.with_suffix(".jsonl.zst")
+        source.write_bytes(_zstd_frame(raw))
+        self.rollout.unlink()
+        archive = self.home / "archived_sessions" / source.name
+        archive.parent.mkdir()
+        with mock.patch.object(bridge, "_zstd_command", return_value=_RAW_DECODER):
+            for path in (source, archive):
+                if path == archive:
+                    source.rename(archive)
+                with self.subTest(store=path.parent.name):
+                    self.assertEqual(self.run_inprocess(*audit)["rounds"], [])
+                    self.assertEqual(self.run_inprocess(*audit, "--apply")["rounds"], [])
+                    self.assertEqual(dispatch.read_bytes(), original)
+                    self.assertEqual(result.read_bytes(), receipt)
+            for record, field in (("fingerprint", "dev"), ("terminal_observation_v1", "ino"),
+                                  ("terminal_observation_v1", "range_sha256")):
+                changed = json.loads(original)
+                evidence = changed["checkpoint"][record]
+                evidence[field] = "0" * 64 if field == "range_sha256" else evidence[field] + 1
+                dispatch.write_text(json.dumps(changed))
+                self.assertEqual(self.run_inprocess(*audit, rc=1)["rounds"][0]["status"], "unverifiable")
+            dispatch.write_bytes(original)
+            altered = raw.replace(b"Choose?", b"Change?")
+            self.assertNotEqual(altered, raw)
+            archive.write_bytes(_zstd_frame(altered))
+            self.assertEqual(self.run_inprocess(*audit, rc=1)["rounds"][0]["status"], "unverifiable")
+            self.assertEqual(result.read_bytes(), receipt)
 
     def test_checkpoint_preserves_competing_anonymous_opening_and_abort_ownership(self):
         records = [function_call(), completion(), event("task_started", None)]

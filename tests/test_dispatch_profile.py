@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from _loader import PACKAGE_DIR, bridge
-from test_bridge import _add_subagent, _seed_queue_db, _seed_state_db, _seed_subagent_schema
+from test_bridge import _RAW_DECODER, _zstd_frame, _add_subagent, _seed_queue_db, _seed_state_db, _seed_subagent_schema
 
 
 def profile_record(name, text):
@@ -1227,6 +1227,32 @@ class DispatchProfileTests(unittest.TestCase):
         self.assertEqual(self.receipt_read(self.state)["rollout_path"], before["rollout_path"])
         actual = self.json_ok(self.live("--task-text", "Read-only plan"))
         self.assertEqual(actual["dispatch"]["rollout_path"], str(fallback))
+
+    def test_zstd_status_reads_telemetry_but_dispatch_requires_plaintext(self):
+        database = self.codex / "state_5.sqlite"
+        with contextlib.closing(sqlite3.connect(database)) as conn, conn:
+            _seed_subagent_schema(conn)
+            _add_subagent(conn, self.codex, self.tid, None, None, native_path="/root/reviewer-1")
+        twin = self.rollout.with_suffix(".jsonl.zst")
+        twin.write_bytes(_zstd_frame(self.rollout.read_bytes()))
+        self.rollout.unlink()
+        with mock.patch.object(bridge, "_zstd_command", return_value=_RAW_DECODER) as decoder:
+            result = bridge._status_summary(json.loads(self.state.read_bytes()), str(self.codex), live=True,
+                                            root=self.runtime)
+            self.assertEqual(result["rollout_observation"]["state"], "compressed_readonly")
+            self.assertEqual(result["subagent_telemetry"]["role_counts"]["reviewer"], 1)
+            with contextlib.closing(sqlite3.connect(database)) as conn, conn:
+                conn.execute("UPDATE threads SET rollout_path=? WHERE id=?", (str(self.rollout.with_name("other.jsonl")), self.tid))
+            conflict = bridge._status_summary(json.loads(self.state.read_bytes()), str(self.codex), live=True)
+            self.assertIsNone(conflict["rollout_observation"]["backend"])
+            decoder.assert_called_once()
+        for options in (("--dry-run",), ("--no-wait",), ()):
+            failure = self.assert_readonly_rejection("dispatch", "--task-text", "Fixture", "--json", *options)
+            self.assertEqual(failure.rc, 1)
+            body = json.loads(failure.stdout)
+            self.assertEqual(body["reason"], "rollout_compressed_only")
+            self.assertIn("7 days", body["hint"])
+            self.assertIn("archive --direct", body["hint"])
 
     def test_rollout_format_is_checked_before_preview_and_every_dispatch_variant(self):
         twin = self.rollout.with_suffix(".jsonl.zst")

@@ -27,6 +27,24 @@ from urllib.parse import unquote, urlsplit
 from _loader import bridge, invoke_bridge
 
 
+def _zstd_frame(data: bytes) -> bytes:
+    """A single-segment frame with a four-byte size and one final raw block."""
+    assert len(data) <= 131072
+    return (bytes.fromhex("28b52ffda0") + len(data).to_bytes(4, "little")
+            + (len(data) * 8 + 1).to_bytes(3, "little") + data)
+
+
+_RAW_DECODER = [sys.executable, "-I", "-B", "-c", """
+import sys
+data = sys.stdin.buffer.read()
+size = len(data) - 12
+assert data[:5] == bytes.fromhex('28b52ffda0')
+assert size == int.from_bytes(data[5:9], 'little')
+assert size * 8 + 1 == int.from_bytes(data[9:12], 'little')
+sys.stdout.buffer.write(data[12:])
+"""]
+
+
 def _seed_queue_db(codex_home: Path, rows: list[tuple[str, str, str, int]]) -> Path:
     qdb = codex_home / "queue_1.sqlite"
     conn = sqlite3.connect(qdb)
@@ -2364,6 +2382,71 @@ class TestConcurrentRoundRecovery(unittest.TestCase):
         self.assertEqual(self.watch("--reverify-report"), 0)
         self.assertEqual(self.read_receipt("result.json")["token_usage"]["totals"]["total_tokens"], 3)
 
+    def test_zstd_watch_never_decodes_a_valid_snapshot(self):
+        self.dispatch()
+        self.log.with_suffix(".jsonl.zst").write_bytes(_zstd_frame(self.log.read_bytes()))
+        self.log.unlink()
+        for mode in ((), ("--attach-active",), ("--resume-inflight", "--round-id", "round-001")):
+            out = io.StringIO()
+            with (mock.patch.object(bridge, "_zstd_command", side_effect=AssertionError("live decoder")),
+                  contextlib.redirect_stdout(out)):
+                self.assertEqual(self.cli("watch", *mode, "--timeout", "0", "--json"), 1)
+            error = json.loads(out.getvalue())
+            self.assertEqual(error["reason"], "rollout_compressed_only")
+            self.assertIn("7 days", error["hint"])
+
+    def test_zstd_watch_decoder_limits_identity_and_real_backend_when_available(self):
+        original = self.log.read_bytes()
+        source = self.log.with_suffix(".jsonl.zst")
+        source.write_bytes(_zstd_frame(original))
+        self.log.unlink()
+
+        def read():
+            return bridge._open_compressed_rollout(self.home, self.log, "thread-a", time.monotonic() + 3)
+
+        commands = [_RAW_DECODER]
+        try:
+            real = bridge._zstd_command()
+        except bridge._RolloutFormatError:
+            pass
+        else:
+            commands.append(real)
+            if real[0] != sys.executable:
+                self.assertEqual(real[1:], ["-dc"])
+        for cmd in commands:
+            with mock.patch.object(bridge, "_zstd_command", return_value=cmd):
+                with read() as (fd, size):
+                    self.assertEqual(os.fstat(fd).st_nlink, 0)
+                    self.assertEqual(os.pread(fd, size, 0), original)
+                source.write_bytes(_zstd_frame(original)[:-1])
+                with self.assertRaises(bridge._RolloutFormatError), read():
+                    self.fail("truncated stream admitted")
+                source.write_bytes(_zstd_frame(original))
+                with self.assertRaises(bridge._RolloutFormatError), read():
+                    source.rename(source.with_suffix(".previous"))
+                    source.write_bytes(_zstd_frame(original))
+                with self.assertRaises(bridge._RolloutFormatError), read():
+                    self.log.write_bytes(original)
+                self.log.unlink()
+
+        launch = subprocess.Popen
+        children = []
+
+        def start(argv, **kwargs):
+            self.assertEqual(bridge._file_identity(os.fstat(kwargs["stdin"])), bridge._file_identity(source.stat()))
+            children.append(launch(argv, **kwargs))
+            return children[-1]
+
+        for body in ("import time; time.sleep(30)", "import os,time; os.close(1); time.sleep(30)",
+                     "import os,time; os.write(1,b'x'*4096); time.sleep(30)", "raise SystemExit(2)"):
+            with (mock.patch.object(bridge, "_zstd_command", return_value=[sys.executable, "-I", "-c", body]),
+                  mock.patch.object(bridge.subprocess, "Popen", side_effect=start),
+                  mock.patch.object(bridge, "_RECONCILE_SECONDS", 0.25),
+                  mock.patch.object(bridge, "_RECONCILE_ROLLOUT_BYTES", 1024),
+                  self.assertRaises(bridge._RolloutFormatError), read()):
+                self.fail("unsafe decoder admitted")
+            self.assertIsNotNone(children[-1].returncode)
+
     def test_watch_format_errors_preserve_inflight_receipts_and_bulk_status_skips_history(self) -> None:
         token = self.dispatch()
         self.log.rename(self.log.with_suffix(".jsonl.zst"))
@@ -3900,6 +3983,38 @@ class TestReconcile(unittest.TestCase):
         result_path = rdir / "result.json"
         bridge._write_json_atomic(result_path, result)
         return result_path
+
+    def test_zstd_reconcile_never_applies_inflight_compressed_proof(self):
+        self.dispatch("active")
+        source = self.log.with_suffix(".jsonl.zst")
+        source.write_bytes(_zstd_frame(self.log.read_bytes()))
+        self.log.unlink()
+        before = self.image()
+        with mock.patch.object(bridge, "_zstd_command", side_effect=AssertionError("inflight decoder")):
+            row = self.reconcile("--apply", expected=1)["active"]
+        self.assertEqual(row["reason"], "rollout_compressed_only")
+        self.assertEqual(self.image(), before)
+
+    def test_zstd_reconcile_only_audits_settled_receipts(self):
+        self.legacy_receipt("done", "ours")
+        self.append(self.event("turn_aborted", "ours", reason="Cancelled"))
+        source = self.log.with_suffix(".jsonl.zst")
+        source.write_bytes(_zstd_frame(self.log.read_bytes()))
+        self.log.unlink()
+        with mock.patch.object(bridge, "_zstd_command", return_value=_RAW_DECODER):
+            before = self.image()
+            row = self.reconcile()["done"]
+            self.assertEqual((row["status"], row["observed_status"]), ("mismatch", "turn_aborted"))
+            self.assertEqual(self.reconcile("--apply")["done"], row)
+            self.assertEqual(self.image(), before)
+            rc, _, _ = self.cli("watch", "--resume-inflight", "--round-id", "done", "--reverify-report")
+            self.assertEqual(rc, 1)
+            archive = self.home / "archived_sessions" / source.name
+            archive.parent.mkdir()
+            source.rename(archive)
+            self.assertEqual(self.reconcile()["done"]["rollout_path"], str(archive))
+            source.write_bytes(archive.read_bytes())
+            self.assertEqual(self.reconcile(expected=1)["done"]["status"], "unverifiable")
 
     def test_reverify_and_audit_exact_receipts_across_active_and_archived_sessions(self):
         archived_thread = str(uuid.uuid4())

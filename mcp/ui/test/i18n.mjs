@@ -49,6 +49,8 @@ test("summary terms are compact and separate from the full form and share labels
   assert.deepEqual(headings.map(([, , label]) => label), ["Model", "Effort", "Profile", "Timeout"]);
   assert.deepEqual(fields.map((field) => messages.en["summary_" + field]), ["Model", "Effort", "Profile", "Timeout"]);
   const chinese = messages["zh-CN"];
+  assert.equal(messages.en.shareDescription, "Snapshot of the current Codex Bridge defaults.");
+  assert.equal(chinese.shareDescription, "当前生效的 Codex Bridge 默认设置快照。");
   assert.deepEqual(fields.map((field) => chinese["summary_" + field]), ["模型", "推理强度", "工作流", "监控超时"]);
   assert.equal(messages.en.default_profile, "Workflow profile");
   assert.equal(chinese.default_profile, "工作流配置");

@@ -5,7 +5,7 @@ import { z } from "zod";
 
 import { formatDuration, resolveLocale, translate } from "./i18n.js";
 
-const appVersion = "2.8.3";
+const appVersion = "2.8.4";
 const app = new App({ name: "Codex Bridge Defaults", version: appVersion });
 const toggleAuxPaneSchema = z.object({ isError: z.boolean().optional() }).passthrough();
 const byId = (id) => document.getElementById(id);
@@ -843,7 +843,7 @@ byId("share").addEventListener("click", async () => {
     try {
       await app.updateModelContext({
         content: [{ type: "text", text: [t("shareTitle"), ...summary].join("\n"),
-          _meta: { "com.google.antigravity/ui": { label: t("title") } } }],
+          _meta: { "com.google.antigravity/ui": { label: t("title"), description: t("shareDescription") } } }],
       });
       showStatus("shared");
     } catch {

@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.8.4] - 2026-12-29
+
+- Read verified `.jsonl.zst` snapshots for single-project status, idle direct archive and settled receipt audits. Dispatch, live watch and launcher relays still require plaintext.
+- Doctor uses one catalog snapshot to distinguish seven-day cold compression from recent compressed-only or missing history.
+- Add tool annotations and bilingual shared-summary descriptions for Antigravity 2.43.
+- Scan relay claims once per `prune --all` batch. Applying holds the namespace lock through deletion.
+- 单项目状态查询、空闲会话直接归档和已结算回执核验可只读访问经验证的 `.jsonl.zst` 快照。派单、实时监控和中转仍要求明文。
+- Doctor 复用同一份数据库快照，区分七天未活动的冷压缩、近期仅有压缩文件和历史缺失。
+- 适配 Antigravity 2.43，增加工具注解和分享摘要的中英文说明。
+- `prune --all` 每批只扫描一次中转关系，执行清理时持续持有命名空间锁，直至删除结束。
+
 ## [2.8.3] - 2026-12-21
 
 - Preview or delete old, settled unbound project directories with `prune`. Optional reviewer counter cleanup keeps every lock file.

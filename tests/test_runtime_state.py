@@ -988,6 +988,47 @@ class RuntimeStateTests(unittest.TestCase):
         self.assertEqual(self.json_cli(*args, "--project", "alpha", expected=1)["projects"][0]["status"], "blocked")
         self.assertTrue(project.exists())
 
+    def test_prune_all_linear_state_reads_and_exclusive_relay_scan(self):
+        names = [f"entry-{n}" for n in range(24)]
+        for name in names:
+            self.prune_fixture(name)
+        args = ("prune", "--all", "--older-than-days", "0")
+        before = self.footprint(self.root)
+        remove = bridge._prune_rmdir
+
+        def under_namespace(*params):
+            with self.assertRaises(BlockingIOError), bridge._namespace_lock(self.root, nonblocking=True):
+                self.fail("relay writer entered during prune")
+            return remove(*params)
+
+        for options in ((), ("--apply",)):
+            with (mock.patch.object(bridge, "_namespace_states", wraps=bridge._namespace_states) as scans,
+                  mock.patch.object(bridge, "_read_state_unlocked", wraps=bridge._read_state_unlocked) as reads,
+                  mock.patch.object(bridge, "_prune_rmdir", side_effect=under_namespace)):
+                rows = self.json_cli(*args, *options)["projects"]
+                self.assertEqual([row["status"] for row in rows], ["pruned" if options else "candidate"] * len(names))
+                self.assertEqual(scans.call_count, 1)
+                self.assertLessEqual(reads.call_count, 3 * len(names))
+                if not options:
+                    self.assertEqual(self.footprint(self.root), before)
+
+    def test_prune_all_namespace_busy_and_corrupt_sibling_block_the_batch(self):
+        args = ("prune", "--all", "--older-than-days", "0", "--include-hook-state")
+        with bridge._namespace_lock(self.root), mock.patch.object(bridge, "_prune_hooks") as hooks:
+            self.assertEqual(self.json_cli(*args, "--apply", expected=1)["projects"][0]["status"], "busy")
+            hooks.assert_not_called()
+        first = self.prune_fixture("alpha")
+        last = self.prune_fixture("zulu")
+        with bridge._namespace_lock(self.root), mock.patch.object(bridge, "_prune_hooks") as hooks:
+            rows = self.json_cli(*args, "--apply", expected=1)["projects"]
+            self.assertEqual([row["status"] for row in rows], ["busy"] * 2)
+            hooks.assert_not_called()
+        (last / "state.json").write_text("{")
+        for options in ((), ("--apply",)):
+            rows = self.json_cli(*args, *options, expected=1)["projects"]
+            self.assertEqual([row["status"] for row in rows], ["blocked"] * 2)
+            self.assertTrue(first.exists())
+
     def test_prune_alias_and_linked_project_blocked(self):
         project = self.prune_fixture()
         link = project.parent / "linked"

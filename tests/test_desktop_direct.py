@@ -20,7 +20,7 @@ from unittest import mock
 from xml.sax.saxutils import escape
 
 from _loader import bridge
-from test_bridge import _seed_queue_db
+from test_bridge import _RAW_DECODER, _seed_queue_db, _zstd_frame
 
 
 DIRECT_SERVER_ARGS = ["--disable", "plugins", "app-server", "--stdio"]
@@ -287,7 +287,10 @@ for line in sys.stdin:
                     if options.get("archive_catalog") == "original":
                         path = home / "archived_sessions" / old.name
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    old.rename(path)
+                    if options.get("compressed_archive"):
+                        old.with_suffix(".jsonl.zst").rename(path.with_suffix(".jsonl.zst"))
+                    else:
+                        old.rename(path)
                     database_path = old if options.get("archive_catalog") == "original" else path
                     connection.execute("UPDATE threads SET archived=1, rollout_path=? WHERE id=?", (str(database_path), current))
         if options.get("archive_lost_ack"):
@@ -2022,6 +2025,110 @@ class DesktopDirectTests(unittest.TestCase):
         self.assertFalse(self.calls)
         self.receipt(self.new(), 1, "rejected", "binding_conflict")
         self.assertEqual(self.methods().count("thread/start"), 1)
+
+    def test_namespace_metadata_does_not_block_plain_direct_archive(self):
+        self.check_archive_with_metadata(compressed=False)
+
+    def test_namespace_metadata_does_not_block_zstd_direct_archive(self):
+        self.check_archive_with_metadata(compressed=True)
+
+    def check_archive_with_metadata(self, *, compressed):
+        self.use_paginated_history()
+        self.seed_bound_chat()
+        projects = self.runtime / "projects"
+        metadata = projects / ".DS_Store"
+        metadata.write_bytes(b"\0\0\0\1Bud1")
+        if compressed:
+            path = Path(self.get_field("rollout_path"))
+            path.with_suffix(".jsonl.zst").write_bytes(_zstd_frame(path.read_bytes()))
+            path.unlink()
+            self.options["compressed_archive"] = True
+        with mock.patch.object(bridge, "_zstd_command", return_value=_RAW_DECODER):
+            status = self.invoke("status", "--project", "target", "--json").json
+            self.assertTrue(status["direct_archive_eligible"], status["direct_archive_block_reason"])
+            alias = projects / "unsafe"
+            alias.symlink_to(self.slot.parent)
+            with self.assertRaises(ValueError):
+                list(bridge._namespace_states(self.runtime))
+            alias.unlink()
+            self.receipt(self.archive(), 0, "archived")
+        self.assertEqual(metadata.read_bytes(), b"\0\0\0\1Bud1")
+
+    def test_zstd_status_active_questions_and_idle_direct_archive_relocation(self):
+        self.use_paginated_history()
+        self.seed_bound_chat()
+        original = Path(self.get_field("rollout_path"))
+        source = original.with_suffix(".jsonl.zst")
+        idle = original.read_bytes()
+        original.unlink()
+        started = self.archive_event("task_started", "live", client_turn_id="client",
+                                     turn_attribution={"turn_trigger": "user"})
+        started["timestamp"] = "2026-01-01T01:02:03Z"
+        call = {"type": "response_item", "payload": {"type": "function_call", "name": "request_user_input_async",
+                "call_id": "ask", "arguments": json.dumps({"questions": [{"title": "Choose?", "options": ["A", "B"]}]})}}
+        completed = self.archive_event("item_completed", "live", item={"type": "AgentMessage", "id": "ask",
+                                                                      "delivery": "async"})
+        source.write_bytes(_zstd_frame(idle + b"".join((json.dumps(obj) + "\n").encode()
+                                                       for obj in (started, call, completed))))
+
+        def status():
+            result = self.invoke("status", "--project", "target", "--json")
+            self.assertEqual(result.rc, 0, result.error)
+            observation = result.json["rollout_observation"]
+            self.assertEqual((observation["backend"], observation["state"], observation["reason"]),
+                             ("zstd_jsonl", "compressed_readonly", None))
+            return result.json
+
+        with mock.patch.object(bridge, "_zstd_command", return_value=_RAW_DECODER):
+            active = status()
+            self.assertEqual(active["active_turn_count"], 1)
+            self.assertEqual(active["active_turn_id"], "live")
+            self.assertEqual(active["active_client_turn_id"], "client")
+            self.assertEqual(active["active_turn_trigger"], "user")
+            self.assertTrue(active["active_turn_started_at"])
+            self.assertEqual(active["pending_questions"][0]["call_id"], "ask")
+            self.assertEqual(active["direct_archive_block_reason"], "turn_in_progress")
+            self.receipt(self.archive(), 1, "rejected", "turn_in_progress")
+            source.write_bytes(_zstd_frame(idle))
+            self.writer = "active"
+            self.receipt(self.archive(), 1, "rejected", "rollout_compressed_only")
+            self.writer = "idle"
+            ready = status()
+            self.assertEqual(ready["active_turn_count"], 0)
+            self.assertEqual(ready["pending_questions"], [])
+            self.assertTrue(ready["direct_archive_eligible"])
+            self.assertEqual(ready["direct_archive_path"], "app_server")
+            self.options["compressed_archive"] = True
+            self.receipt(self.archive(), 0, "archived")
+            archived = Path(self.get_field("rollout_path"))
+            self.assertEqual(archived.with_suffix(".jsonl.zst").read_bytes(), _zstd_frame(idle))
+            self.assertFalse(archived.exists() or original.exists() or self.state()["bound"])
+
+    def test_zstd_direct_archive_rejects_bad_or_unsafe_sources(self):
+        thread = self.seed_bound_chat()
+        original = Path(self.get_field("rollout_path"))
+        source = original.with_suffix(".jsonl.zst")
+        idle = original.read_bytes()
+        original.unlink()
+        before = self.slot.read_bytes()
+        with mock.patch.object(bridge, "_zstd_command", return_value=_RAW_DECODER):
+            foreign = self.archive_event("task_started", "live", thread_id="other")
+            for data in (_zstd_frame(idle + (json.dumps(foreign) + "\n").encode()),
+                         _zstd_frame(idle)[:-1], _zstd_frame(idle.replace(thread.encode(), b"other")),
+                         _zstd_frame(idle + b"partial")):
+                source.write_bytes(data)
+                self.receipt(self.archive(), 1, "rejected", "rollout_compressed_only")
+            source.write_bytes(_zstd_frame(idle))
+            with mock.patch.object(bridge, "_RECONCILE_ROLLOUT_BYTES", len(idle) - 1):
+                self.receipt(self.archive(), 1, "rejected", "rollout_compressed_only")
+            with mock.patch.object(bridge, "_zstd_command", return_value=[str(self.base / "missing-decoder")]):
+                self.receipt(self.archive(), 1, "rejected", "rollout_compressed_only")
+            outside = source.rename(self.base / "unsafe")
+            source.symlink_to(outside)
+            self.receipt(self.archive(), 1, "rejected")
+        self.assertEqual(self.slot.read_bytes(), before)
+        self.assertEqual(self.get_field("archived"), 0)
+        self.assertEqual(self.events(), [])
 
     def test_archive_direct_confirms_nested_archived_rollout_and_unbinds(self):
         self.options["originator"] = "Codex Desktop"

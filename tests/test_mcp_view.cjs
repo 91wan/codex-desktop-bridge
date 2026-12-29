@@ -466,7 +466,10 @@ test("compact provenance and catalog labels leave the shared summary intact", as
     await view.id("share").listeners.click();
     assert.equal(view.shared[0].content[0].text, summary.join("\n"));
     assert.deepEqual(JSON.parse(JSON.stringify(view.shared[0].content[0]._meta)), {
-      "com.google.antigravity/ui": { label: locale === "en" ? "Codex Defaults" : "Codex 默认设置" },
+      "com.google.antigravity/ui": {
+        label: locale === "en" ? "Codex Defaults" : "Codex 默认设置",
+        description: locale === "en" ? "Snapshot of the current Codex Bridge defaults." : "当前生效的 Codex Bridge 默认设置快照。",
+      },
     });
 
     await view.id("refresh").listeners.click();

@@ -108,7 +108,15 @@ async function fixture(label, offline = false) {
   });
   try {
     await client.connect(transport);
-    assert.equal(client.getServerVersion().version, "2.8.3");
+    assert.equal(client.getServerVersion().version, "2.8.4");
+    const { tools } = await client.listTools();
+    assert.equal(tools.length, 4);
+    for (const tool of tools) {
+      assert.deepEqual(tool.annotations, {
+        readOnlyHint: ["open_codex_defaults", "app_get_defaults"].includes(tool.name),
+        destructiveHint: false, idempotentHint: true, openWorldHint: false,
+      });
+    }
     const { contents } = await client.readResource({ uri });
     assert.equal(contents[0].text, generated);
     const call = async (params) => client.callTool(params);
@@ -412,7 +420,7 @@ try {
     let upgraded = false;
     const stale = { ...live, call: (params) => upgraded && params.name === "app_get_defaults"
       ? { isError: true, content: [{ type: "text", text: "Restart required" }],
-        structuredContent: { defaults_status: "server_restart_required", running_version: "2.8.3", disk_version: "9.0.0" } }
+        structuredContent: { defaults_status: "server_restart_required", running_version: "2.8.4", disk_version: "9.0.0" } }
       : live.call(params) };
     await openView(stale, 320, "light", "en-US", async ({ frame, calls }) => {
       upgraded = true;
@@ -454,6 +462,11 @@ try {
     console.log("PASS 288px single-column fallback and long values with cadence at 288px and 320px");
 
     await openView(live, 360, "dark", "en-US", async ({ page, frame, calls, shared }) => {
+      await frame.locator("#share").press("Enter");
+      await frame.getByText("Summary shared with chat.").waitFor();
+      assert.deepEqual(shared.shift().content[0]._meta["com.google.antigravity/ui"], {
+        label: "Codex Defaults", description: "Snapshot of the current Codex Bridge defaults.",
+      });
       const watch = frame.locator("#watch_timeout_sec-presets button");
       const watchBounds = () => watch.evaluateAll((buttons) => buttons.map((button) => {
         const { x, y, width, height } = button.getBoundingClientRect();
@@ -532,6 +545,9 @@ try {
         thinking: "demo-effort", watch_timeout_sec: 14400, notify_interval_sec: 75, max_reviewers_per_round: 20 });
       await frame.locator("#share").press("Enter");
       await frame.getByText("已将摘要分享到聊天。").waitFor();
+      assert.deepEqual(shared[0].content[0]._meta["com.google.antigravity/ui"], {
+        label: "Codex 默认设置", description: "当前生效的 Codex Bridge 默认设置快照。",
+      });
       assert.equal(shared[0].content[0].text, [
         "Codex Bridge 生效设置。", "模型 · Bridge 覆盖", "推理强度 · Bridge 覆盖",
         "工作流配置 · Bridge 覆盖", "监控超时 · 4h · Bridge 覆盖", "进度提醒 · 75s · Bridge 覆盖",

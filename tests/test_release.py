@@ -172,7 +172,7 @@ class ReleaseLayoutTests(unittest.TestCase):
             manifest["description"],
             "Orchestrate and review tasks in live Codex Desktop chats from Antigravity via codex queue and macOS kqueue.",
         )
-        self.assertEqual(manifest["version"], "2.8.3")
+        self.assertEqual(manifest["version"], "2.8.4")
         self.assertEqual(manifest["author"], {"name": "91wan", "url": "https://github.com/91wan"})
         self.assertEqual(manifest["homepage"], PROJECT_URL)
         self.assertEqual(manifest["repository"], PROJECT_URL)
@@ -382,7 +382,7 @@ class ReleaseLayoutTests(unittest.TestCase):
                     )
                     self.assertEqual(run.returncode, 0, run.stderr)
                 wheel, = wheels.glob("*.whl")
-                self.assertTrue(wheel.name.startswith("codex_desktop_bridge-2.8.3-"))
+                self.assertTrue(wheel.name.startswith("codex_desktop_bridge-2.8.4-"))
                 with zipfile.ZipFile(wheel) as archive:
                     metadata, = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
                     self.assertIn(f"Version: {manifest['version']}", archive.read(metadata).decode("utf-8").splitlines())
@@ -702,7 +702,7 @@ class InstallerTests(unittest.TestCase):
                         result = self.install()
                         self.assertEqual(result.returncode, 0, result.stderr)
                         data = json.loads((self.target / "plugin.json").read_bytes())
-                        self.assertEqual(data["version"], "2.8.3")
+                        self.assertEqual(data["version"], "2.8.4")
                         self.assertIs(data["disabled"], True)
                         self.assertEqual({p.relative_to(self.target) for p in self.target.rglob("*") if p.is_file()},
                                          PLUGIN_FILES)
@@ -758,7 +758,7 @@ class InstallerTests(unittest.TestCase):
                 shutil.rmtree(self.target)
 
     def test_copy_upgrade_from_v27_and_v28_preserves_disabled_and_replaces_payload(self):
-        for version in ("2.7.0", "2.7.1", "2.7.2", "2.8.0", "2.8.1", "2.8.2"):
+        for version in ("2.7.0", "2.7.1", "2.7.2", "2.8.0", "2.8.1", "2.8.2", "2.8.3"):
             with self.subTest(version=version):
                 self.assert_copy_upgrade_with_full_hooks(version, PLUGIN_FILES)
                 shutil.rmtree(self.target)
@@ -768,7 +768,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual((self.target / PROFILES_GUIDE).exists(), PROFILES_GUIDE in fixture_files)
         installed_bridge = self.target / SKILL_PATH / "bridge.py"
         prior = f'BRIDGE_VERSION = "{version}"'.encode()
-        installed_bridge.write_bytes(installed_bridge.read_bytes().replace(b'BRIDGE_VERSION = "2.8.3"', prior))
+        installed_bridge.write_bytes(installed_bridge.read_bytes().replace(b'BRIDGE_VERSION = "2.8.4"', prior))
         self.assertIn(prior, installed_bridge.read_bytes())
         policy = self.target / HOOK_DIR / "guard-policy.example.json"
         original_policy = json.loads(policy.read_bytes())
@@ -783,7 +783,7 @@ class InstallerTests(unittest.TestCase):
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
         manifest = json.loads((self.target / "plugin.json").read_bytes())
-        self.assertEqual(manifest["version"], "2.8.3")
+        self.assertEqual(manifest["version"], "2.8.4")
         self.assertIs(manifest["disabled"], True)
         self.assertEqual({p.relative_to(self.target) for p in self.target.rglob("*") if p.is_file()}, PLUGIN_FILES)
         for path in PLUGIN_FILES - {Path("plugin.json")}:
@@ -980,7 +980,7 @@ class InstallerTests(unittest.TestCase):
         self.fixture_layout(old_source, "2.2.6", HISTORICAL_PLUGIN_FILES)
         denied = self.install("--source", str(old_source))
         self.assertNotEqual(denied.returncode, 0)
-        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.8.3")
+        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.8.4")
 
     def test_historical_installer_refuses_direct_copy_downgrade(self):
         previous = None
@@ -1009,7 +1009,7 @@ class InstallerTests(unittest.TestCase):
         blocked = downgrade()
         self.assertNotEqual(blocked.returncode, 0)
         self.assertIn("Unexpected or missing files", blocked.stderr)
-        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.8.3")
+        self.assertEqual(json.loads((self.target / "plugin.json").read_bytes())["version"], "2.8.4")
         self.assertEqual(self.install("--uninstall").returncode, 0)
         installed = downgrade()
         self.assertEqual(installed.returncode, 0, installed.stderr)
@@ -1588,6 +1588,76 @@ class DoctorTests(unittest.TestCase):
             check("warning", "incomplete")
             with mock.patch.object(bridge.time, "monotonic", side_effect=(0.0, 0.26)):
                 self.assertTrue(bridge._compressed_rollout_sample(self.codex).incomplete)
+
+    def test_doctor_cold_compression_uses_one_snapshot_and_activity_age(self):
+        self.seed_state()
+        history = self.codex / HISTORY_DB
+        history.write_bytes(b"SQLite format 3\x00")
+        now = 1900000000
+        cutoff = now - 7 * 86400
+        flags = dict.fromkeys(bridge.ROLLOUT_STORAGE_FLAGS, False)
+        folder = self.codex / "sessions" / "2000" / "01" / "01"
+        folder.mkdir(parents=True)
+        paths = [folder / f"rollout-{i}.jsonl" for i in range(32)]
+        frame = bytes.fromhex("28b52ffd2000010000")
+
+        def check(paged, compressed):
+            with (mock.patch.object(bridge, "_probe_rollout_features", return_value=flags),
+                  mock.patch.object(bridge.time, "time", return_value=now),
+                  mock.patch.object(bridge, "open_ro_sqlite_snapshot", wraps=bridge.open_ro_sqlite_snapshot) as opened):
+                checks = self.doctor()[1]
+                self.assertEqual(sum(c.args[0] == self.codex / STATE_DB for c in opened.call_args_list), 1)
+                self.assertEqual(checks["compressed_rollout_artifacts"]["status"], compressed)
+                self.assertEqual(checks["paginated_thread_history"]["status"], paged)
+                return checks["paginated_thread_history"]["detail"]
+
+        with contextlib.closing(sqlite3.connect(self.codex / STATE_DB)) as db:
+            db.executemany("INSERT INTO threads(id, rollout_path, archived, updated_at) VALUES (?, ?, 0, ?)",
+                           [(str(i), str(path), cutoff) for i, path in enumerate(paths)])
+            db.commit()
+            for i, path in enumerate(paths):
+                if i < 19:
+                    path.touch()
+                else:
+                    path.with_suffix(".jsonl.zst").write_bytes(frame)
+            detail = check("ok", "ok")
+            self.assertIn("19/32", detail)
+            self.assertIn("13 cold-compressed", detail)
+            last = paths[-1].with_suffix(".jsonl.zst")
+            last.unlink()
+            check("warning", "ok")
+            last.write_bytes(b"bad")
+            check("warning", "ok")
+            last.write_bytes(frame)
+            db.execute("UPDATE threads SET updated_at=? WHERE id='31'", (cutoff + 1,))
+            db.commit()
+            check("warning", "warning")
+            history.unlink()
+            check("ok", "warning")
+            history.write_bytes(b"SQLite format 3\x00")
+            db.execute("UPDATE threads SET updated_at=NULL WHERE id='31'")
+            db.commit()
+            os.utime(last, (now, now))
+            check("warning", "warning")
+            os.utime(last, (cutoff, cutoff))
+            check("ok", "ok")
+            for path in paths[:19]:
+                path.unlink()
+                path.with_suffix(".jsonl.zst").write_bytes(frame)
+            check("warning", "ok")
+
+    def test_doctor_compression_exact_seven_day_mtime_boundary(self):
+        today = dt.date(2040, 1, 8)
+        folder = self.codex / "sessions" / "2040" / "01" / "01"
+        folder.mkdir(parents=True)
+        path = folder / "rollout-boundary.jsonl.zst"
+        path.write_bytes(bytes.fromhex("28b52ffd2000010000"))
+        cutoff = 1900000000 - 604800
+        with (mock.patch.object(bridge, "_watch_dates", return_value=(today,)),
+              mock.patch.object(bridge.time, "time", return_value=1900000000)):
+            for stamp, status in ((cutoff, "ok"), (cutoff + 1, "warning")):
+                os.utime(path, (stamp, stamp))
+                self.assertEqual(self.doctor()[1]["compressed_rollout_artifacts"]["status"], status)
 
     def test_paginated_plaintext_sample_reuses_state_snapshot_and_fails_closed(self):
         home = self.codex

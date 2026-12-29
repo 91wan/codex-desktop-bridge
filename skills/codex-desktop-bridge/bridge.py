@@ -87,7 +87,7 @@ try:
 except ImportError:  # Python 3.10
     tomllib = None
 
-BRIDGE_VERSION = "2.8.3"
+BRIDGE_VERSION = "2.8.4"
 SIDEBAR_BADGE_RUNNING = "🟢 "
 SIDEBAR_BADGE_ERROR = "🔴 "
 SIDEBAR_BADGE_QUESTION = "🟡 "
@@ -1532,7 +1532,12 @@ def _write_state_unlocked(
 
 def _namespace_states(root: Path) -> Iterator[dict[str, Any]]:
     for entry in _project_paths(root, None):
-        if os.path.lexists(entry / "state.json"):
+        mode = entry.lstat().st_mode
+        if stat.S_ISREG(mode):
+            continue  # Non-project files such as Finder metadata cannot own relay claims.
+        if not stat.S_ISDIR(mode):
+            raise ValueError(f"Unsafe project directory: {entry}")
+        if _check_path_type(entry / "state.json", directory=False):
             yield _read_state_unlocked(root, entry.name)
 
 
@@ -2663,7 +2668,7 @@ def _skipped_question_calls(obj: dict[str, Any], thread: str, *, oversized: bool
 
 
 def _validate_rollout_session_range(
-    fd: int, start: int, end: int, thread: str, *, survey_questions: bool = False,
+    fd: int, start: int, end: int, thread: str, *, survey_questions: bool = False, deadline: Optional[float] = None,
 ) -> tuple[int, Optional[set[str]]]:
     """Validate session identity and optionally collect skipped question call IDs."""
     if end <= start:
@@ -2674,7 +2679,7 @@ def _validate_rollout_session_range(
     calls: Optional[set[str]] = set()
     # Passive watch may skip an arbitrarily long history. Bound memory per
     # line, while using the caller's verified byte range as the scan boundary.
-    chunks = _snapshot_rollout_chunks(fd, end, None, start=start)
+    chunks = _snapshot_rollout_chunks(fd, end, deadline, start=start)
     try:
         for record, length in _audit_rollout_lines(chunks, first=False, skip_tool_output=True):
             if survey_questions:
@@ -2729,9 +2734,14 @@ _ROLLOUT_OBSERVATIONS = {
     "plain": (None, "Plaintext rollout is observable.", ""),
     "plain_with_compressed_twin": (None, "Verified plaintext rollout has a compressed twin.", ""),
     "paginated_with_plaintext": (None, "Paginated thread has a verified plaintext rollout.", ""),
+    "compressed_readonly": (
+        None, "The compressed rollout is readable as a verified snapshot.",
+        "Open or continue this chat in Codex Desktop to restore plaintext before dispatch or live watch.",
+    ),
     "compressed_only": (
         "rollout_compressed_only", "The bound thread has only a compressed rollout.",
-        "Use a thread with verified plaintext history or recheck after Codex materializes it.",
+        "Codex may compress cold chats after 7 days. Open or continue the chat in Codex Desktop to restore plaintext, "
+        "or use bridge.py archive --direct for an idle chat with a verifiable compressed rollout.",
     ),
     "mixed_history": (
         "rollout_mixed_history", "The plaintext twin does not prove the required history range.",
@@ -2766,7 +2776,8 @@ class _PlaintextStorage:
 
 def _rollout_observation(state: str) -> dict[str, Any]:
     reason, detail, hint = _ROLLOUT_OBSERVATIONS[state]
-    return {"backend": "plaintext_jsonl" if reason is None else None, "state": state,
+    backend = "zstd_jsonl" if state == "compressed_readonly" else "plaintext_jsonl"
+    return {"backend": backend if reason is None else None, "state": state,
             "reason": reason, "detail": detail, "hint": hint}
 
 
@@ -2822,6 +2833,128 @@ def _rollout_header(fd: int) -> Optional[dict[str, Any]]:
         if kind == "session_meta":
             return payload
     return None
+
+
+# Run both decoders behind the same pipe budget. In-process reads could hang
+# on long sequences of skippable frames, even with a bounded output buffer.
+_ZSTD_STDLIB = """
+import sys
+from compression.zstd import ZstdDecompressor
+
+decoder = None
+while chunk := sys.stdin.buffer.read(65536):
+    while chunk or not decoder.needs_input:
+        decoder = decoder or ZstdDecompressor()
+        sys.stdout.buffer.write(decoder.decompress(chunk, max_length=65536))
+        chunk = b""
+        if decoder.eof:
+            chunk = decoder.unused_data
+            decoder = None
+            if not chunk:
+                break
+if decoder is not None:
+    sys.exit(1)
+"""
+
+
+def _zstd_command() -> list[str]:
+    if sys.version_info >= (3, 14):
+        try:
+            from compression.zstd import ZstdDecompressor
+        except ImportError:
+            pass
+        else:
+            return [sys.executable, "-I", "-S", "-B", "-c", _ZSTD_STDLIB]
+    for name in (shutil.which("zstd"), "/opt/homebrew/bin/zstd", "/usr/local/bin/zstd"):
+        binary = _executable_path(Path(name)) if name else None
+        if binary:
+            return [str(binary), "-dc"]
+    raise _RolloutFormatError("compressed_only")
+
+
+def _decode_zstd(fd: int, output: BinaryIO, deadline: float) -> int:
+    deadline = min(deadline, time.monotonic() + _RECONCILE_SECONDS)
+
+    def remaining() -> float:
+        budget = deadline - time.monotonic()
+        if budget <= 0:
+            raise _RolloutFormatError("compressed_only")
+        return budget
+
+    remaining()
+    child = subprocess.Popen(_zstd_command(), stdin=fd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             start_new_session=True, bufsize=0)
+    total = 0
+    try:
+        assert child.stdout is not None
+        pipe = child.stdout.fileno()
+        os.set_blocking(pipe, False)
+        while select.select([pipe], [], [], remaining())[0]:
+            chunk = os.read(pipe, min(131072, _RECONCILE_ROLLOUT_BYTES - total + 1))
+            if not chunk:
+                if child.wait(timeout=remaining()) != 0:
+                    break
+                output.flush()
+                remaining()
+                return total
+            total += len(chunk)
+            if total > _RECONCILE_ROLLOUT_BYTES or output.write(chunk) != len(chunk):
+                break
+        raise _RolloutFormatError("compressed_only")
+    finally:
+        if child.poll() is None:
+            _signal_cli_process(child, signal.SIGKILL)
+            child.wait()
+        _close_cli_pipes(child)
+
+
+@contextlib.contextmanager
+def _open_compressed_rollout(
+    home: Path, plain: Path, thread: str, deadline: float,
+) -> Iterator[tuple[int, int]]:
+    """Read one exact source and retain its identity through the caller's snapshot checks."""
+    path = plain.with_suffix(".jsonl.zst")
+    with contextlib.ExitStack() as stack:
+        try:
+            parent = stack.enter_context(_desktop_parent_fd(home, path))
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not _has_zstd_magic(fd):
+                raise _RolloutFormatError("compressed_only")
+            identity = _file_identity(info)
+
+            def verify_source() -> None:
+                if (_file_identity(os.fstat(fd)) != identity or _reconcile_identity(path) != identity
+                        or _reconcile_identity(plain) is not None):
+                    raise _RolloutFormatError("compressed_only")
+
+            verify_source()
+            output = stack.enter_context(tempfile.TemporaryFile())
+            size = _decode_zstd(fd, output, deadline)
+            decoded = output.fileno()
+            verify_source()
+            header = _rollout_header(decoded)
+            if (not header or header.get("id") != thread or header.get("history_base") is not None
+                    or header.get("history_mode", "legacy") not in ("legacy", "paginated")
+                    or os.pread(decoded, 1, size - 1) != b"\n"):
+                raise _RolloutFormatError("compressed_only")
+            _validate_rollout_session_range(decoded, 0, size, thread, deadline=deadline)
+        except (OSError, ValueError, RecursionError, subprocess.SubprocessError, DesktopTaskError) as exc:
+            raise _RolloutFormatError("compressed_only") from exc
+        yield decoded, size
+        try:
+            verify_source()
+        except OSError as exc:
+            raise _RolloutFormatError("compressed_only") from exc
+
+
+def _compressed_turns(fd: int, size: int, thread: str, deadline: float) -> _OpenRolloutHistory:
+    try:
+        return _check_rollout_turns(fd, size, _PlaintextStorage(), expected_thread=thread,
+                                    deadline=deadline, compressed_snapshot=True)
+    except (OSError, ValueError, DesktopTaskError) as exc:
+        raise _RolloutFormatError("compressed_only") from exc
 
 
 def _verify_plaintext_rollout(
@@ -3114,7 +3247,7 @@ def _restore_rollout_history(raw: Any) -> Optional[_OpenRolloutHistory]:
 def _scan_open_rollout_turns(
     fd: int, limit: int, *, strict: bool = False, deadline: Optional[float] = None,
     expected_thread: Optional[str] = None, record_limit: Optional[int] = None,
-    identity_thread: Optional[str] = None,
+    identity_thread: Optional[str] = None, require_consistent_events: bool = False,
 ) -> _OpenRolloutHistory:
     history = _OpenRolloutHistory()
     for offset, obj, event, line in _rollout_turn_events(
@@ -3127,6 +3260,8 @@ def _scan_open_rollout_turns(
                 raise ValueError("Too many concurrent turns for the advisory scan.")
         thread = identity_thread or expected_thread
         if thread is not None and not _question_event_identity_agrees(obj, thread):
+            if require_consistent_events:
+                raise ValueError("Conflicting turn identity in snapshot.")
             if event in _ROLLOUT_TERMINAL_EVENTS:
                 history.note_conflicting_terminal(obj, event, thread, open_only=True)
             continue
@@ -5080,10 +5215,15 @@ class RolloutFollower:
             return state
         floor = inflight.get("start_offset")
         start = _reconcile_cursor(segments, floor, inflight.get("start_fingerprint"))
+        decoded_audit = len(segments) == 1 and segments[start].decoded_audit
         checkpoint = inflight.get("checkpoint")
         target = inflight.get("target_turn_id")
         if checkpoint is not None:
             cp_index = _reconcile_cursor(segments, checkpoint.get("offset"), checkpoint.get("fingerprint"))
+            if decoded_audit and any(
+                checkpoint["fingerprint"][key] != inflight["start_fingerprint"][key] for key in ("dev", "ino")
+            ):
+                raise ValueError("Compressed audit cursors identify different original rollouts.")
             if (cp_index, checkpoint["offset"]) < (start, floor):
                 raise ValueError("Checkpoint precedes the verified dispatch cursor.")
             target = checkpoint.get("target_turn_id") or target
@@ -5222,8 +5362,18 @@ class RolloutFollower:
                 raise ValueError("Terminal checkpoint disagrees with the verified rollout.")
             if "terminal_observation_v1" in checkpoint:
                 saved_observation = _validated_terminal_observation(inflight, checkpoint, self.thread_id)
-                if saved_observation is None or saved_observation != state.terminal_observation:
+                replay = state.terminal_observation
+                if decoded_audit and saved_observation is not None and replay is not None:
+                    # The saved identity has been checked against both original cursors.
+                    # Compare every replay field using the verified temporary FD's identity.
+                    info = os.fstat(segments[start].fd)
+                    expected = {**saved_observation, "dev": info.st_dev, "ino": info.st_ino}
+                else:
+                    expected = saved_observation
+                if expected is None or expected != replay:
                     raise ValueError("Terminal checkpoint observation disagrees with the verified rollout.")
+                if decoded_audit:
+                    state.terminal_observation = saved_observation
             else:
                 state.terminal_observation = None
         return state
@@ -7046,11 +7196,13 @@ class _RolloutCatalog:
     include_subagents: bool = False
     subagent_sample: Optional[_SubagentSample] = None
 
-    def read(self) -> Optional[_CatalogHistory]:
+    def read(self, *, strict: bool = False) -> Optional[_CatalogHistory]:
         if not self.checked:
             self.checked = True
-            if self.include_subagents:
-                self.history, self.subagent_sample = _bounded_thread_catalog(self.home, self.thread, include_subagents=True)
+            if self.include_subagents or strict:
+                self.history, self.subagent_sample = _bounded_thread_catalog(
+                    self.home, self.thread, include_subagents=self.include_subagents, strict=strict,
+                )
             else:
                 self.history = _bounded_thread_history(self.home, self.thread)
         return self.history
@@ -7100,7 +7252,7 @@ def _thread_history_from_snapshot(
 
 
 def _bounded_thread_catalog(
-    home: Path, thread: str, *, include_subagents: bool = False,
+    home: Path, thread: str, *, include_subagents: bool = False, strict: bool = False,
 ) -> tuple[Optional[_CatalogHistory], Optional[_SubagentSample]]:
     sampled_at = dt.datetime.now(dt.timezone.utc)
     deadline = time.monotonic() + 0.25
@@ -7112,13 +7264,18 @@ def _bounded_thread_catalog(
         if _sqlite_home_is_local(home, _root_codex_config(home)):
             with open_ro_sqlite_snapshot(home / "state_5.sqlite", byte_limit=32 * 1024 * 1024) as snapshot:
                 _relay_wait_budget(deadline, 0.0)
-                history = _thread_history_from_snapshot(snapshot, thread)
+                try:
+                    history = _thread_history_from_snapshot(snapshot, thread, strict=strict)
+                except ValueError as exc:
+                    raise _RolloutFormatError("unavailable") from exc
                 sample = None
                 if include_subagents and _is_uuid(thread):
                     # Missing telemetry schema or a telemetry timeout leaves the catalog usable.
                     with contextlib.suppress(DesktopTaskError, sqlite3.Error, OSError, ValueError):
                         sample = _read_subagent_sample(snapshot, thread, sampled_at, deadline)
                 return history, sample
+    except _RolloutFormatError:
+        raise
     except (SQLiteSnapshotError, DesktopTaskError, OSError, sqlite3.Error, ValueError):
         pass
     finally:
@@ -7524,28 +7681,63 @@ def cmd_projects(args: argparse.Namespace) -> int:
     return 0
 
 
-def _doctor_plaintext_threads(snapshot: sqlite3.Connection, home: Path) -> int:
-    """Return a positive sample size only if every active path can be opened safely."""
+_COLD_ROLLOUT_AGE = 7 * 86400
+
+
+@dataclass
+class _DoctorThreads:
+    sampled: int = 0
+    plaintext: int = 0
+    cold_compressed: int = 0
+    hot_compressed: int = 0
+    missing: int = 0
+    incomplete: bool = True
+
+
+def _doctor_rollout_info(parent: int, name: str, *, check_magic: bool = True) -> Optional[os.stat_result]:
+    fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
     try:
-        rows = snapshot.execute(
-            "SELECT rollout_path FROM threads WHERE archived = 0 ORDER BY updated_at DESC LIMIT 32"
-        ).fetchall()
-        for (value,) in rows:
-            if not _absolute_text_path(value) or not value.endswith(".jsonl") or Path(value).suffix != ".jsonl":
-                return 0
-            path = Path(value)
-            with _desktop_parent_fd(home, path) as parent:
-                if not _readable_rollout_file(parent, path.name):
-                    return 0
-        return len(rows)
-    except (sqlite3.Error, OSError, ValueError):
-        return 0
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or check_magic and _has_zstd_magic(fd) != name.endswith(".zst"):
+            return None
+        return info
+    finally:
+        os.close(fd)
 
 
-def _doctor_sqlite_checks(
-    codex_home: Optional[Path], add: Callable[..., None], paginated: bool,
-) -> tuple[bool, int]:
-    plaintext_threads = 0
+def _doctor_thread_storage(home: Path, value: Any, updated: Any, now: float) -> str:
+    if not _absolute_text_path(value) or Path(value).suffix != ".jsonl":
+        return "missing"
+    path = Path(value)
+    try:
+        with _desktop_parent_fd(home, path) as parent:
+            try:
+                return "plaintext" if _doctor_rollout_info(parent, path.name) else "missing"
+            except FileNotFoundError:
+                info = _doctor_rollout_info(parent, path.name + ".zst")
+                if info is None:
+                    return "missing"
+                # Milliseconds and other non-epoch values cannot establish activity age.
+                if not isinstance(updated, (int, float)) or not 0 < updated < 253402300800:
+                    updated = info.st_mtime
+                return "cold_compressed" if 0 < updated <= now - _COLD_ROLLOUT_AGE else "hot_compressed"
+    except (OSError, ValueError):
+        return "missing"
+
+
+def _doctor_thread_sample(snapshot: sqlite3.Connection, home: Path) -> _DoctorThreads:
+    now = time.time()
+    rows = snapshot.execute(
+        "SELECT rollout_path, updated_at FROM threads WHERE archived = 0 ORDER BY updated_at DESC LIMIT 32"
+    ).fetchall()
+    kinds = [_doctor_thread_storage(home, value, updated, now) for value, updated in rows]
+    return _DoctorThreads(sampled=len(rows), plaintext=kinds.count("plaintext"), missing=kinds.count("missing"),
+                          cold_compressed=kinds.count("cold_compressed"), hot_compressed=kinds.count("hot_compressed"),
+                          incomplete=False)
+
+
+def _doctor_sqlite_checks(codex_home: Optional[Path], add: Callable[..., None]) -> tuple[bool, _DoctorThreads]:
+    threads = _DoctorThreads()
     required_threads = {"id", "name", "title", "rollout_path", "updated_at", "originator", "source", "cwd",
                         "first_user_message", "archived"}
     with_state = {}
@@ -7554,9 +7746,11 @@ def _doctor_sqlite_checks(
             raise SQLiteSnapshotError("unreadable")
         with open_ro_sqlite_snapshot(codex_home / "state_5.sqlite") as snapshot:
             with_state = {name: _table_columns(snapshot, name) for name in ("threads", "projects", "project_roots", "thread_spawn_edges")}
-            if paginated and {"id", "rollout_path", "archived", "updated_at"} <= with_state["threads"]:
-                plaintext_threads = _doctor_plaintext_threads(snapshot, codex_home)
+            if {"id", "rollout_path", "archived", "updated_at"} <= with_state["threads"]:
+                threads = _doctor_thread_sample(snapshot, codex_home)
     except SQLiteSnapshotError as exc:
+        # A missing catalog has its own diagnostic and contributes no active rows.
+        threads.incomplete = exc.code != "missing"
         add("state_db", "error", "sqlite", f"State snapshot: {exc.code}.", "Check the selected CODEX_HOME and retry.")
     except sqlite3.Error:
         add("state_db", "error", "sqlite", "State snapshot: corrupt.", "Check the selected CODEX_HOME and retry.")
@@ -7590,14 +7784,14 @@ def _doctor_sqlite_checks(
         absent = exc.code == "missing" and codex_home is not None and codex_home.is_dir()
         add("queue_db", "warning" if absent else "error", "sqlite", f"Queue snapshot: {exc.code}.",
             "The live queue is empty until its database is created." if absent else "Check the selected CODEX_HOME and retry.")
-        return absent, plaintext_threads
+        return absent, threads
     except sqlite3.Error:
         add("queue_db", "error", "sqlite", "Queue snapshot: corrupt.")
-        return False, plaintext_threads
+        return False, threads
     queue_ok = {"id", "thread_id", "queue_order", "created_at_ms", "payload_json"} <= queue_columns
     add("queue_db", "ok" if queue_ok else "error", "sqlite",
         "The queue is observable through a private snapshot." if queue_ok else "Missing queued_items schema or columns.")
-    return queue_ok, plaintext_threads
+    return queue_ok, threads
 
 
 def _doctor_runtime_checks(args: argparse.Namespace, add: Callable[..., None]) -> bool:
@@ -8569,11 +8763,7 @@ def _probe_rollout_features(binary: Optional[Path]) -> dict[str, bool]:
 
 def _readable_rollout_file(parent: int, name: str) -> bool:
     try:
-        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
-        try:
-            return stat.S_ISREG(os.fstat(fd).st_mode) and (not name.endswith(".jsonl") or not _has_zstd_magic(fd))
-        finally:
-            os.close(fd)
+        return _doctor_rollout_info(parent, name, check_magic=name.endswith(".jsonl")) is not None
     except OSError:
         return False
 
@@ -8582,6 +8772,7 @@ def _readable_rollout_file(parent: int, name: str) -> bool:
 class _CompressedSample:
     incomplete: bool = False
     compressed_only: bool = False
+    cold: bool = False
     twins: bool = False
     archived: bool = False
 
@@ -8589,7 +8780,9 @@ class _CompressedSample:
 def _compressed_rollout_sample(home: Path) -> _CompressedSample:
     deadline = time.monotonic() + 0.25
     today = _watch_dates()
-    dates = dict.fromkeys(day - dt.timedelta(days=age) for age in range(3) for day in today)
+    # Include the partial eighth date in both local time and UTC.
+    cutoff = time.time() - _COLD_ROLLOUT_AGE
+    dates = dict.fromkeys(day - dt.timedelta(days=age) for age in range(8) for day in today)
     sample = _CompressedSample()
     total = 0
     for day in dates:
@@ -8603,10 +8796,16 @@ def _compressed_rollout_sample(home: Path) -> _CompressedSample:
                     if time.monotonic() >= deadline or total >= 512 or count >= 128:
                         return _CompressedSample(incomplete=True)
                     if entry.name.startswith("rollout-") and entry.name.endswith(".jsonl.zst"):
-                        if not _readable_rollout_file(parent, entry.name):
+                        try:
+                            info = _doctor_rollout_info(parent, entry.name, check_magic=False)
+                        except OSError:
+                            return _CompressedSample(incomplete=True)
+                        if info is None:
                             return _CompressedSample(incomplete=True)
                         if _readable_rollout_file(parent, entry.name[:-4]):
                             sample.twins = True
+                        elif 0 < info.st_mtime <= cutoff:
+                            sample.cold = True
                         else:
                             sample.compressed_only = True
         except FileNotFoundError:
@@ -8666,7 +8865,7 @@ def _paginated_artifact_sample(home: Path) -> tuple[bool, bool]:
 
 def _doctor_rollout_checks(
     home: Optional[Path], config: Optional[dict[str, Any]], binary: Optional[Path], add: Callable[..., None],
-    history: tuple[bool, bool], plaintext_threads: int,
+    history: tuple[bool, bool], threads: _DoctorThreads,
 ) -> dict[str, bool]:
     try:
         defaults = _probe_rollout_features(binary)
@@ -8690,15 +8889,20 @@ def _doctor_rollout_checks(
             "Review the selected Codex home's root config and the bound thread in status --json.")
 
     sample = _compressed_rollout_sample(home) if home is not None else _CompressedSample(incomplete=True)
-    if sample.incomplete:
+    if sample.incomplete or threads.incomplete:
         add("compressed_rollout_artifacts", "warning", "rollout", "Compressed rollout sampling was incomplete.",
             "Check the bound thread directly with status --project PROJECT --json.")
-    elif sample.compressed_only:
-        add("compressed_rollout_artifacts", "warning", "rollout", "Active compressed_only rollout found.",
+    elif sample.compressed_only or threads.hot_compressed:
+        add("compressed_rollout_artifacts", "warning", "rollout", "Hot or age-unverified compressed_only rollout found.",
             "Use status --project PROJECT --json to check the bound thread.")
     else:
         detail = "No compressed rollouts found in the bounded sample."
-        if sample.twins:
+        if sample.cold or threads.cold_compressed:
+            detail = "Only cold-compressed (>=7d) rollouts" + (" and archived_sessions/ artifacts" if sample.archived else "")
+            if sample.twins:
+                detail += " and plaintext twins (plain_with_compressed_twin)"
+            detail += " found in the bounded sample."
+        elif sample.twins:
             detail = "All sampled active compressed rollouts have readable plaintext twins (plain_with_compressed_twin)."
         elif sample.archived:
             detail = "Compressed rollouts found only in archived_sessions/ in the bounded sample."
@@ -8706,12 +8910,19 @@ def _doctor_rollout_checks(
 
     paginated, incomplete = history
     if (paginated and not incomplete and storage_ok and all(defaults.get(flag) is False for flag in ROLLOUT_STORAGE_FLAGS)
-            and home is not None and _sqlite_home_is_local(home, config) and 1 <= plaintext_threads <= 32):
-        add("paginated_thread_history", "ok", "rollout",
-            f"paginated_with_plaintext: all {plaintext_threads} sampled active threads have readable plaintext rollouts.")
+            and home is not None and _sqlite_home_is_local(home, config) and not threads.incomplete
+            and threads.sampled and threads.plaintext and not threads.missing and not threads.hot_compressed):
+        detail = (f"all {threads.sampled} sampled active threads have readable plaintext rollouts."
+                  if not threads.cold_compressed else
+                  f"{threads.plaintext}/{threads.sampled} sampled active threads have readable plaintext rollouts "
+                  f"({threads.cold_compressed} cold-compressed >=7d, 0 paginated-only).")
+        add("paginated_thread_history", "ok", "rollout", "paginated_with_plaintext: " + detail)
     elif paginated:
         add("paginated_thread_history", "warning", "rollout",
-            "Paginated history database artifacts were found at the checked Codex home paths.",
+            "Paginated history database artifacts were found at the checked Codex home paths." +
+            (f" Sampled {threads.sampled} active threads ({threads.plaintext} plaintext, "
+             f"{threads.cold_compressed} cold-compressed, {threads.hot_compressed} hot-compressed, "
+             f"{threads.missing} missing)." if threads.sampled else ""),
             "Check storage features, SQLite home and active plaintext rollouts with status --project PROJECT --json.")
     elif incomplete or not _sqlite_home_is_local(home, config):
         add("paginated_thread_history", "warning", "rollout", "Paginated history database artifact checks were incomplete.",
@@ -8808,8 +9019,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         home = None
     config = _root_codex_config(home) if home is not None else None
     history = _paginated_artifact_sample(home) if home is not None else (False, True)
-    queue_ok, plaintext_threads = _doctor_sqlite_checks(home, add, history[0])
-    cli_defaults = _doctor_rollout_checks(home, config, selected, add, history, plaintext_threads)
+    queue_ok, threads = _doctor_sqlite_checks(home, add)
+    cli_defaults = _doctor_rollout_checks(home, config, selected, add, history, threads)
     try:
         _local_desktop_home(args.codex_home)
         local_home = True
@@ -11228,9 +11439,20 @@ def _direct_session_meta(stream: BinaryIO, thread: str) -> None:
         raise ValueError("The rollout does not start with the exact session UUID.")
 
 
-def _direct_session_file(home: Path, path: Path, thread: str, *, catalog: Optional[_RolloutCatalog] = None) -> None:
+def _direct_session_file(
+    home: Path, path: Path, thread: str, *, catalog: Optional[_RolloutCatalog] = None,
+    compressed_deadline: Optional[float] = None,
+) -> None:
     problem = DesktopTaskError("rollout_unverified", "The exact Desktop rollout could not be verified.")
     try:
+        if (compressed_deadline is not None and _reconcile_identity(path) is None
+                and _compressed_twin(path) is not None):
+            with _open_compressed_rollout(home, path, thread, compressed_deadline) as (fd, size):
+                history = _compressed_turns(fd, size, thread, compressed_deadline)
+                if not history.idle:
+                    raise DesktopTaskError("turn_in_progress", "The compressed rollout does not prove an idle chat.",
+                                           active_turn_count=history.count)
+            return
         with _open_direct_rollout(home, path, thread, catalog=catalog, require_complete_twin=True) as stream:
             identity = _file_identity(os.fstat(stream.fileno()))
             _direct_session_meta(stream, thread)
@@ -11389,6 +11611,7 @@ def _direct_idle(home: Path, thread: str) -> None:
 
 def _direct_archived_rollout(
     home: Path, original: Path, row: _DesktopThreadRollout, *, require_relocated: bool = False,
+    compressed_deadline: Optional[float] = None,
 ) -> None:
     value = row.path
     if _rollout_in_sessions(home, value) == original:
@@ -11397,15 +11620,17 @@ def _direct_archived_rollout(
         paths = {folder / original.name, folder / original.relative_to(home / "sessions")}
         if not require_relocated:
             paths.add(original)
-        candidates = [path for path in paths if os.path.lexists(path) or _compressed_twin(path) is not None]
+        candidates = [path for path in paths if _reconcile_identity(path) is not None or _compressed_twin(path) is not None]
     else:
         path = _rollout_in_sessions(home, value, archived=True)
-        candidates = [path] if path is not None and path.name == original.name and not os.path.lexists(original) else []
+        candidates = [path] if (path is not None and path.name == original.name
+                                and _reconcile_identity(original) is None and _compressed_twin(original) is None) else []
     if len(candidates) != 1:
         if not candidates and _catalog_uses_pagination(row.catalog.history):
             _resolve_rollout_path(home, row.catalog.thread, value, catalog=row.catalog)
         raise DesktopTaskError("rollout_unverified", "The archived catalog row does not identify one exact rollout.")
-    _direct_session_file(home, candidates[0], row.catalog.thread, catalog=row.catalog)
+    _direct_session_file(home, candidates[0], row.catalog.thread, catalog=row.catalog,
+                         compressed_deadline=compressed_deadline)
 
 
 def _direct_archive_binding_row(
@@ -11422,10 +11647,11 @@ def _direct_archive_binding_row(
 
 def _direct_archive_row(
     root: Path, home: Path, state: dict[str, Any], *, require_queue_db: bool = True, check_subtree: bool = False,
+    compressed_deadline: Optional[float] = None,
 ) -> int:
     thread = state["thread_id"]
     row = _direct_archive_binding_row(root, home, state)
-    _direct_archive_rollout(home, state, row)
+    _direct_archive_rollout(home, state, row, compressed_deadline=compressed_deadline)
     if check_subtree and row.archived == 0:
         _assert_direct_archive_subtree(root, state["project"], home, thread)
     if require_queue_db:
@@ -11438,19 +11664,21 @@ def _direct_archive_row(
     return row.archived
 
 
-def _direct_archive_rollout(home: Path, state: dict[str, Any], row: _DesktopThreadRollout) -> None:
+def _direct_archive_rollout(
+    home: Path, state: dict[str, Any], row: _DesktopThreadRollout, *, compressed_deadline: Optional[float] = None,
+) -> None:
     archived, value = row.archived, row.path
     thread = state["thread_id"]
     original = _rollout_in_sessions(home, state.get("rollout_path"))
     already_relocated = _rollout_in_sessions(home, state.get("rollout_path"), archived=True)
     if archived == 1 and already_relocated is not None and _rollout_in_sessions(home, value, archived=True) == already_relocated:
-        _direct_session_file(home, already_relocated, thread, catalog=row.catalog)
+        _direct_session_file(home, already_relocated, thread, catalog=row.catalog, compressed_deadline=compressed_deadline)
     elif original is None:
         raise DesktopTaskError("rollout_unverified", "The binding has no safe Desktop sessions rollout.")
     elif archived == 1:
-        _direct_archived_rollout(home, original, row)
+        _direct_archived_rollout(home, original, row, compressed_deadline=compressed_deadline)
     elif _rollout_in_sessions(home, value) == original:
-        _direct_session_file(home, original, thread, catalog=row.catalog)
+        _direct_session_file(home, original, thread, catalog=row.catalog, compressed_deadline=compressed_deadline)
     else:
         raise DesktopTaskError("rollout_unverified", "The catalog rollout differs from the bound Desktop rollout.")
 
@@ -12126,11 +12354,11 @@ def _wait_self_archive(
 
 
 def _direct_archive_preflight(
-    root: Path, home: Path, state: dict[str, Any],
+    root: Path, home: Path, state: dict[str, Any], deadline: float,
 ) -> tuple[tuple[int, int], _DesktopThreadRollout]:
     expected_state = _direct_state_db_identity(home)
     row = _direct_archive_binding_row(root, home, state)
-    _direct_archive_rollout(home, state, row)
+    _direct_archive_rollout(home, state, row, compressed_deadline=deadline)
     _require_empty_relay_queue(home, state["thread_id"])
     _assert_direct_state_db(home, expected_state)
     return expected_state, row
@@ -12156,7 +12384,7 @@ def _archive_direct_chat(root: Path, project: str, home: Path, deadline: float, 
             thread = state["thread_id"]
             target = DesktopTarget(_canonical_desktop_path(state.get("repo_path")) or "")
             state = _binding_slot(root, project, home, target, thread)
-            expected_state, row = _direct_archive_preflight(root, home, state)
+            expected_state, row = _direct_archive_preflight(root, home, state, deadline)
             receipt.update(bound=True, thread_id=thread, thread_url=f"codex://threads/{thread}",
                            state_file=str(project_dir(root, project) / "state.json"))
 
@@ -12200,12 +12428,12 @@ def _archive_direct_chat(root: Path, project: str, home: Path, deadline: float, 
                 binary = _select_direct_binary(home, deadline, receipt)
                 with _direct_app_server(binary, home, deadline, receipt) as server:
                     recheck_binding()
-                    if _direct_archive_row(root, home, state, check_subtree=True) == 0:
+                    if _direct_archive_row(root, home, state, check_subtree=True, compressed_deadline=deadline) == 0:
                         _prove_app_server_state_db(server.child, home, expected_state, deadline, receipt)
                         server.request("thread/archive", {"threadId": thread},
                                        on_send=lambda: receipt.update(status="recovery_required"))
                 recheck_binding()
-                if _direct_archive_row(root, home, state) != 1:
+                if _direct_archive_row(root, home, state, compressed_deadline=deadline) != 1:
                     raise DesktopTaskError("archive_unconfirmed", "Desktop did not confirm archived=1 for the exact bound UUID.")
                 unbind()
                 return
@@ -12576,7 +12804,7 @@ def _status_direct_archive(root: Path, state: dict[str, Any], codex_home_arg: Op
     with _binding_command_lock(root, project, shared=True):
         if _binding_slot(root, project, home, target, thread) != state:
             raise DesktopTaskError("binding_mismatch", "The binding changed during status.")
-        expected_state, row = _direct_archive_preflight(root, home, state)
+        expected_state, row = _direct_archive_preflight(root, home, state, deadline)
         if row.archived == 1:
             _direct_idle(home, thread)
             path = "already_archived"
@@ -12600,6 +12828,26 @@ def _status_direct_archive(root: Path, state: dict[str, Any], codex_home_arg: Op
                 raise DesktopTaskError("target_busy", "The Desktop writer could not be verified.")
         _assert_direct_state_db(home, expected_state)
         return path
+
+
+@contextlib.contextmanager
+def _status_rollout(
+    path: Path, catalog: _RolloutCatalog, *, require_header: bool,
+) -> Iterator[tuple[int, int, str, _OpenRolloutHistory]]:
+    plain = _plaintext_rollout_path(path)
+    if plain != path:
+        deadline = time.monotonic() + _RECONCILE_SECONDS
+        with _open_compressed_rollout(catalog.home, plain, catalog.thread, deadline) as (fd, size):
+            history = _compressed_turns(fd, size, catalog.thread, deadline)
+            yield fd, size, "compressed_readonly", history
+        return
+    with _open_plaintext_rollout(
+        path, catalog.home, catalog.thread, catalog=catalog, require_header=require_header, require_current_path=True,
+    ) as (fd, size, storage):
+        end = _line_boundary_on_fd(fd, size)
+        _validate_rollout_session_range(fd, 0, end, catalog.thread)
+        history = _check_rollout_turns(fd, end, storage, identity_thread=catalog.thread)
+        yield fd, size, storage.state, history
 
 
 def _status_summary(state: dict[str, Any], codex_home_arg: Optional[str], *, live: bool, root: Optional[Path] = None) -> dict[str, Any]:
@@ -12630,13 +12878,8 @@ def _status_summary(state: dict[str, Any], codex_home_arg: Optional[str], *, liv
             catalog = _RolloutCatalog(
                 codex_home, tid, include_subagents=not recorded_home or normalize_path_str(recorded_home) == str(codex_home),
             )
-            rollout = _resolve_rollout_path(codex_home, tid, raw_rollout, catalog=catalog)
-            with _open_plaintext_rollout(
-                rollout, codex_home, tid, catalog=catalog, require_header=rollout != rpath, require_current_path=True,
-            ) as (fd, size, storage):
-                end = _line_boundary_on_fd(fd, size)
-                _validate_rollout_session_range(fd, 0, end, tid)
-                history = _check_rollout_turns(fd, end, storage, identity_thread=tid)
+            rollout = _resolve_rollout_path(codex_home, tid, raw_rollout, catalog=catalog, compressed_status=True)
+            with _status_rollout(rollout, catalog, require_header=rollout != rpath) as (fd, size, observed, history):
                 header = _rollout_header(fd)
                 verified = header is not None and _question_wire().session_header_matches({"payload": header}, tid)
                 if root is not None:
@@ -12665,19 +12908,22 @@ def _status_summary(state: dict[str, Any], codex_home_arg: Optional[str], *, liv
                     root_turn=latest_turn.root_turn_id if latest_turn else None, sample=catalog.subagent_sample,
                 )
             if observation is not None:
-                observation = _rollout_observation(storage.state)
+                observation = _rollout_observation(observed)
         except _RolloutFormatError as exc:
+            pending_questions = None
             if observation is not None:
                 observation = _rollout_observation(exc.state)
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError, DesktopTaskError):
+            pending_questions = None
     eligible, path, reason = None, None, None
     if live and root is not None:
         try:
             path = _status_direct_archive(root, state, codex_home_arg)
         except _RolloutFormatError as exc:
             reason = exc.reason
-            if observation is not None:
+            if observation is not None and not (
+                observation["state"] == "compressed_readonly" and exc.state == "compressed_only"
+            ):
                 observation = _rollout_observation(exc.state)
                 open_turn_count = latest_turn = pending_questions = telemetry = None
         except (sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
@@ -13223,9 +13469,11 @@ def _prune_rmdir(parent: int, name: str, fd: int) -> None:
     os.rmdir(name, dir_fd=parent)
 
 
-def _prune_project(root: Path, name: str, cutoff: dt.datetime, apply: bool) -> dict[str, Any]:
+def _prune_project(
+    root: Path, name: str, cutoff: dt.datetime, apply: bool, launchers: Optional[set[str]] = None,
+) -> dict[str, Any]:
     with state_lock(root, name, shared=not apply, nonblocking=True), (
-        _namespace_lock(root, nonblocking=True) if apply else contextlib.nullcontext()
+        _namespace_lock(root, nonblocking=True) if apply and launchers is None else contextlib.nullcontext()
     ):
         _check_migration_staging(root)
         pdir = project_dir(root, name)  # recheck identifiers, sibling aliases and directory types under both locks
@@ -13235,12 +13483,11 @@ def _prune_project(root: Path, name: str, cutoff: dt.datetime, apply: bool) -> d
                 return {"status": "skipped", "reason": "project is bound"}
             if state["in_flight_rounds"] or "desktop_relay" in state:
                 return {"status": "skipped", "reason": "project has in-flight rounds or a relay"}
-            _assert_no_relay_activity(root, name)
-            # The normal relay guard short-circuits for unbound launchers.
-            for other in _namespace_states(root):
-                claim = other.get("desktop_relay")
-                if claim and _identifier_key(claim["launcher_project"]) == _identifier_key(name):
-                    return {"status": "skipped", "reason": "project is a relay launcher"}
+            if launchers is None:
+                _assert_no_relay_activity(root, name)
+                launchers = _prune_launchers(root)
+            if _identifier_key(name) in launchers:
+                return {"status": "skipped", "reason": "project is a relay launcher"}
             tree = _PruneTree()
             tree.inspect(fd)
             if tree.unknown or tree.latest is None:
@@ -13342,6 +13589,12 @@ def _prune_hooks(root: Path, cutoff: dt.datetime, apply: bool) -> tuple[list[dic
     return rows, preserved
 
 
+def _prune_launchers(root: Path) -> set[str]:
+    # Consume the whole namespace before any deletion. An unreadable sibling may own a claim.
+    return {_identifier_key(state["desktop_relay"]["launcher_project"])
+            for state in _namespace_states(root) if "desktop_relay" in state}
+
+
 def cmd_prune(args: argparse.Namespace) -> int:
     if args.older_than_days < 0:
         raise ValueError("--older-than-days must be nonnegative.")
@@ -13351,9 +13604,24 @@ def cmd_prune(args: argparse.Namespace) -> int:
         raise ValueError("prune --apply requires --project NAME or --all.")
     root = args.bridges_dir
     cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=args.older_than_days)
-    names = [args.project] if args.project is not None else [path.name for path in _project_paths(root, None)]
-    projects = [{"project": name, **_prune_row(_prune_project, root, name, cutoff, args.apply)} for name in names]
-    hooks, preserved = _prune_hooks(root, cutoff, args.apply) if args.include_hook_state else ([], 0)
+    hooks, preserved = [], 0
+    if args.project is not None:
+        projects = [{"project": args.project, **_prune_row(_prune_project, root, args.project, cutoff, args.apply)}]
+    else:
+        # Relay creators take this same namespace lock before attaching a claim.
+        # Never wait on a state lock here, since bind can acquire locks in reverse order.
+        names = [path.name for path in _project_paths(root, None)]
+        try:
+            with _namespace_lock(root, nonblocking=True) if args.apply else contextlib.nullcontext():
+                launchers = _prune_launchers(root)
+                projects = [{"project": name, **_prune_row(_prune_project, root, name, cutoff, args.apply, launchers)}
+                            for name in names]
+                if args.include_hook_state:
+                    hooks, preserved = _prune_hooks(root, cutoff, args.apply)
+        except (OSError, ValueError, RuntimeError, OverflowError) as exc:
+            busy = isinstance(exc, BlockingIOError)
+            projects = [{"project": name, "status": "busy" if busy else "blocked",
+                         "reason": "lock is held" if busy else str(exc)} for name in names or ["*"]]
     rows = projects + hooks
     size = sum(row.get("reclaimed_bytes", 0) for row in rows)
     if args.json:
@@ -13408,7 +13676,7 @@ def _reconcile_home(
 
 def _reconcile_receipt_terminal(
     explicit_home: Optional[str], state: dict[str, Any], dispatch: dict[str, Any], receipt: dict[str, Any],
-    *, catalog_temp_exclusions: tuple[Path, ...] = (),
+    *, catalog_temp_exclusions: tuple[Path, ...] = (), compressed_audit: bool = False,
 ) -> Optional[dict[str, Any]]:
     thread = receipt.get("thread_id") or dispatch.get("thread_id")
     turn = receipt["turn_id"]
@@ -13431,6 +13699,7 @@ def _reconcile_receipt_terminal(
         hints = (str(recorded), checkpoint.get("rollout_path"), receipt.get("rollout_path"))
         with _reconcile_rollout_snapshot(
             home, thread, deadline, hints, catalog_temp_exclusions=catalog_temp_exclusions,
+            compressed_audit=compressed_audit,
         ) as segments:
             follower = RolloutFollower(recorded, 0, home, thread)
             watch = follower.open_for_resume(dispatch, snapshot=segments, deadline=deadline)
@@ -13440,7 +13709,7 @@ def _reconcile_receipt_terminal(
     path, terminal, client_turn_ids = _exact_receipt_terminal(
         home, thread, turn, receipt.get("rollout_path"), dispatch.get("rollout_path"),
         binding.get("rollout_path") if not any(rec.get("rollout_path") for rec in records) else None,
-        catalog_temp_exclusions=catalog_temp_exclusions,
+        catalog_temp_exclusions=catalog_temp_exclusions, compressed_audit=compressed_audit,
     )
     if terminal is None:
         return None
@@ -13558,7 +13827,9 @@ def _reconcile_project(args: argparse.Namespace, pdir: Path, state: dict[str, An
                 if _terminal_receipt(result) and result.get("thread_id") and result.get("turn_id"):
                     row.update(kind="receipt", thread_id=result["thread_id"], turn_id=result["turn_id"],
                                recorded_status=result["status"], result_path=str(rdir / "result.json"))
-                    observed = _reconcile_receipt_terminal(args.codex_home, state, dispatch or {}, result)
+                    observed = _reconcile_receipt_terminal(
+                        args.codex_home, state, dispatch or {}, result, compressed_audit=indexed is None,
+                    )
                     if observed is None:
                         row.update(status="unverifiable", reason="No verified terminal for the exact receipt turn.")
                     elif observed["observed_status"] != row["recorded_status"]:
@@ -13993,7 +14264,7 @@ def cmd_prepare_round(args: argparse.Namespace) -> int:
 def _resolve_rollout_path(
     codex_home: Path, thread_id: str, recorded_path: Optional[str], *,
     allow_missing: bool = False, require_header: bool = True,
-    catalog: Optional[_RolloutCatalog] = None,
+    catalog: Optional[_RolloutCatalog] = None, compressed_status: bool = False,
 ) -> Path:
     rpath = None
     if recorded_path:
@@ -14011,12 +14282,19 @@ def _resolve_rollout_path(
                     return rpath
             return rpath
         if _compressed_twin(rpath) is not None:
+            if compressed_status and catalog is not None:
+                history = catalog.read(strict=True)
+                _catalog_uses_pagination(history)
+                if (history and history.path and
+                        _platform_path(_plaintext_rollout_path(history.path)) != _platform_path(rpath)):
+                    raise _RolloutFormatError("unavailable")
+                return _platform_path(rpath).with_suffix(".jsonl.zst")
             raise _RolloutFormatError("compressed_only")
     if catalog is None:
         catalog = _RolloutCatalog(codex_home, thread_id)
-    history = catalog.read()
+    history = catalog.read(strict=compressed_status)
     paginated = _catalog_uses_pagination(history)
-    if history and history.path and (paginated or _plaintext_rollout_path(history.path) != history.path):
+    if history and history.path and (compressed_status or paginated or _plaintext_rollout_path(history.path) != history.path):
         for archived in (False, True):
             path = _rollout_in_sessions(codex_home, str(history.path), archived=archived)
             if path is not None:
@@ -14025,6 +14303,10 @@ def _resolve_rollout_path(
                         return path
                 except FileNotFoundError:
                     if _compressed_twin(path) is not None:
+                        if compressed_status and (rpath is None or _platform_path(rpath) == path or (
+                            archived and _rollout_in_sessions(codex_home, str(rpath)) is not None and rpath.name == path.name
+                        )):
+                            return path.with_suffix(".jsonl.zst")
                         raise _RolloutFormatError("compressed_only") from None
     found = find_rollout_by_glob(codex_home, thread_id)
     if found:
@@ -14161,14 +14443,15 @@ class _ReconcileSegment:
     path: Path
     fd: int
     size: int
+    decoded_audit: bool = False
 
 
 @contextlib.contextmanager
 def _reconcile_rollout_snapshot(
     home: Path, thread: str, deadline: float, hints: tuple[Any, ...],
-    *, catalog_temp_exclusions: tuple[Path, ...] = (),
+    *, catalog_temp_exclusions: tuple[Path, ...] = (), compressed_audit: bool = False,
 ) -> Iterator[list[_ReconcileSegment]]:
-    """Select and hold one ordered plaintext history through the snapshot recheck."""
+    """Select and hold one ordered history through the snapshot recheck."""
     if not isinstance(thread, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,128}", thread):
         raise ValueError("Invalid rollout thread ID.")
     identities: dict[Path, Optional[tuple[int, int, int, int, int]]] = {}
@@ -14186,6 +14469,30 @@ def _reconcile_rollout_snapshot(
     if len(paths) > _RECONCILE_SEGMENTS:
         raise ValueError("Rollout discovery exceeded the segment limit.")
     compressed = {path for path in paths if _plaintext_rollout_path(path) != path}
+    if compressed_audit and len(paths) == 1 and compressed and pointers:
+        source, = compressed
+        plain = _plaintext_rollout_path(source)
+        # Never infer a compressed history from a name/glob alone. Every
+        # receipt/catalog hint must agree, allowing only a move to the archive.
+        originals = set()
+        for pointer in pointers:
+            original = _plaintext_rollout_path(pointer)
+            if original == plain:
+                continue
+            if (home / "sessions" not in original.parents or home / "archived_sessions" not in plain.parents
+                    or original.name != plain.name):
+                raise _RolloutFormatError("compressed_only")
+            originals.add(original)
+        if len(originals) > 1:
+            raise _RolloutFormatError("compressed_only")
+        if catalog is not None:
+            _catalog_uses_pagination(catalog.history)
+        with _open_compressed_rollout(home, plain, thread, deadline) as (fd, size):
+            yield [_ReconcileSegment(source, fd, size, decoded_audit=True)]
+            _relay_wait_budget(deadline, 0.0)
+            if any(_reconcile_identity(path) != identity for path, identity in identities.items()):
+                raise ValueError("Rollout history or catalog changed during verification.")
+        return
     for path in compressed:
         if not stat.S_ISREG(_rollout_lstat(path).st_mode):
             raise ValueError("Unsafe compressed rollout candidate.")
@@ -14252,13 +14559,17 @@ def _reconcile_rollout_snapshot(
 def _reconcile_cursor(segments: list[_ReconcileSegment], offset: Any, fp: Any) -> int:
     if not isinstance(fp, dict) or not _valid_observation_cursor(fp, offset, fp.get("dev"), fp.get("ino")):
         raise ValueError("Missing or malformed rollout cursor fingerprint.")
-    for expected in (fp, _fingerprint_content(fp)):
+    # A decoded FD can never prove the identity of the original plaintext
+    # inode, even if the filesystem happens to reuse that inode number.
+    decoded_audit = len(segments) == 1 and segments[0].decoded_audit
+    content = _fingerprint_content(fp)
+    for expected in ((content,) if decoded_audit else (fp, content)):
         matches = [
             index for index, segment in enumerate(segments)
             if offset <= segment.size and verify_fd_fingerprint(segment.fd, expected)
             and (offset == 0 or os.pread(segment.fd, 1, offset - 1) == b"\n")
             and (expected is fp or offset > 0 and (
-                index < len(segments) - 1 or "archived_sessions" in segment.path.parts
+                decoded_audit or index < len(segments) - 1 or "archived_sessions" in segment.path.parts
             ))
         ]
         if len(matches) == 1:
@@ -14270,12 +14581,14 @@ def _reconcile_cursor(segments: list[_ReconcileSegment], offset: Any, fp: Any) -
 
 def _exact_receipt_terminal(
     home: Path, thread: str, turn: str, *hints: Any, catalog_temp_exclusions: tuple[Path, ...] = (),
+    compressed_audit: bool = False,
 ) -> tuple[Optional[Path], Optional[dict[str, Any]], tuple[Optional[str], ...]]:
     deadline = time.monotonic() + _RECONCILE_SECONDS
     path = terminal = None
     client_turn_ids: tuple[Optional[str], ...] = ()
     with _reconcile_rollout_snapshot(
         home, thread, deadline, hints, catalog_temp_exclusions=catalog_temp_exclusions,
+        compressed_audit=compressed_audit,
     ) as segments:
         for segment in segments:
             for _, obj, event, _ in _rollout_turn_events(
@@ -14380,12 +14693,13 @@ class _RolloutBoundary:
 
 def _check_rollout_turns(
     fd: int, offset: int, storage: _PlaintextStorage, *, strict: bool = False, deadline: Optional[float] = None,
-    expected_thread: Optional[str] = None, identity_thread: Optional[str] = None,
+    expected_thread: Optional[str] = None, identity_thread: Optional[str] = None, compressed_snapshot: bool = False,
 ) -> _OpenRolloutHistory:
     try:
         return _scan_open_rollout_turns(
             fd, offset, strict=strict or storage.compressed_twin, deadline=deadline, expected_thread=expected_thread,
-            identity_thread=identity_thread,
+            identity_thread=identity_thread, record_limit=_RECONCILE_RECORDS if compressed_snapshot else None,
+            require_consistent_events=compressed_snapshot,
         )
     except (OSError, ValueError) as exc:
         if storage.compressed_twin:

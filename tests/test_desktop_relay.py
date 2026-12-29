@@ -20,7 +20,7 @@ from unittest import mock
 from xml.sax.saxutils import escape
 
 from _loader import bridge
-from test_bridge import _seed_queue_db
+from test_bridge import _seed_queue_db, _zstd_frame
 from test_desktop_new_task import event, response, wire
 
 
@@ -483,6 +483,22 @@ class DesktopRelayTests(unittest.TestCase):
         self.assertEqual(self.archive().rc, 1)
         self.assertEqual(self.state_path().read_bytes(), original)
         self.assertEqual(self.queue_calls, [])
+
+    def test_zstd_launcher_and_target_cannot_enter_a_relay(self):
+        target, rollout = self.put_thread()
+        self.bind("target", target)
+        for path in (rollout, self.launcher_rollout):
+            plain = path.read_bytes()
+            compressed = path.with_suffix(".jsonl.zst")
+            compressed.write_bytes(_zstd_frame(plain))
+            path.unlink()
+            with mock.patch.object(bridge, "_zstd_command", side_effect=AssertionError("relay decoder")):
+                result = self.assert_result(self.archive(), 1, "rejected")
+            self.assertEqual(result["reason"], "rollout_compressed_only")
+            self.assertNotIn("desktop_relay", self.read_state())
+            self.assertEqual(self.queue_calls, [])
+            compressed.unlink()
+            path.write_bytes(plain)
 
     def test_unobservable_launcher_and_archive_target_fail_before_the_relay_claim(self):
         target, target_rollout = self.put_thread()

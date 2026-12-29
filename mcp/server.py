@@ -14,7 +14,7 @@ import time
 import unicodedata
 
 
-VERSION = "2.8.3"
+VERSION = "2.8.4"
 SERVER_PY = Path(__file__).resolve()
 APP_DIR = SERVER_PY.parent
 PLUGIN_JSON = APP_DIR.parent / "plugin.json"
@@ -58,6 +58,10 @@ def tool(name, description, properties, meta, *, required=()):
         "description": description,
         "inputSchema": {"type": "object", "properties": properties, "additionalProperties": False,
                         **({"required": list(required)} if required else {})},
+        "annotations": {
+            "readOnlyHint": name in ("open_codex_defaults", "app_get_defaults"),
+            "destructiveHint": False, "idempotentHint": True, "openWorldHint": False,
+        },
         "_meta": meta,
     }
 

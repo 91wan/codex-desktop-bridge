@@ -84,7 +84,9 @@ Once the exact target is confirmed archived and its writer is idle, rerun `archi
 
 ## Recover rollout observation
 
-Run `status --project PROJECT --json` and inspect `rollout_observation` for the exact binding. `paginated_with_plaintext` means the bound thread can be observed through its verified JSONL file. With `rollout_paginated_only`, `rollout_compressed_only`, or `rollout_mixed_history`, recheck after Desktop materializes verified plaintext or use a thread with a verified rollout for new work. For `rollout_history_unavailable`, verify the binding and the selected Codex home in Desktop.
+Run `status --project PROJECT --json` and inspect `rollout_observation` for the exact binding. `paginated_with_plaintext` means the bound thread can be observed through its verified JSONL file. Codex may compress a chat after seven idle days. With `compressed_readonly`, you can inspect the verified `.jsonl.zst` snapshot and audit settled receipts. If `direct_archive_eligible` is true and archival was requested, use `archive --project PROJECT --direct` for the idle chat. Before dispatch, live watch or relay, open or continue the chat in Codex Desktop and wait for the plaintext file to return. Leave both rollout files under Desktop control.
+
+With `rollout_paginated_only`, `rollout_compressed_only`, or `rollout_mixed_history`, recheck after Desktop materializes verified plaintext or use a thread with a verified rollout for new work. For `rollout_history_unavailable`, verify the binding and the selected Codex home in Desktop.
 
 Keep the original round when its queue outcome is unknown or it was already queued. Once its history is readable, resume with `watch --project PROJECT --resume-inflight --round-id ROUND --json`. For a pending launcher operation, use the original `--resume-relay` command from the receipt. A verified pre-queue refusal can release its reservation. A format refusal after a native operation may require verifying the exact UUID in Desktop before clearing or repairing the binding.
 
